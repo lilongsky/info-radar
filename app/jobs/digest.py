@@ -1,0 +1,804 @@
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import logging
+from collections import Counter
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from itertools import chain, islice
+
+from .. import media_cache
+from ..config import Settings
+from ..db import Database, deep_merge_meta, event_sources, now, source_channels, stable_id
+from ..memory.dedup import conflicting_wechat_mp_keys, groups, normalized_title, wechat_mp_article_key
+from ..memory.entities import update_entities
+from ..memory.markdown_store import MarkdownStore, atomic_text
+from ..memory.reflect import LOCAL_ZONE, constitution, weekly_reflection
+from ..memory.retriever import MemoryRetriever
+from ..pipeline.analyze import Analyzer, _local_analyze
+from ..pipeline.chat_distill import (build_map_batches, map_chat_batches, reduce_chat_topics,
+                                     screen_wechat_mp_groups, select_vision_rows)
+from ..pipeline.consolidate import consolidate_events
+from ..pipeline.image_reader import image_budget_for_item, inline_image_refs
+from ..pipeline.ocr import COVER_VISION_PROMPT, OCR, OCRUnavailable, VISION_PROMPT, describe_image_vision
+from ..pipeline.sanitize import (CHAT_GROUP_SOURCES, STAT_KEYS, clean_lines, extract_bvid, json_value,
+                                 merge_ocr_text, normalize_hot_comments, source_display_label,
+                                 strip_source_prefix, video_url)
+from ..push.webpush import notify
+from ..schemas import CollectedItem
+from ..vector_store import VectorStore
+
+log = logging.getLogger(__name__)
+SOURCE_FIELDS = ("source", "channel_id", "channel_name", "author", "timestamp")
+CHAT_RETRY_STATE = "digest_chat_retry_ids"
+UNBLOCKED = """NOT EXISTS (
+    SELECT 1 FROM channel_blacklist b WHERE b.source=r.source AND b.channel_id=r.channel_id
+)"""
+UNREVIEWED = """NOT EXISTS (SELECT 1 FROM event_items ei WHERE ei.item_id=r.memory_id)
+   AND NOT EXISTS (SELECT 1 FROM reviewed_items ri WHERE ri.item_id=r.memory_id)"""
+
+
+def _text(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _url(value: object) -> str | None:
+    url = _text(value).strip()
+    return url if url.lower().startswith(("https://", "http://")) else None
+
+
+def _count(value: object) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _video_meta(source: str, url: str | None, item: dict, saved: dict) -> dict | None:
+    if source != "bilibili":
+        return None
+    extra = json_value(item.get("extra"), {})
+    bvid = extract_bvid(extra.get("bvid"), saved.get("bvid"), extra.get("video_url"), item.get("url"), url)
+    if not bvid:
+        return None
+    cover = next((image for image in item.get("images", []) if image.get("role") == "cover"), {})
+    stat = {**json_value(saved.get("stat"), {}), **json_value(extra.get("stat"), {})}
+    status = extra.get("subtitle_status") or saved.get("subtitle_status")
+    has_subtitles = bool(_text(extra.get("subtitle_text")).strip()) or status == "ok"
+    if not status and saved.get("has_subtitles") is True:
+        has_subtitles = True
+    return {
+        "bvid": bvid,
+        "duration": _count(extra.get("duration", saved.get("duration"))),
+        "tname": _text(extra.get("tname") or saved.get("tname")),
+        "stat": {key: _count(stat.get(key)) for key in STAT_KEYS},
+        "tags": [tag for tag in json_value(extra.get("tags", saved.get("tags")), []) if isinstance(tag, str)],
+        "cover_ocr": _text(extra.get("cover_ocr") or cover.get("ocr_text") or saved.get("cover_ocr")),
+        "cover_vision": _text(extra.get("cover_vision") or cover.get("vision_text") or saved.get("cover_vision")),
+        "subtitle_status": "ok" if has_subtitles else "needs_cookie" if status == "needs_cookie" else "none",
+        "has_subtitles": has_subtitles,
+        "hot_comments_count": (len(normalize_hot_comments(extra["hot_comments"])) if "hot_comments" in extra
+                               else _count(saved.get("hot_comments_count"))),
+        "danmaku_count": (sum(1 for text in json_value(extra["danmaku"], []) if isinstance(text, str) and text.strip())
+                          if "danmaku" in extra
+                          else _count(saved.get("danmaku_count"))),
+    }
+
+
+def _source_summary(event: dict, sources: list[dict], source: str, meta: dict) -> dict:
+    saved = json_value(event.get("source_summary"), {})
+    consolidation = json_value(meta.get("consolidation"), {})
+    channels = source_channels(sources, use_channel_names=True) or source_channels(
+        [{"source": source, "channel_id": event.get("channel_id")}],
+    )
+    platforms = list(dict.fromkeys([
+        *channels, *(platform for platform in json_value(saved.get("platforms"), [])
+                    if isinstance(platform, str) and platform),
+    ]))
+    merged_ids = consolidation.get("merged_event_ids")
+    merged_count = (len({eid for eid in merged_ids if isinstance(eid, str) and eid})
+                    if isinstance(merged_ids, list) else _count(saved.get("merged_count")))
+    bonus = consolidation.get("corroboration_bonus", saved.get("corroboration_bonus"))
+    return {
+        **saved,
+        "channel_count": max(sum(map(len, channels.values())), _count(saved.get("channel_count"))),
+        "platform_count": max(len(platforms), _count(saved.get("platform_count"))),
+        "platforms": platforms,
+        "merged_count": merged_count,
+        "corroboration_bonus": float(bonus) if type(bonus) in (int, float) and 0 <= bonus <= 1 else 0.0,
+        "spectrum": meta.get("spectrum", saved.get("spectrum")),
+    }
+
+
+def hydrate_report_event(event: dict, items: list[dict], *, has_full_content: bool = True) -> dict:
+    sources = event_sources(event.get("sources"), items)
+    primary = next((entry for entry in sources if entry.get("source")), {})
+    source = _text(primary.get("source")) or _text(event.get("source"))
+    primary_item = next((item for item in items if item["memory_id"] == primary.get("item_id")), None)
+    if primary_item is None:
+        primary_item = next((item for item in items if item["source"] == source), {})
+    ordered_items = [primary_item, *(item for item in items if item is not primary_item)] if primary_item else items
+    metadata = {key: _text(primary.get(key) or primary_item.get(key) or event.get(key)) for key in SOURCE_FIELDS}
+    metadata["timestamp"] = metadata["timestamp"] or _text(event.get("created_at"))
+    primary_extra = json_value(primary_item.get("extra"), {})
+    discovery_bucket = _text(primary_extra.get("discovery_bucket") or event.get("discovery_bucket"))
+    discovery_reason = _text(primary_extra.get("discovery_reason") or event.get("discovery_reason"))
+    mid = primary_extra.get("up_mid", event.get("up_mid"))
+    up_mid = mid if type(mid) is int else None
+    up_name = _text(primary_extra.get("up_name") or event.get("up_name") or metadata.get("author"))
+
+    item_images = (image for item in ordered_items for image in item.get("images", []))
+    images: dict[str, dict] = {}
+    for image in chain(item_images, json_value(event.get("images"), [])):
+        if not isinstance(image, dict) or not (media_id := _text(image.get("media_id"))):
+            continue
+        preview = images.setdefault(media_id, {
+            "media_id": media_id,
+            "proxy_url": f"/api/media/{media_id}",
+            "role": "cover" if image.get("role") == "cover" else "inline",
+            "caption": _text(image.get("caption")),
+            "ocr_text": _text(image.get("ocr_text")),
+            "vision_text": _text(image.get("vision_text")),
+        })
+        width, height = image.get("width"), image.get("height")
+        if type(width) is int and width > 0 and type(height) is int and height > 0 and "width" not in preview:
+            preview.update(width=width, height=height)
+
+    primary_urls = (event.get("primary_url"), primary.get("url"), primary_item.get("url"))
+    source_urls = (row.get("url") for row in sources)
+    primary_url = next((url for value in chain(primary_urls, source_urls) if (url := _url(value))), None)
+    video = _video_meta(source, primary_url, primary_item, json_value(event.get("video_meta"), {}))
+    if video is not None:
+        primary_url = video_url(video["bvid"])
+        if up_mid is not None:
+            video["up_mid"] = up_mid
+    title = clean_lines(strip_source_prefix(_text(event.get("title"))))
+    summary = clean_lines(strip_source_prefix(_text(event.get("summary"))))
+    key_points = [cleaned for point in json_value(event.get("key_points"), [])
+                  if isinstance(point, str) and (cleaned := clean_lines(strip_source_prefix(point)))]
+    if items and (not title or not summary or not key_points):
+        local = _local_analyze(ordered_items)
+        title = title or local.title
+        summary = summary or local.summary
+        key_points = key_points or list(local.key_points)
+    user_note = _text(event.get("user_note")) or next(
+        (text for item in ordered_items
+         if (text := _text(json_value(item.get("extra"), {}).get("user_note")).strip())),
+        "",
+    )
+    shared_app = _text(event.get("shared_app")) or next(
+        (text for item in ordered_items
+         if (text := _text(json_value(item.get("extra"), {}).get("shared_app")).strip())),
+        "",
+    )
+    highlighted = bool(
+        event.get("highlighted")
+        or event.get("is_highlighted")
+        or any(item.get("highlighted") for item in items)
+    )
+    score = event.get("score")
+    meta = deep_merge_meta(json_value(event.get("meta_json"), {}), json_value(event.get("meta"), {}))
+    return {
+        "memory_id": event["memory_id"],
+        "title": title,
+        "summary": summary,
+        "key_points": key_points,
+        "score": score if type(score) in (int, float) and 0 <= score <= 1 else 0.5,
+        **metadata,
+        "source_label": _text(event.get("source_label")) or source_display_label(source),
+        "primary_url": primary_url,
+        "sources": [{**{key: _text(row.get(key)) for key in SOURCE_FIELDS}, "url": _url(row.get("url"))}
+                    for row in sources],
+        "images": list(images.values()),
+        "video_meta": video,
+        "discovery_bucket": discovery_bucket,
+        "discovery_reason": discovery_reason,
+        "up_mid": up_mid,
+        "up_name": up_name,
+        "highlighted": highlighted,
+        "user_note": user_note,
+        "shared_app": shared_app,
+        "has_full_content": has_full_content,
+        "vote": event.get("vote"),
+        "note": event.get("note"),
+        "meta": meta,
+        "source_summary": _source_summary(event, sources, source, meta),
+        "classification": meta.get("classification", event.get("classification")),
+    }
+
+
+def group_report_events(events: list[dict]) -> dict[str, list[dict]]:
+    highlighted = [event for event in events if event.get("highlighted")]
+    grouped: dict[str, list[dict]] = {"manual": highlighted} if highlighted else {}
+    for event in events:
+        if not event.get("highlighted"):
+            grouped.setdefault(event["source"], []).append(event)
+    return grouped
+
+
+def _report_markdown(date: str, headline: str, overview: dict, grouped_events: dict[str, list[dict]]) -> str:
+    parts = [f"# {date} {headline}", "", "## 本期要点总览", ""]
+    parts.extend([f"- {point}" for point in overview["highlights"]] or ["暂无新条目。"])
+    if note := overview.get("chat_digest_note"):
+        parts.extend(["", note])
+    parts.extend(["", "## 分来源摘要", ""])
+    for source in overview["by_source"]:
+        parts.extend([f"### {source['label']}（{source['count']} 条）", "", source["summary"], ""])
+        for event in grouped_events[source["source"]]:
+            parts.extend(["#### " + event["title"], "", event["summary"], ""])
+            channel_count = event.get("source_summary", {}).get("channel_count", 1)
+            if channel_count > 1:
+                coverage = "、".join(
+                    f"{source_display_label(platform)}（{len(channels)} 个频道）"
+                    for platform, channels in source_channels(event.get("sources", []), use_channel_names=True).items()
+                )
+                parts.extend([f"> 跨源整合：{coverage or f'{channel_count} 个来源'}", ""])
+            if event.get("user_note"):
+                parts.extend([f"> 批注：{event['user_note']}", ""])
+            if event["key_points"]:
+                parts.extend(f"- {point}" for point in event["key_points"])
+                parts.append("")
+    return "\n".join(parts)
+
+
+def _recent_analysis_groups(db: Database, selected: list[dict]) -> Iterator[tuple[list[dict], list[dict], str | None]]:
+    if not selected:
+        return
+    selected_ids = list(dict.fromkeys(row["memory_id"] for row in selected))
+    links = db.rows("""
+        SELECT ei.event_id
+        FROM event_items ei JOIN raw_items r ON r.memory_id=ei.item_id
+        JOIN events e ON e.memory_id=ei.event_id
+        WHERE e.status='active' AND r.status='active'
+            AND ei.event_id IN (SELECT event_id FROM event_items WHERE item_id IN (SELECT value FROM json_each(?)))
+        ORDER BY r.highlighted DESC,r.timestamp DESC,r.memory_id
+        """, (json.dumps(selected_ids),))
+    existing = dict.fromkeys(row["event_id"] for row in links)
+    items = db.event_items(list(existing), full=True)
+
+    blacklisted = db.blacklisted_channels()
+    assigned: set[str] = set()
+    for event_id in existing:
+        # Stable sort keeps the timestamp and memory ID order from event_items within each tier.
+        if members := sorted(items.get(event_id, []), key=lambda item: item["highlighted"], reverse=True):
+            assigned.update(item["memory_id"] for item in members)
+            if evidence := [item for item in members if (item["source"], item["channel_id"]) not in blacklisted]:
+                yield evidence, members, event_id
+    for group in groups([row for row in selected if row["memory_id"] not in assigned]):
+        yield group, group, None
+
+
+@dataclass(frozen=True)
+class _VisionRequest:
+    data: bytes
+    mime_type: str
+    prompt: str
+
+
+def _pending_cover_id(db: Database, media: list[dict], extra: dict) -> str:
+    for ref in media:
+        if (ref.get("role") == "cover" and (media_id := _text(ref.get("media_id")))
+                and db.get_media(media_id)):
+            return media_id
+    if url := _text(extra.get("cover_url")):
+        assets = db.rows("SELECT media_id FROM media_assets WHERE url=? ORDER BY role='cover' DESC, media_id LIMIT 1",
+                         (url,))
+        if assets:
+            return assets[0]["media_id"]
+    return ""
+
+
+def _sync_pending_vision(db: Database, row: dict, cover: dict, notes: list[dict]) -> None:
+    identity = row["source"], row["channel_id"], row["message_id"]
+    if notes:
+        image_text = merge_ocr_text(*(note.get(key) for note in notes for key in ("ocr_text", "vision_text")))
+        db.upsert_item_enrichment(*identity, extra_json=json.dumps({"image_notes": notes}, ensure_ascii=False),
+                                  ocr_text=image_text, merge_images=True)
+    # Collection may have refreshed the item while the Vision requests were in flight.
+    current = db.rows("SELECT extra_json,ocr_text FROM raw_items WHERE source=? AND channel_id=? AND message_id=?",
+                      identity)
+    if not current:
+        return
+    stored = current[0]
+    item = CollectedItem.model_construct(extra=json_value(stored["extra_json"], {}), ocr_text=stored["ocr_text"])
+    if cover.get("vision_text"):
+        if not item.extra.get("cover_vision"):
+            item.extra["cover_vision"] = cover["vision_text"][:600]
+        if not item.extra.get("cover_ocr") and cover["ocr_text"]:
+            item.extra["cover_ocr"] = cover["ocr_text"][:6000]
+        item.ocr_text = merge_ocr_text(item.ocr_text, item.extra.get("cover_ocr"), item.extra.get("subtitle_text"))
+    extra_json = json.dumps(item.extra, ensure_ascii=False)
+    if item.extra != json_value(stored["extra_json"], {}) or item.ocr_text != stored["ocr_text"]:
+        db.upsert_item_enrichment(*identity, extra_json=extra_json, ocr_text=item.ocr_text)
+    row.update(extra_json=extra_json, ocr_text=item.ocr_text)
+
+
+def backfill_pending_vision(settings: Settings, db: Database, pending: list[dict], *,
+                            max_workers: int | None = None, required_media_ids: set[str] | None = None) -> int:
+    """Fill the pending rows and return the number of media assets that gained a description."""
+    if not pending or not (settings.get("MAGPIE_API_KEY").strip() and settings.get("MAGPIE_BASE_URL").strip()):
+        return 0
+    try:
+        limit = max(0, settings.integer("IMAGE_READ_MAX_PER_DIGEST", 32))
+    except ValueError:
+        limit = 32
+    candidates: dict[str, bool] = {}
+    selected = []
+    for row in pending:
+        extra = json_value(row.get("extra_json"), {})
+        media = [ref for ref in json_value(row.get("media_json"), []) if isinstance(ref, dict)]
+        if row["source"] == "bilibili":
+            if extra.get("bvid") and not extra.get("cover_vision") and (media_id := _pending_cover_id(db, media, extra)):
+                candidates[media_id] = True
+                selected.append((row, media_id, {}))
+            continue
+        item = CollectedItem.model_construct(source=row["source"], content=row["content"], extra=extra, media=media)
+        budget = image_budget_for_item(settings, item, _text(extra.get("title")))
+        if inline := dict(islice(inline_image_refs(media).items(), budget)):
+            selected.append((row, "", inline))
+            for media_id in inline:
+                candidates.setdefault(media_id, False)
+
+    ocr = OCR(settings, db)
+    required = required_media_ids if required_media_ids and settings.flag("OCR_VISION_FALLBACK_ENABLED", True) else set()
+    assets = {}
+    updates = {}
+    requests: dict[str, _VisionRequest] = {}
+    for media_id, is_cover in candidates.items():
+        asset = db.get_media(media_id)
+        if not asset:
+            continue
+        assets[media_id] = asset
+        if asset["vision_text"].strip() or len(requests) >= limit:
+            continue
+        try:
+            if not (cached := media_cache.ensure_cached(settings, db, media_id)):
+                continue
+            path, mime_type = cached
+            if not (data := path.read_bytes()):
+                continue
+        except (OSError, ValueError):
+            continue
+        try:
+            text, cached_vision, confidence = ocr.analyze_image(data, allow_vision=False)
+        except (OCRUnavailable, ValueError):
+            if not is_cover and media_id not in required:
+                continue
+            text, cached_vision, confidence = "", "", 0.0
+        # Covers use their own prompt. Inline images can reuse a prior OCR fallback.
+        vision = "" if is_cover else clean_lines(cached_vision)
+        updates[media_id] = (str(path), mime_type, clean_lines(text), vision)
+        if is_cover or (not vision and (media_id in required or (
+                ocr.needs_vision_fallback(text, confidence)
+                and (text or confidence or ocr.cached_analysis(data) is not None)
+        ))):
+            requests[media_id] = _VisionRequest(data, mime_type, COVER_VISION_PROMPT if is_cover else VISION_PROMPT)
+
+    descriptions = {}
+    if requests:
+        workers = settings.llm_concurrency("LLM_VISION_CONCURRENCY", max_workers)
+
+        def describe(request: _VisionRequest) -> str:
+            return describe_image_vision(settings, request.data, request.mime_type, prompt=request.prompt)
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            descriptions = dict(zip(requests, executor.map(describe, requests.values()), strict=True))
+
+    filled = 0
+    for media_id, (path, mime_type, text, vision) in updates.items():
+        asset = db.get_media(media_id)
+        if not asset:
+            continue
+        assets[media_id] = asset
+        if description := clean_lines(descriptions.get(media_id, "")):
+            vision = description[:600] if candidates[media_id] else description
+            ocr.cache_vision(requests[media_id].data, asset["vision_text"].strip() or vision)
+        text = text if not asset["ocr_text"].strip() else ""
+        vision = vision if not asset["vision_text"].strip() else ""
+        if text or vision:
+            db.update_media_cache(media_id, path, mime_type, asset["width"], asset["height"],
+                                  ocr_text=text or None, vision_text=vision or None)
+            asset.update(ocr_text=text or asset["ocr_text"], vision_text=vision or asset["vision_text"])
+            filled += bool(vision)
+
+    for row, cover_id, inline in selected:
+        cover = assets.get(cover_id, {})
+        notes = [{"media_id": media_id, "caption": ref.get("caption") or asset["caption"],
+                  "ocr_text": clean_lines(asset["ocr_text"]), "vision_text": clean_lines(asset["vision_text"])}
+                 for media_id, ref in inline.items() if (asset := assets.get(media_id))
+                 and (asset["ocr_text"].strip() or asset["vision_text"].strip())]
+        if cover.get("vision_text", "").strip() or notes:
+            _sync_pending_vision(db, row, cover, notes)
+    return filled
+
+
+def _highlighted_pending(db: Database, cutoff: str, until: str, reanalyze_recent: bool) -> list[dict]:
+    return db.rows(f"""
+        SELECT r.* FROM raw_items r WHERE r.status='active' AND r.highlighted=1
+        AND r.timestamp BETWEEN ? AND ? AND (? OR ({UNREVIEWED})) AND {UNBLOCKED}
+        ORDER BY r.timestamp DESC,r.memory_id
+        """, (cutoff, until, reanalyze_recent))
+
+
+def _sampled_pending(db: Database, cutoff: str, until: str, reanalyze_recent: bool,
+                     excluded_sources: list[str]) -> list[dict]:
+    return db.rows(f"""
+        WITH channel_ranked AS (
+            SELECT r.*, row_number() OVER (
+                PARTITION BY r.source,r.channel_id ORDER BY r.highlighted DESC,r.timestamp DESC,r.memory_id
+            ) AS channel_rank
+            FROM raw_items r WHERE r.status='active' AND r.timestamp BETWEEN ? AND ?
+            AND (? OR ({UNREVIEWED})) AND {UNBLOCKED}
+            AND r.source NOT IN (SELECT value FROM json_each(?))
+        ), ranked AS (
+            SELECT *, row_number() OVER (
+                PARTITION BY source ORDER BY channel_rank,highlighted DESC,timestamp DESC,memory_id
+            ) AS source_rank FROM channel_ranked
+        )
+        SELECT * FROM (
+            SELECT * FROM ranked WHERE source_rank<=15
+            ORDER BY source_rank,highlighted DESC,timestamp DESC,memory_id LIMIT 90
+        ) ORDER BY highlighted DESC,timestamp DESC,memory_id
+        """, (cutoff, until, reanalyze_recent, json.dumps(excluded_sources)))
+
+
+def _full_pending(db: Database, cutoff: str, until: str, sources: list[str], *, retry_ids: str = "[]") -> list[dict]:
+    return db.rows(f"""
+        SELECT r.* FROM raw_items r WHERE r.status='active' AND r.timestamp<=?
+        AND (r.timestamp>=? OR (r.source!='tg_group' AND r.memory_id IN (SELECT value FROM json_each(?))))
+        AND r.source IN (SELECT value FROM json_each(?)) AND {UNREVIEWED} AND {UNBLOCKED}
+        ORDER BY r.timestamp DESC,r.memory_id
+        """, (until, cutoff, retry_ids, json.dumps(sources)))
+
+
+def _remember_chat_retries(db: Database, item_ids: list[str], sources: list[str]) -> None:
+    db.execute("""
+        INSERT INTO job_state(name,value) VALUES (?,?)
+        ON CONFLICT(name) DO UPDATE SET value=(
+            SELECT json_group_array(item_id) FROM (
+                SELECT value AS item_id FROM json_each(excluded.value)
+                UNION ALL
+                SELECT previous.value FROM json_each(job_state.value) previous
+                JOIN raw_items r ON r.memory_id=previous.value
+                WHERE r.source NOT IN (SELECT value FROM json_each(?))
+            )
+        )
+        """, (CHAT_RETRY_STATE, json.dumps(item_ids), json.dumps(sources)))
+
+
+def _longest_first(rows: list[dict]) -> list[dict]:
+    return sorted(rows, key=lambda row: len(row["content"]), reverse=True)
+
+
+@dataclass(frozen=True)
+class _MPUpgrade:
+    event_id: str
+    evidence: list[dict]
+    new_ids: list[str]
+
+
+def _prepare_wechat_mp(db: Database, pending: list[dict], since: str) -> tuple[list[list[dict]], list[_MPUpgrade]]:
+    if not pending:
+        return [], []
+    history = db.rows("""
+        SELECT e.memory_id AS event_id,r.* FROM events e
+        JOIN event_items ei ON ei.event_id=e.memory_id JOIN raw_items r ON r.memory_id=ei.item_id
+        WHERE e.status='active' AND e.created_at>=? AND r.status='active' AND r.source='wechat_mp'
+        ORDER BY length(r.content) DESC,e.created_at DESC,e.memory_id,r.memory_id
+        """, (since,))
+    existing_by_key: dict[str, dict[str, None]] = {}
+    existing_by_title: dict[str, set[str]] = {}
+    existing_rows: dict[str, list[dict]] = {}
+    existing_keys: dict[str, set[str]] = {}
+    for row in history:
+        event_id = row.pop("event_id")
+        existing_rows.setdefault(event_id, []).append(row)
+        if key := wechat_mp_article_key(row.get("url")):
+            existing_by_key.setdefault(key, {})[event_id] = None
+            existing_keys.setdefault(event_id, set()).add(key)
+        if title := normalized_title(row):
+            existing_by_title.setdefault(title, set()).add(event_id)
+
+    new_groups = []
+    matched: dict[str, list[dict]] = {}
+    for group in groups(pending):
+        group = _longest_first(group)
+        keys = dict.fromkeys(key for row in group if (key := wechat_mp_article_key(row.get("url"))))
+        exact_keys = [key for key in keys if not key.startswith("mp_short:")]
+        short_keys = [key for key in keys if key.startswith("mp_short:")]
+        event_id = next((candidate for key in exact_keys for candidate in existing_by_key.get(key, ())
+                         if not conflicting_wechat_mp_keys(existing_keys[candidate].union(keys))), None)
+        short_candidates: dict[str, None] = {}
+        if event_id is None and short_keys:
+            for key in short_keys:
+                for candidate in existing_by_key.get(key, ()):
+                    if not conflicting_wechat_mp_keys(existing_keys[candidate].union(keys)):
+                        short_candidates[candidate] = None
+            if len(short_candidates) == 1:
+                event_id = next(iter(short_candidates))
+            elif len(short_candidates) > 1:
+                title_matches = set().union(*(existing_by_title.get(normalized_title(row), ()) for row in group))
+                narrowed = title_matches & set(short_candidates)
+                if len(narrowed) == 1:
+                    event_id = narrowed.pop()
+        if event_id is None and not short_candidates:
+            title_matches = set().union(*(existing_by_title.get(normalized_title(row), ()) for row in group))
+            if len(title_matches) == 1:
+                title_match = title_matches.pop()
+                if not conflicting_wechat_mp_keys(set(keys).union(existing_keys.get(title_match, ()))):
+                    event_id = title_match
+        if event_id is None:
+            new_groups.append(group)
+        else:
+            existing_keys.setdefault(event_id, set()).update(keys)
+            matched.setdefault(event_id, []).extend(group)
+
+    pending_upgrades: list[tuple[str, list[dict], list[dict], list[str]]] = []
+    for event_id, new_rows in matched.items():
+        old_rows = existing_rows[event_id]
+        new_ids = [row["memory_id"] for row in new_rows]
+        if len(old_rows[0]["content"]) < 400 and max(len(row["content"]) for row in new_rows) >= 800:
+            pending_upgrades.append((event_id, new_rows, old_rows, new_ids))
+        else:
+            with db.transaction():
+                db.link_event_items(event_id, new_ids)
+                db.mark_reviewed(new_ids, "deduped")
+    upgrades = []
+    if pending_upgrades:
+        full_items = db.event_items([event_id for event_id, *_ in pending_upgrades], full=True)
+        blacklisted = db.blacklisted_channels()
+        for event_id, new_rows, old_rows, new_ids in pending_upgrades:
+            combined = list(new_rows)
+            seen_ids = set(new_ids)
+            for row in full_items.get(event_id, old_rows):
+                if row["memory_id"] not in seen_ids and (row["source"], row["channel_id"]) not in blacklisted:
+                    seen_ids.add(row["memory_id"])
+                    combined.append(row)
+            upgrades.append(_MPUpgrade(event_id, _longest_first(combined), new_ids))
+    return new_groups, upgrades
+
+
+def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, reference: str,
+                     moment: datetime, reanalyze_recent: bool) -> tuple[list[str], str]:
+    cutoff = (moment - timedelta(hours=36)).isoformat(timespec="seconds")
+    until = moment.isoformat(timespec="seconds")
+    mp_full = not reanalyze_recent and bool(settings.get("MAGPIE_API_KEY").strip())
+    chat_enabled = mp_full and settings.flag("CHAT_DISTILL_ENABLED", True)
+    tg_enabled = mp_full and settings.flag("TG_DISTILL_ENABLED", True)
+    chat_sources = sorted(CHAT_GROUP_SOURCES) if chat_enabled else []
+    if tg_enabled:
+        chat_sources.append("tg_group")
+    excluded = (["wechat_mp"] if mp_full else []) + chat_sources
+    sampled = _sampled_pending(db, cutoff, until, reanalyze_recent, excluded)
+    highlighted = _highlighted_pending(db, cutoff, until, reanalyze_recent)
+    highlighted_ids = {row["memory_id"] for row in highlighted}
+
+    if reanalyze_recent:
+        selected = list({row["memory_id"]: row for row in chain(highlighted, sampled)}.values())
+        backfill_pending_vision(settings, db, selected)
+        recent = list(_recent_analysis_groups(db, selected))
+        results = analyzer.analyze_batch([evidence for evidence, _, _ in recent], reference)
+        updated_ids = []
+        for (_, members, event_id), result in zip(recent, results, strict=True):
+            if event_id is None:
+                event_id = db.add_event(result.title, result.summary, result.score, members, key_points=result.key_points)
+            else:
+                db.update_event(event_id, result.title, result.summary, result.score, members, key_points=result.key_points)
+            updated_ids.append(event_id)
+            update_entities(db, result.entities, result.summary, event_id=event_id)
+        return updated_ids, ""
+
+    mp_pending = [
+        row for row in (
+            _full_pending(db, cutoff, until, ["wechat_mp"]) if mp_full
+            else [row for row in sampled if row["source"] == "wechat_mp"]
+        )
+        if row["memory_id"] not in highlighted_ids
+    ]
+    mp_since = (moment - timedelta(days=14)).isoformat(timespec="seconds")
+    mp_groups, upgrades = _prepare_wechat_mp(db, mp_pending, mp_since)
+    mp_filtered = []
+    if mp_full and len(mp_groups) > 15:
+        mp_groups, mp_filtered = screen_wechat_mp_groups(analyzer, mp_groups, reference)
+
+    chat_pending = []
+    if chat_sources:
+        previous = db.rows("SELECT value FROM job_state WHERE name=?", (CHAT_RETRY_STATE,))
+        retry_ids = previous[0]["value"] if previous else "[]"
+        chat_pending = [
+            row for row in _full_pending(db, cutoff, until, chat_sources, retry_ids=retry_ids)
+            if row["memory_id"] not in highlighted_ids
+        ]
+        if chat_pending or previous:
+            _remember_chat_retries(db, [row["memory_id"] for row in chat_pending], chat_sources)
+    mapped = map_chat_batches(analyzer, build_map_batches(chat_pending, settings), reference) if chat_pending else None
+    chat_vision = select_vision_rows(chat_pending, mapped.topics) if mapped else []
+
+    regular = list({
+        row["memory_id"]: row
+        for row in chain(highlighted, (row for row in sampled if row["source"] != "wechat_mp"))
+    }.values())
+    vision = {row["memory_id"]: row for row in chain(
+        chat_vision, regular,
+        chain.from_iterable(mp_groups), chain.from_iterable(upgrade.evidence for upgrade in upgrades)
+    )}
+    backfill_pending_vision(settings, db, list(vision.values()))
+
+    analysis_groups = groups(regular) + mp_groups
+    analyses = analyzer.analyze_batch(analysis_groups, reference)
+    for members, result in zip(analysis_groups, analyses, strict=True):
+        with db.transaction():
+            event_id = db.add_event(result.title, result.summary, result.score, members, key_points=result.key_points)
+            if members[0]["source"] == "wechat_mp" or any(row.get("highlighted") for row in members):
+                db.mark_reviewed((row["memory_id"] for row in members), "event")
+            update_entities(db, result.entities, result.summary, event_id=event_id)
+    db.mark_reviewed((row["memory_id"] for row in chain.from_iterable(mp_filtered)), "filtered")
+
+    updated_ids = []
+    for upgrade in upgrades:
+        result = analyzer.analyze(upgrade.evidence, reference)
+        # Commit the new links with the upgraded summary so an interrupted analysis stays retryable.
+        with db.transaction():
+            db.update_event(upgrade.event_id, result.title, result.summary, result.score, upgrade.evidence,
+                            key_points=result.key_points)
+            db.mark_reviewed(upgrade.new_ids, "upgraded")
+            update_entities(db, result.entities, result.summary, event_id=upgrade.event_id)
+        updated_ids.append(upgrade.event_id)
+
+    if mapped is None:
+        return updated_ids, ""
+    events, chat_note = reduce_chat_topics(analyzer, mapped.topics, reference,
+                                           scanned_channels=len(mapped.scanned_channels),
+                                           telegram_channels=sum(source == "tg_group" for source, _ in mapped.scanned_channels),
+                                           vision_rows=chat_vision)
+    chat_by_id = {row["memory_id"]: row for row in chat_pending}
+    event_item_ids = set()
+    title_occurrences: Counter[tuple[tuple[str, ...], str]] = Counter()
+    with db.transaction():
+        for event in events:
+            result = event.analysis
+            members = [chat_by_id[item_id] for item_id in event.item_ids]
+            signature = tuple(sorted(event.item_ids)), result.title.casefold()
+            title_occurrences[signature] += 1
+            event_key = stable_id("chat-topic", signature[1], str(title_occurrences[signature]))
+            perspectives = [
+                {
+                    **entry,
+                    "url": next(
+                        (chat_by_id[item_id].get("url") for item_id in entry["item_ids"]
+                         if item_id in chat_by_id and chat_by_id[item_id].get("url")),
+                        None,
+                    ),
+                }
+                for entry in event.perspectives
+            ]
+            meta = {"consolidation": {"base_score": result.score, "perspectives": perspectives}} if perspectives else None
+            event_id = db.add_event(result.title, result.summary, result.score, members,
+                                    key_points=result.key_points, event_key=event_key, meta=meta)
+            update_entities(db, result.entities, result.summary, event_id=event_id)
+            event_item_ids.update(event.item_ids)
+        db.mark_reviewed(event_item_ids, "event")
+        db.mark_reviewed(mapped.reviewed_ids - event_item_ids, "filtered")
+        _remember_chat_retries(db, [item_id for item_id in chat_by_id if item_id not in mapped.reviewed_ids], chat_sources)
+    return updated_ids, chat_note
+
+
+def run(settings: Settings, edition: str | None = None, reanalyze_recent: bool = False) -> dict:
+    moment = datetime.now(LOCAL_ZONE)
+    edition = edition or ("am" if moment.hour < 15 else "pm")
+    db = Database(settings.data / "radar.db")
+    db.initialize()
+    with (settings.data / ".digest.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"busy": True}
+        return _digest(settings, db, moment, edition, reanalyze_recent)
+
+
+def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
+            reanalyze_recent: bool = False) -> dict:
+    moment_utc = moment.astimezone(timezone.utc)
+    notes = MarkdownStore(settings.memory, db)
+    analyzer = Analyzer(settings, MemoryRetriever(settings, db, notes))
+    reference = constitution(settings)
+    updated_ids, chat_note = _analyze_pending(settings, db, analyzer, reference, moment_utc, reanalyze_recent)
+
+    cutoff = (moment_utc - timedelta(hours=15)).isoformat(timespec="seconds")
+    window = (cutoff, now(), json.dumps(updated_ids))
+    if settings.flag("CONSOLIDATE_ENABLED", True):
+        window_events = db.rows("""
+            SELECT e.* FROM events e WHERE e.status='active' AND (
+                e.created_at BETWEEN ? AND ? OR e.memory_id IN (SELECT value FROM json_each(?))
+            )
+            """, window)
+        consolidate_events(settings, db, analyzer, window_events, reference)
+    candidates = db.rows("""
+        WITH candidates AS (
+            SELECT e.*, coalesce(
+                nullif(json_extract(CASE WHEN json_valid(e.sources) THEN e.sources ELSE '[]' END, '$[0].source'), ''),
+                (SELECT r.source FROM event_items ei JOIN raw_items r ON r.memory_id=ei.item_id
+                 WHERE ei.event_id=e.memory_id AND r.status='active' ORDER BY r.timestamp DESC,r.memory_id LIMIT 1),
+                ''
+            ) AS primary_source,
+            EXISTS (
+                SELECT 1 FROM event_items ei JOIN raw_items r ON r.memory_id=ei.item_id
+                WHERE ei.event_id=e.memory_id AND r.status='active' AND r.highlighted=1
+            ) AS is_highlighted
+            FROM events e WHERE e.status='active' AND (
+                e.created_at BETWEEN ? AND ? OR e.memory_id IN (SELECT value FROM json_each(?))
+            )
+        ), ranked AS (
+            SELECT *, row_number() OVER (
+                PARTITION BY primary_source ORDER BY is_highlighted DESC,score DESC,created_at DESC,memory_id
+            ) AS source_rank FROM candidates
+        )
+        SELECT * FROM ranked WHERE is_highlighted=1 OR source_rank<=CASE
+            WHEN primary_source IN ('qq_group','wechat_group','wechat_mp','tg_group') THEN 15 ELSE 12 END
+        ORDER BY is_highlighted DESC,score DESC,created_at DESC,memory_id
+        """, window)
+    items = db.event_items([event["memory_id"] for event in candidates], full=False)
+    hydrated = [hydrate_report_event(event, items.get(event["memory_id"], [])) for event in candidates]
+    highlighted_events = [event for event in hydrated if event["highlighted"]]
+    regular_events = [event for event in hydrated if not event["highlighted"]]
+    try:
+        max_events = max(0, settings.integer("DIGEST_MAX_EVENTS", 50))
+    except ValueError:
+        max_events = 50
+    ranks = {event["memory_id"]: event["source_rank"] for event in candidates}
+    selected_regular = sorted(regular_events, key=lambda event: ranks[event["memory_id"]])[:max_events]
+    selected_ids = {event["memory_id"] for event in selected_regular}
+    reports = highlighted_events + [event for event in regular_events if event["memory_id"] in selected_ids]
+    grouped_events = group_report_events(reports)
+    overview = analyzer.summarize_report(grouped_events, reference)
+    if chat_note:
+        overview["chat_digest_note"] = chat_note
+    date = str(moment.date())
+    headline = "早报" if edition == "am" else "晚报"
+    report_id = stable_id("report", date, edition)
+    contents = {"headline": headline, "llm_enabled": bool(settings.get("MAGPIE_API_KEY")),
+                "overview": overview, "events": reports}
+    exists = bool(db.rows("SELECT 1 FROM reports WHERE memory_id=?", (report_id,)))
+    stamp = now()
+    with db.connect() as conn:
+        conn.execute("""
+            INSERT INTO reports VALUES (?,?,?,?,?) ON CONFLICT(day,edition) DO UPDATE SET
+            created_at=excluded.created_at,content=excluded.content
+            """, (report_id, date, edition, stamp, json.dumps(contents, ensure_ascii=False)))
+    atomic_text(settings.data / "reports" / f"{date}_{edition}.md",
+                _report_markdown(date, headline, overview, grouped_events))
+    if not exists and reports:
+        try:
+            notify(settings, db, f"信息雷达{headline}", f"已整理 {len(reports)} 条信息。")
+        except Exception as error:
+            log.warning("Report notification failed (%s)", type(error).__name__)
+    if edition == "pm":
+        weekly_reflection(settings, db, notes, moment)
+    if settings.flag("MEMORY_VECTOR_ENABLED", True):
+        try:
+            vectors = VectorStore(settings)
+            vectors.ensure()
+            vectors.index_new_events(db)
+            vectors.index_changed_memory(db, notes)
+        except Exception as error:
+            log.warning("Event vector indexing deferred (%s)", type(error).__name__)
+    return {"report_id": report_id, "events": len(reports)}
+
+
+def main() -> None:
+    cli = argparse.ArgumentParser(description="Build the morning or evening digest")
+    cli.add_argument("--dry-run", action="store_true")
+    cli.add_argument("--edition", choices=("am", "pm"))
+    cli.add_argument("--reanalyze-recent", action="store_true", help="Re-analyze active items from the last 36 hours")
+    args = cli.parse_args()
+    settings = Settings.load()
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "edition": args.edition or "auto",
+                          "magpie_configured": bool(settings.get("MAGPIE_API_KEY"))}))
+        return
+    print(json.dumps(run(settings, args.edition, reanalyze_recent=args.reanalyze_recent)))
+
+
+if __name__ == "__main__":
+    main()

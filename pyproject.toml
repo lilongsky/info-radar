@@ -1,0 +1,32 @@
+[project]
+name = "info-radar"
+version = "0.1.0"
+description = "本地优先的个人信息雷达：多源采集、LLM 筛选摘要、日报推送"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "lilongsky" }]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi",
+    "feedparser",
+    "httpx",
+    "imagehash",
+    "imap-tools",
+    "pillow",
+    "pyobjc-framework-Quartz; sys_platform == 'darwin'",
+    "pyobjc-framework-Vision; sys_platform == 'darwin'",
+    "python-dotenv",
+    "python-multipart",
+    "py-vapid",
+    "pywebpush",
+    "pyyaml",
+    "requests",
+    "uvicorn[standard]",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

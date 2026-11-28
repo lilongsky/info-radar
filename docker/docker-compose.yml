@@ -1,0 +1,18 @@
+services:
+  rsshub:
+    image: diygod/rsshub:latest
+    container_name: info-radar-rsshub
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:11200:1200"
+    environment:
+      NODE_ENV: production
+      CACHE_TYPE: memory
+      CACHE_EXPIRE: "600"
+      REQUEST_TIMEOUT: "15000"
+      # 如有需要让 RSSHub 走宿主机代理，可取消下一行注释（OrbStack 下宿主机可用 host.docker.internal）
+      # PROXY_URI: http://host.docker.internal:7890
+    deploy:
+      resources:
+        limits:
+          memory: 512M

@@ -1,0 +1,41 @@
+accounts:
+  - id: qq_main
+    host: imap.qq.com
+    port: 993
+    username: "your_qq@qq.com"
+    password_env: EMAIL_QQ_PASSWORD
+    folders: ["INBOX"]          # 建议在邮箱里建个 "Newsletters" 自动分类文件夹更干净
+    readonly: true              # 强制使用 IMAP EXAMINE 只读模式，绝不把未读标记为已读！
+    expected_interval_hours: 24
+
+  - id: gmail_tech
+    host: imap.gmail.com
+    port: 993
+    username: "your_name@gmail.com"
+    password_env: EMAIL_GMAIL_PASSWORD
+    folders: ["INBOX"]
+    readonly: true
+    use_proxy: false            # 若需走代理，在连接前由 proxychains/TUN 接管
+    expected_interval_hours: 24
+
+# 本地硬过滤（命中即直接丢弃，0 Token 消耗、绝对不进 radar.db 记忆库）
+filters:
+  skip_subject_keywords:
+    - "验证码"
+    - "动态码"
+    - "登录验证"
+    - "安全提醒"
+    - "verification code"
+    - "one-time password"
+    - "OTP"
+    - "reset your password"
+  skip_sender_patterns:
+    - "no-reply@accounts."
+    - "marketing@"
+    - "edm@"
+  # 高优先级白名单（绕过长度阈值，直接送 LLM 摘要并按需推通知）
+  priority_senders:
+    - "github.com"
+    - "substack.com"
+    - "changelog@"
+    - "billing@"

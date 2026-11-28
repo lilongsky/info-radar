@@ -1,0 +1,7 @@
+rss_sources:
+  # 示例：配合 docker/docker-compose.yml 中的 RSSHub 或标准 Atom/RSS 源使用
+  # - id: example_feed
+  #   name: 示例技术订阅
+  #   source: manual
+  #   url: http://127.0.0.1:11200/example/feed
+  #   expected_interval_hours: 12
