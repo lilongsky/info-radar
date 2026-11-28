@@ -70,6 +70,7 @@ function handleSessionExpired() {
   closeChannelMenus();
   clearReports();
   resetMemoryEditor();
+  constitutionText = null;
   allMemoryNotes = [];
   memoryNotesExpanded = false;
   notesSearchInput.value = "";
@@ -803,6 +804,12 @@ readerDialog.addEventListener("close", () => {
 
 /* Event Card Actions & Feedback */
 const feedbackState = new Map();
+// 每条内容当前渲染出的卡片都会登记一个刷新函数；日报重新渲染后，进行中的反馈完成时也能更新新卡片。
+const feedbackViews = new Map();
+
+function notifyFeedback(eventId) {
+  for (const apply of feedbackViews.get(eventId) || []) apply();
+}
 
 function resolvePrimaryUrl(event) {
   const sources = Array.isArray(event.sources) ? event.sources.filter(source => isHttpUrl(source?.url)) : [];
@@ -889,45 +896,44 @@ function renderEventFooter(event, video) {
   }
 
   const voteButtons = [];
-  function syncDisabled(disabled) {
-    for (const peer of [...voteButtons, noteSave]) peer.disabled = disabled;
+  function applyFeedbackState() {
+    const state = feedbackState.get(event.memory_id);
+    const vote = state ? state.vote : event.vote;
+    voteButtons.forEach((peer, index) => {
+      peer.setAttribute("aria-pressed", String((index === 0 ? 1 : -1) === vote));
+    });
+    for (const peer of [...voteButtons, noteSave]) peer.disabled = Boolean(state?.pending);
+    if (noteToggle && state && !state.pending) {
+      const hasNote = Boolean((state.note || "").trim());
+      noteToggle.dataset.hasNote = String(hasNote);
+      noteToggle.setAttribute("aria-label", hasNote ? "已批注" : "批注");
+      noteToggle.title = hasNote ? "已批注" : "批注";
+    }
   }
 
   async function submitFeedback(voteValue) {
     const existing = feedbackState.get(event.memory_id);
     if (existing?.pending) return;
     const submittedNote = noteInput.value;
-    feedbackState.set(event.memory_id, {
+    const previous = {
       vote: existing ? existing.vote : event.vote,
       note: existing ? existing.note : (event.note || ""),
-      pending: true,
-    });
-    syncDisabled(true);
+      pending: false,
+    };
+    feedbackState.set(event.memory_id, {...previous, pending: true});
+    notifyFeedback(event.memory_id);
     try {
       await api("/api/feedback", "POST", {event_id: event.memory_id, vote: voteValue, note: submittedNote});
       event.vote = voteValue;
       event.note = submittedNote;
       feedbackState.set(event.memory_id, {vote: voteValue, note: submittedNote, pending: false});
-      voteButtons.forEach((peer, index) => {
-        const peerVote = index === 0 ? 1 : -1;
-        peer.setAttribute("aria-pressed", String(peerVote === voteValue));
-      });
       const hasNote = Boolean(submittedNote.trim());
-      if (noteToggle) {
-        noteToggle.dataset.hasNote = String(hasNote);
-        noteToggle.setAttribute("aria-label", hasNote ? "已批注" : "批注");
-        noteToggle.title = hasNote ? "已批注" : "批注";
-      }
       status(hasNote ? "反馈与批注已保存" : (voteValue === 1 ? "将多推荐此类内容" : "将减少此类内容"));
     } catch (error) {
-      feedbackState.set(event.memory_id, {
-        vote: existing ? existing.vote : event.vote,
-        note: existing ? existing.note : (event.note || ""),
-        pending: false,
-      });
+      feedbackState.set(event.memory_id, previous);
       status(error.message);
     } finally {
-      syncDisabled(false);
+      notifyFeedback(event.memory_id);
     }
   }
 
@@ -955,7 +961,11 @@ function renderEventFooter(event, video) {
     submitFeedback(activeVote === -1 ? -1 : 1);
   });
 
-  if (storedState?.pending) syncDisabled(true);
+  if (hasFullContent) {
+    if (!feedbackViews.has(event.memory_id)) feedbackViews.set(event.memory_id, new Set());
+    feedbackViews.get(event.memory_id).add(applyFeedbackState);
+    if (storedState?.pending) applyFeedbackState();
+  }
 
   curate.append(...voteButtons);
   if (noteToggle) curate.append(noteToggle);
@@ -1125,6 +1135,7 @@ function renderReportsEmpty() {
 
 function renderActiveReport(focusTarget) {
   const container = $("#reports");
+  feedbackViews.clear(); // 旧卡片即将被替换，新卡片渲染时会重新登记
   if (!latestReports.length) {
     renderReportsEmpty();
     updateNavTitle();
@@ -1243,20 +1254,22 @@ function renderActiveReport(focusTarget) {
 
     channelBar.replaceChildren();
     railChannelList.replaceChildren();
-    const showChannels = Boolean(selectedGroup && selectedGroup.channels.size > 1);
+    // 只有一个来源时，「全部」就等于该来源：始终提供它的频道筛选。
+    const channelGroup = selectedGroup || (groups.size === 1 ? groups.values().next().value : null);
+    const showChannels = Boolean(channelGroup && channelGroup.channels.size > 1);
     channelBar.hidden = !showChannels;
     railChannelList.hidden = !showChannels;
     if (!showChannels) return;
 
-    const channelNames = [null, ...selectedGroup.channels];
+    const channelNames = [null, ...channelGroup.channels];
     const mobileChannelBtns = [];
     const railChannelBtns = [];
 
     function selectChannel(chIdx, name) {
       syncPressed(mobileChannelBtns, chIdx);
       syncPressed(railChannelBtns, chIdx);
-      selectedGroup.cards.forEach((card, index) => {
-        card.hidden = name !== null && selectedGroup.events[index].channel_name !== name;
+      channelGroup.cards.forEach((card, index) => {
+        card.hidden = name !== null && channelGroup.events[index].channel_name !== name;
       });
     }
 
@@ -1349,16 +1362,11 @@ function renderActiveReport(focusTarget) {
   }
 
   // 多来源可按来源筛选；即使只有一个来源，只要它包含多个频道也要保留筛选栏。
-  const singleGroup = groups.size === 1 ? [...groups.values()][0] : null;
+  const singleGroup = groups.size === 1 ? groups.values().next().value : null;
   filters.hidden = !(groups.size > 1 || singleGroup?.channels.size > 1);
-
-  if (singleGroup && singleGroup.channels.size > 1) {
-    // 单来源时来源胶囊没有意义：直接选中该来源并展示频道筛选。
-    sourceBar.hidden = true;
-    selectSource(singleGroup.tabIndex, singleGroup);
-  } else {
-    selectSource(0, null);
-  }
+  // 单来源时来源胶囊没有意义（「全部」即该来源），只显示频道筛选。
+  sourceBar.hidden = groups.size < 2;
+  selectSource(0, null);
   const overview = renderOverview(content, groups, group => {
     selectSource(group.tabIndex, group);
     scrollToElement(sections);
@@ -1387,6 +1395,7 @@ function clearReports() {
   reportsRequestVersion += 1;
   eventDetailCache.clear();
   feedbackState.clear();
+  feedbackViews.clear();
   latestReports = [];
   activeReportIndex = 0;
   if (lightbox.open) lightbox.close();
@@ -1415,9 +1424,13 @@ let selectedNote;
 let noteSelectVersion = 0;
 let allMemoryNotes = [];
 let memoryNotesExpanded = false;
-let constitutionText = "";
+let constitutionText = null; // null：尚未从服务端读到，禁止打开以免用空白内容覆盖原文
 let editorTarget = null;
-let editorOriginal = "";
+let editorConfirmed = ""; // 当前文档已确认写入服务端的版本
+// 已提交但尚未确认的保存：docKey → {text, seq}。草稿判断以它为基准，保存按提交顺序串行执行。
+const pendingSaves = new Map();
+let saveSeq = 0;
+let saveQueue = Promise.resolve();
 let memoryListScroll = 0;
 const memoryInitialVisible = 12;
 const memoryTypeOrder = ["preferences", "entities", "topics", "feedbacks"];
@@ -1429,8 +1442,15 @@ const noteSave = $("#note-save");
 const noteDirty = $("#note-dirty");
 const constitutionRow = $("#constitution-row");
 
+const docKey = target => (target.kind === "constitution" ? "constitution" : `note:${target.id}`);
+
+function editorBaseline() {
+  const pending = editorTarget && pendingSaves.get(docKey(editorTarget));
+  return pending ? pending.text : editorConfirmed;
+}
+
 function editorIsDirty() {
-  return Boolean(editorTarget) && noteText.value !== editorOriginal;
+  return Boolean(editorTarget) && noteText.value !== editorBaseline();
 }
 
 function confirmDiscard() {
@@ -1439,9 +1459,18 @@ function confirmDiscard() {
 
 function syncEditorState(message) {
   const dirty = editorIsDirty();
+  const saving = Boolean(editorTarget) && pendingSaves.has(docKey(editorTarget));
   noteSave.disabled = !dirty;
   noteDirty.classList.toggle("is-dirty", dirty);
-  noteDirty.textContent = dirty ? "未保存" : (message || "");
+  noteDirty.textContent = dirty ? "未保存" : saving ? "正在保存…" : (message || "");
+}
+
+function setMemoryLoading(loading) {
+  constitutionRow.disabled = loading;
+  constitutionRow.setAttribute("aria-busy", String(loading));
+  constitutionRow.querySelector(".row-subtitle").textContent = loading
+    ? "正在加载…"
+    : "指导日报筛选、评分权重与破茧探索方向";
 }
 
 function markCurrentRow() {
@@ -1469,7 +1498,8 @@ function enterEditingView() {
 
 function openEditor(target, {title, type, description, text}, {auto = false} = {}) {
   editorTarget = target;
-  editorOriginal = text;
+  editorConfirmed = text;
+  const pending = pendingSaves.get(docKey(target));
   selectedNote = target.kind === "note" ? target.id : undefined;
   const badge = $("#note-type-badge");
   badge.textContent = memoryTypeLabels.get(type) || (type === "constitution" ? "兴趣宪法" : type) || "";
@@ -1478,7 +1508,7 @@ function openEditor(target, {title, type, description, text}, {auto = false} = {
   $("#note-title").textContent = title;
   $("#note-desc").textContent = description || "";
   $("#note-desc").hidden = !description;
-  noteText.value = text;
+  noteText.value = pending ? pending.text : text;
   noteText.placeholder = target.kind === "constitution" ? "描述你关注与排除的主题、评分偏好与破茧方向…" : "";
   $("#note-empty").hidden = true;
   noteForm.hidden = false;
@@ -1490,7 +1520,7 @@ function openEditor(target, {title, type, description, text}, {auto = false} = {
 function resetMemoryEditor() {
   noteSelectVersion += 1;
   editorTarget = null;
-  editorOriginal = "";
+  editorConfirmed = "";
   selectedNote = undefined;
   noteText.value = "";
   noteForm.hidden = true;
@@ -1518,6 +1548,7 @@ function selectConstitution(options = {}) {
     markCurrentRow();
     return;
   }
+  if (constitutionText === null) return;
   if (!confirmDiscard()) return;
   openEditor({kind: "constitution"}, {
     title: "个人兴趣宪法",
@@ -1643,48 +1674,77 @@ noteText.addEventListener("keydown", event => {
   }
 });
 window.addEventListener("beforeunload", event => {
-  if (editorIsDirty()) event.preventDefault();
+  if (editorIsDirty() || pendingSaves.size) event.preventDefault();
 });
 
 let memoryLoadVersion = 0;
 async function memory() {
   const loadVersion = ++memoryLoadVersion;
-  noteSelectVersion += 1;
-  const [rules, index] = await Promise.all([api("/api/constitution"), api("/api/memory/index")]);
+  const firstLoad = constitutionText === null;
+  if (firstLoad) setMemoryLoading(true);
+  let rules;
+  let index;
+  try {
+    [rules, index] = await Promise.all([api("/api/constitution"), api("/api/memory/index")]);
+  } catch (error) {
+    if (loadVersion === memoryLoadVersion && constitutionText === null) {
+      constitutionRow.querySelector(".row-subtitle").textContent = "加载失败，再次轻点「记忆」重试";
+    }
+    throw error;
+  }
   if (loadVersion !== memoryLoadVersion || currentView !== "memory") return;
-  constitutionText = rules.text || "";
+  // 有排队中的宪法保存时，服务端读回的可能是旧版本，以保存结果为准。
+  if (!pendingSaves.has("constitution")) constitutionText = rules.text || "";
   allMemoryNotes = index.notes || [];
-  memoryNotesExpanded = false;
-  notesSearchInput.value = "";
+  if (firstLoad) {
+    memoryNotesExpanded = false;
+    setMemoryLoading(false);
+  }
   $("#notes-count").textContent = `${numberFormat.format(allMemoryNotes.length)} 条`;
-  resetMemoryEditor();
   renderMemoryNotes();
-  if (isDesktop()) selectConstitution({auto: true});
+  // 只在回包这一刻判断：编辑器没有内容时才自动选中；未修改的宪法同步为最新版本；有草稿则原样保留。
+  if (!editorTarget) {
+    if (isDesktop()) selectConstitution({auto: true});
+  } else if (editorTarget.kind === "constitution" && !editorIsDirty() && !pendingSaves.has("constitution")) {
+    editorConfirmed = constitutionText;
+    noteText.value = constitutionText;
+    syncEditorState();
+  }
 }
 
-noteForm.addEventListener("submit", async event => {
-  event.preventDefault();
-  if (!editorTarget || noteSave.disabled) return;
-  // 记住发起保存的文档；响应只回写这份文档，不影响期间切换到的其他文档。
-  const target = editorTarget;
-  const text = noteText.value;
+function saveDocument(target, text) {
+  const key = docKey(target);
+  const seq = ++saveSeq;
+  pendingSaves.set(key, {text, seq});
   const isCurrent = () => sameEditorTarget(editorTarget, target);
-  noteSave.disabled = true;
-  try {
-    if (target.kind === "constitution") {
-      await api("/api/constitution", "PUT", {text});
-      constitutionText = text;
-    } else {
-      await api("/api/memory/notes/" + encodeURIComponent(target.id), "PUT", {text});
+  const isLatest = () => pendingSaves.get(key)?.seq === seq;
+  // 串行执行，保证服务端按提交顺序收到、页面按提交顺序处理响应。
+  saveQueue = saveQueue.then(async () => {
+    try {
+      if (target.kind === "constitution") {
+        await api("/api/constitution", "PUT", {text});
+        constitutionText = text;
+      } else {
+        await api("/api/memory/notes/" + encodeURIComponent(target.id), "PUT", {text});
+      }
+      if (isCurrent()) editorConfirmed = text;
+      if (!isLatest()) return; // 之后还有更新的版本在排队，由它来收尾
+      pendingSaves.delete(key);
+      status(target.kind === "constitution" ? "兴趣宪法已保存" : "记忆已保存");
+      if (isCurrent()) syncEditorState("已保存");
+    } catch (error) {
+      if (isLatest()) pendingSaves.delete(key);
+      status(error.message);
+      if (isCurrent()) syncEditorState();
     }
-    status(target.kind === "constitution" ? "兴趣宪法已保存" : "记忆已保存");
-    if (!isCurrent()) return;
-    editorOriginal = text;
-    syncEditorState("已保存");
-  } catch (error) {
-    status(error.message);
-    if (isCurrent()) syncEditorState();
-  }
+  });
+}
+
+noteForm.addEventListener("submit", event => {
+  event.preventDefault();
+  if (!editorIsDirty()) return;
+  saveDocument(editorTarget, noteText.value);
+  syncEditorState();
 });
 
 /* Collect & Refresh */
@@ -2498,7 +2558,11 @@ window.addEventListener("resize", () => {
 });
 
 async function show(view) {
-  if (view !== currentView && currentView === "memory" && !confirmDiscard()) return;
+  if (view !== currentView && currentView === "memory") {
+    if (!confirmDiscard()) return;
+    // 已确认放弃：真正清掉草稿状态，避免之后刷新页面仍提示未保存。
+    resetMemoryEditor();
+  }
   const sameView = view === currentView && !$("#content").hidden;
   currentView = view;
   if (view !== "sources") closeChannelMenus();
@@ -2578,6 +2642,7 @@ $("#logout").addEventListener("click", async () => {
   }
   clearReports();
   resetMemoryEditor();
+  constitutionText = null;
   await load();
 });
 
