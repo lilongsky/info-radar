@@ -1465,7 +1465,7 @@ function docState(target) {
   const key = docKey(target);
   if (!docs.has(key)) {
     docs.set(key, {
-      target, confirmed: null, revision: 0, readSeq: 0, appliedRead: 0,
+      target, confirmed: null, revision: 0, readSeq: 0, appliedRead: 0, appliedMeta: 0,
       pending: null, draft: null, failed: false,
       meta: target.kind === "constitution" ? constitutionMeta : null,
     });
@@ -1506,6 +1506,22 @@ function syncEditorState(message) {
   noteDirty.textContent = dirty
     ? (doc?.failed ? "未保存 · 上次保存失败" : "未保存")
     : doc?.pending ? "正在保存…" : (message || "");
+}
+
+/* 只有登录状态下、编辑器可见时才允许把草稿取进编辑器；登录页上一律不动草稿。 */
+const signedIn = () => !$("#content").hidden;
+
+function docTitle(target) {
+  return docState(target).meta?.title || (target.kind === "constitution" ? "个人兴趣宪法" : "记忆");
+}
+
+/* 告知某份文档留有草稿；登录状态下附带「返回编辑」，登录页上只说明登录后可继续。 */
+function announceDraft(target, message) {
+  if (!signedIn()) {
+    status(`${message}，重新登录后可在「记忆」中继续编辑`, {persist: true});
+    return;
+  }
+  status(message, {persist: true, actionLabel: "返回编辑", onAction: () => reopenDocument(target)});
 }
 
 /* 宪法入口是否可用只由文档状态决定：读到过正文或有本地草稿即可打开，与哪次加载成功无关。 */
@@ -1566,8 +1582,11 @@ async function readDocument(target) {
   const data = target.kind === "constitution"
     ? await api("/api/constitution")
     : await api("/api/memory/notes/" + encodeURIComponent(target.id));
-  if (target.kind === "note") {
+  // 笔记信息只取最新发起的那次读取（我们不写它，所以只需按读取顺序判断）；
+  // 正文还要额外让位于读取发起后的写入，见下方 fresh。
+  if (target.kind === "note" && readId > doc.appliedMeta) {
     doc.meta = {title: data.title, type: data.type, description: data.description};
+    doc.appliedMeta = readId;
     if (isEditing(target)) renderEditorHeader();
   }
   const fresh = doc.revision === revision && !doc.pending && readId > doc.appliedRead;
@@ -1595,6 +1614,7 @@ function refreshEditorFrom(target) {
 }
 
 function openEditor(target, {auto = false} = {}) {
+  if (!signedIn()) return false; // 登录页上不打开，草稿留在文档状态里
   const doc = docState(target);
   editorTarget = target;
   renderEditorHeader();
@@ -1608,6 +1628,7 @@ function openEditor(target, {auto = false} = {}) {
   markCurrentRow();
   updateDraftIndicators();
   if (!auto) enterEditingView();
+  return true;
 }
 
 function resetMemoryEditor() {
@@ -1689,7 +1710,10 @@ async function selectMemoryNote(note, {auto = false} = {}) {
     if (editorIsDirty() && !(dirtyAtRequest && noteText.value === textAtRequest)) {
       if (noteText.value === textAtRequest) {
         // 用户没再输入，是保存失败让它变成了未保存：保留为草稿后照常切换，不让用户为此做选择。
+        const previous = editorTarget;
         stashEditorDraft();
+        if (openEditor(target, {auto})) announceDraft(previous, `「${docTitle(previous)}」保存失败，草稿已保留`);
+        return;
       } else if (!confirmDiscard()) {
         return;
       }
@@ -1810,7 +1834,7 @@ async function memory() {
     if (loadVersion === memoryLoadVersion) syncConstitutionRow({failed: true});
     throw error;
   }
-  if (loadVersion !== memoryLoadVersion || currentView !== "memory") return;
+  if (loadVersion !== memoryLoadVersion || currentView !== "memory" || !signedIn()) return;
   allMemoryNotes = index.notes || [];
   if (firstLoad) memoryNotesExpanded = false;
   $("#notes-count").textContent = `${numberFormat.format(allMemoryNotes.length)} 条`;
@@ -1841,13 +1865,18 @@ function saveDocument(target, text) {
       }
       doc.confirmed = text;
       doc.revision += 1;
+      if (!isLatest()) return; // 之后还有更新的版本在排队，由它来收尾；较早的应答不碰草稿
+      doc.pending = null;
       if (doc.draft === text) {
         doc.draft = null;
         updateDraftIndicators();
       }
-      if (!isLatest()) return; // 之后还有更新的版本在排队，由它来收尾
-      doc.pending = null;
-      status(target.kind === "constitution" ? "兴趣宪法已保存" : "记忆已保存");
+      if (doc.draft != null) {
+        // 保存的是较早的版本，最新修改仍是草稿：如实告知，不说「已保存」。
+        announceDraft(target, `「${docTitle(target)}」已保存较早的版本，最新修改仍是草稿`);
+      } else {
+        status(target.kind === "constitution" ? "兴趣宪法已保存" : "记忆已保存");
+      }
       if (isEditing(target)) syncEditorState("已保存");
     } catch (error) {
       doc.revision += 1;
@@ -1864,22 +1893,33 @@ function saveDocument(target, text) {
         if (doc.draft == null) doc.draft = text;
         doc.failed = true;
         updateDraftIndicators();
-        status(`「${title()}」保存失败，草稿已保留`, {
-          persist: true,
-          actionLabel: "返回编辑",
-          onAction: () => reopenDocument(target),
-        });
+        announceDraft(target, `「${title()}」保存失败，草稿已保留`);
       }
     }
   });
 }
 
 async function reopenDocument(target) {
-  if (currentView !== "memory") {
-    // 刷新失败（例如断网）不应妨碍打开本地草稿：show 已切到记忆页，忽略加载错误继续。
-    await show("memory").catch(error => status(error.message));
+  if (!signedIn()) {
+    status("请先登录，登录后可在「记忆」中继续编辑草稿。", {persist: true});
+    return;
   }
-  if (currentView !== "memory") return;
+  const doc = docState(target);
+  const hasLocal = doc.draft != null || doc.pending || doc.confirmed !== null;
+  // 切到记忆页并在后台刷新，但不等它：本地已有内容就立即打开。
+  const loading = currentView !== "memory"
+    ? show("memory").catch(error => status(error.message))
+    : null;
+  if (currentView !== "memory") return; // 用户在确认框里取消了离开
+  if (hasLocal && doc.meta) {
+    if (target.kind === "constitution") selectConstitution();
+    else selectMemoryNote({memory_id: target.id, ...doc.meta});
+    return;
+  }
+  // 本地没有内容才等待加载；期间用户若已选了别的文档，就不再替他切换。
+  const selectionAtStart = noteSelectVersion;
+  await loading;
+  if (currentView !== "memory" || noteSelectVersion !== selectionAtStart) return;
   if (target.kind === "constitution") selectConstitution();
   else selectMemoryNote(allMemoryNotes.find(note => note.memory_id === target.id) || {memory_id: target.id});
 }
@@ -2735,7 +2775,20 @@ function showLogin() {
   document.body.classList.remove("is-scrolled", "memory-editing");
 }
 
+function announceStoredDrafts() {
+  const withDraft = [...docs.values()].filter(doc => doc.draft != null);
+  if (!withDraft.length) return;
+  const first = withDraft[0].target;
+  const message = withDraft.length === 1
+    ? `「${docTitle(first)}」有未保存的草稿`
+    : `有 ${withDraft.length} 份记忆草稿尚未保存`;
+  status(message, {persist: true, actionLabel: "返回编辑", onAction: () => reopenDocument(first)});
+}
+
 async function load() {
+  // 登录前后的切换不能让编辑器里残留内容触发「放弃修改」确认，先转存为草稿。
+  stashEditorDraft();
+  resetMemoryEditor();
   try {
     await show("reports");
     $("#login").hidden = true;
@@ -2743,6 +2796,7 @@ async function load() {
     $("#logout-group").hidden = tailnetAuth;
     updateScrollState();
     status("");
+    announceStoredDrafts();
   } catch (error) {
     clearReports();
     stashEditorDraft();
