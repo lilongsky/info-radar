@@ -1,8 +1,12 @@
 const $ = selector => document.querySelector(selector);
 let tailnetAuth = false;
+const desktopQuery = window.matchMedia?.("(min-width: 900px)");
+const coarsePointer = window.matchMedia?.("(pointer: coarse)");
+const isDesktop = () => desktopQuery?.matches ?? window.innerWidth >= 900;
 
+/* Toast / HUD */
 let statusTimer;
-function status(text, {persist = false, duration = 3600, actionLabel, onAction} = {}) {
+function status(text, {persist = false, duration = 3200, actionLabel, onAction} = {}) {
   clearTimeout(statusTimer);
   const node = $("#status");
   node.replaceChildren();
@@ -28,7 +32,6 @@ $("#status").addEventListener("click", () => status(""));
 /* Theme Management (Auto / Light / Dark) */
 const themeStorageKey = "radar-theme";
 const themeOrder = ["auto", "light", "dark"];
-const themeLabels = new Map([["auto", "主题：自动"], ["light", "主题：浅色"], ["dark", "主题：深色"]]);
 const darkMedia = window.matchMedia?.("(prefers-color-scheme: dark)");
 let currentThemeMode = (() => {
   try {
@@ -44,16 +47,17 @@ function applyTheme(mode) {
   currentThemeMode = chosen;
   if (chosen === "auto") delete document.documentElement.dataset.theme;
   else document.documentElement.dataset.theme = chosen;
-  $("#theme-toggle").textContent = themeLabels.get(chosen);
+  for (const option of document.querySelectorAll("[data-theme-value]")) {
+    option.setAttribute("aria-checked", String(option.dataset.themeValue === chosen));
+  }
   const isDark = chosen === "dark" || (chosen === "auto" && darkMedia?.matches);
-  $("#theme-meta")?.setAttribute("content", isDark ? "#0b110f" : "#f6f5f1");
+  $("#theme-meta")?.setAttribute("content", isDark ? "#000000" : "#f2f2f7");
   try { localStorage.setItem(themeStorageKey, chosen); } catch {}
 }
 
-$("#theme-toggle").addEventListener("click", () => {
-  const next = themeOrder[(themeOrder.indexOf(currentThemeMode) + 1) % themeOrder.length];
-  applyTheme(next);
-});
+for (const option of document.querySelectorAll("[data-theme-value]")) {
+  option.addEventListener("click", () => applyTheme(option.dataset.themeValue));
+}
 darkMedia?.addEventListener?.("change", () => {
   if (currentThemeMode === "auto") applyTheme("auto");
 });
@@ -65,19 +69,11 @@ function handleSessionExpired() {
   handlingUnauthorized = true;
   closeChannelMenus();
   clearReports();
-  selectedNote = undefined;
+  resetMemoryEditor();
   allMemoryNotes = [];
   memoryNotesExpanded = false;
-  $("#notes-search").value = "";
-  $("#notes-search").hidden = true;
-  $("#notes-toggle-more").hidden = true;
-  $("#note-form").hidden = true;
-  $("#note-empty").hidden = false;
-  $("#note-text").value = "";
-  $("#login").hidden = false;
-  $("#content").hidden = true;
-  $("#desktop-nav").hidden = true;
-  $("#logout").hidden = true;
+  notesSearchInput.value = "";
+  showLogin();
   status("登录状态已过期，请重新输入访问口令。", {persist: true});
 }
 
@@ -126,20 +122,41 @@ function createButton(text, className) {
   return button;
 }
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+function icon(name, className = "icon") {
+  if (typeof document.createElementNS !== "function") return element("span", null, className);
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", className);
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(SVG_NS, "use");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
+
 const sourceLabels = new Map([
   ["bilibili", "B站"], ["coolapk", "酷安"], ["xiaoheihe", "小黑盒"],
   ["wechat_mp", "公众号"], ["wechat_group", "微信"], ["qq_group", "QQ"],
   ["tg_group", "TG"], ["xiaohongshu", "小红书"], ["email", "邮件"], ["manual", "我的投喂"],
 ]);
-const sourceIcons = new Map([
-  ["bilibili", "📺"], ["coolapk", "📱"], ["xiaoheihe", "🎮"], ["wechat_mp", "📰"], ["manual", "📌"],
+const sourceGlyphs = new Map([
+  ["bilibili", "B"], ["coolapk", "酷"], ["xiaoheihe", "盒"], ["wechat_mp", "公"], ["wechat_group", "微"],
+  ["qq_group", "Q"], ["tg_group", "T"], ["xiaohongshu", "红"], ["email", "@"], ["manual", "投"],
 ]);
 const memoryTypeLabels = new Map([
-  ["feedbacks", "反馈偏好"], ["entities", "实体记忆"], ["preferences", "偏好规则"], ["notes", "长期笔记"],
+  ["preferences", "偏好规则"], ["entities", "实体记忆"], ["topics", "主题笔记"], ["feedbacks", "反馈偏好"],
+  ["notes", "长期笔记"],
 ]);
 const sourceLabel = source => sourceLabels.get(source) || source || "其他来源";
 const numberFormat = new Intl.NumberFormat("zh-CN");
 const pad = value => String(value).padStart(2, "0");
+
+function sourceDot(source, className = "src-dot") {
+  const dot = element("span", sourceGlyphs.get(source) || (sourceLabel(source) || "·").slice(0, 1), className);
+  if (source) dot.dataset.source = source;
+  dot.setAttribute("aria-hidden", "true");
+  return dot;
+}
 
 function formatCompactCount(count) {
   if (!Number.isFinite(count)) return "";
@@ -162,6 +179,16 @@ function formatRelativeTime(iso) {
   const diffHour = Math.round(diffMin / 60);
   if (diffHour < 48) return `${diffHour} 小时前`;
   return `${Math.round(diffHour / 24)} 天前`;
+}
+
+function formatFeedTime(iso) {
+  const date = new Date(iso || NaN);
+  if (Number.isNaN(date.getTime())) return "";
+  const diffMin = Math.round((Date.now() - date.getTime()) / 60000);
+  if (diffMin >= 0 && diffMin < 1) return "刚刚";
+  if (diffMin >= 0 && diffMin < 60) return `${diffMin} 分钟前`;
+  if (diffMin >= 0 && diffMin < 24 * 60) return `${Math.round(diffMin / 60)} 小时前`;
+  return formatTimeStamp(iso);
 }
 
 function isHttpUrl(url) {
@@ -244,18 +271,19 @@ function renderMeta(entry, video) {
   }
   const bucket = entry.discovery_bucket || entry.extra?.discovery_bucket;
   if (bucket === "serendipity") {
-    bar.append(element("span", "🎲 破茧探索", "discovery-badge serendipity"));
+    bar.append(element("span", "破茧探索", "discovery-badge serendipity"));
   } else if (bucket === "follow_core") {
-    bar.append(element("span", "⭐ 核心关注", "discovery-badge core"));
+    bar.append(element("span", "核心关注", "discovery-badge core"));
   } else if (bucket === "follow_longtail") {
-    bar.append(element("span", "🌱 长尾唤醒", "discovery-badge longtail"));
+    bar.append(element("span", "长尾唤醒", "discovery-badge longtail"));
   }
-  if (entry.channel_name) bar.append(element("span", entry.channel_name));
-  if (entry.author && entry.author !== entry.channel_name) bar.append(element("span", entry.author));
-  const stamp = formatTimeStamp(entry.timestamp);
+  if (entry.channel_name) bar.append(element("span", entry.channel_name, "meta-text"));
+  if (entry.author && entry.author !== entry.channel_name) bar.append(element("span", entry.author, "meta-text"));
+  const stamp = formatFeedTime(entry.timestamp);
   if (stamp) {
     const time = element("time", stamp);
     time.dateTime = entry.timestamp;
+    time.title = formatTimeStamp(entry.timestamp);
     bar.append(time);
   }
   if (video) {
@@ -295,6 +323,7 @@ function showLightboxImage() {
   const current = element("img");
   current.id = lightboxImage.id;
   current.alt = image.caption || "图片";
+  current.draggable = false;
   current.addEventListener("error", () => {
     if (lightbox.open && lightboxImage === current) {
       current.src = mediaUrl(image.proxy_url, {width: 960});
@@ -306,7 +335,7 @@ function showLightboxImage() {
   current.src = image.proxy_url;
   lightboxCaption.textContent = image.caption || "";
   lightboxCaption.hidden = !image.caption;
-  $("#lightbox-counter").textContent = `${lightboxIndex + 1} / ${lightboxImages.length}`;
+  $("#lightbox-counter").textContent = lightboxImages.length > 1 ? `${lightboxIndex + 1} / ${lightboxImages.length}` : "";
 }
 
 function openLightbox(images, index, trigger) {
@@ -329,18 +358,52 @@ $("#lightbox-close").addEventListener("click", () => lightbox.close());
 $("#lightbox-prev").addEventListener("click", () => moveLightbox(-1));
 $("#lightbox-next").addEventListener("click", () => moveLightbox(1));
 lightbox.addEventListener("click", event => {
-  if (event.target === lightbox) lightbox.close();
+  if (event.target === lightbox || event.target.tagName === "FIGURE") lightbox.close();
 });
 lightbox.addEventListener("keydown", event => {
   if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
   event.preventDefault();
   moveLightbox(event.key === "ArrowLeft" ? -1 : 1);
 });
+{
+  let startX = 0;
+  let startY = 0;
+  let tracking = false;
+  const figure = lightbox.querySelector("figure");
+  figure.addEventListener("touchstart", event => {
+    if (event.touches.length !== 1) { tracking = false; return; }
+    tracking = true;
+    startX = event.touches[0].clientX;
+    startY = event.touches[0].clientY;
+  }, {passive: true});
+  figure.addEventListener("touchmove", event => {
+    if (!tracking || event.touches.length !== 1) return;
+    const dy = event.touches[0].clientY - startY;
+    const dx = event.touches[0].clientX - startX;
+    if (dy > 0 && Math.abs(dy) > Math.abs(dx)) {
+      lightboxImage.style.transform = `translateY(${dy}px) scale(${Math.max(0.85, 1 - dy / 1200)})`;
+    }
+  }, {passive: true});
+  figure.addEventListener("touchend", event => {
+    if (!tracking) return;
+    tracking = false;
+    const touch = event.changedTouches[0];
+    const dx = touch.clientX - startX;
+    const dy = touch.clientY - startY;
+    lightboxImage.style.transform = "";
+    if (dy > 110 && Math.abs(dy) > Math.abs(dx)) {
+      lightbox.close();
+    } else if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) {
+      moveLightbox(dx < 0 ? 1 : -1);
+    }
+  }, {passive: true});
+}
 lightbox.addEventListener("close", () => {
   if (lightbox.open) return;
   lightboxImages = [];
   lightboxImage.removeAttribute("src");
   lightboxImage.alt = "";
+  lightboxImage.style.transform = "";
   lightboxCaption.textContent = "";
   lightboxTrigger?.focus({preventScroll: true});
   lightboxTrigger = undefined;
@@ -357,11 +420,12 @@ function imageButton(images, index, options = {}) {
   thumbnail.loading = loading;
   if (fetchPriority) thumbnail.fetchPriority = fetchPriority;
   thumbnail.decoding = "async";
+  thumbnail.draggable = false;
   if (Number.isInteger(image.width) && image.width > 0 && Number.isInteger(image.height) && image.height > 0) {
     thumbnail.width = image.width;
     thumbnail.height = image.height;
   }
-  const retryBadge = element("span", "图片加载失败 · 点击重试", "image-retry");
+  const retryBadge = element("span", "图片加载失败 · 轻点重试", "image-retry");
   retryBadge.hidden = true;
   button.append(thumbnail, retryBadge);
 
@@ -397,7 +461,8 @@ function imageButton(images, index, options = {}) {
     retryBadge.hidden = true;
     button.setAttribute("aria-label", label);
   });
-  button.addEventListener("click", () => {
+  button.addEventListener("click", event => {
+    event.stopPropagation();
     if (retrying || retryTimer !== undefined) return;
     if (button.classList.contains("is-broken")) {
       thumbnail.loading = "eager";
@@ -417,6 +482,9 @@ function renderPreviewMedia(images, video, options) {
     const cover = images[index];
     const button = imageButton(images, index, {...options, width: 960});
     button.classList.add("video-cover");
+    const play = element("span", null, "play-badge");
+    play.append(icon("play"));
+    button.append(play);
     const duration = durationLabel(video.duration);
     if (duration) button.append(element("span", duration, "media-overlay duration"));
     const recognition = [
@@ -435,14 +503,14 @@ function renderPreviewMedia(images, video, options) {
       fetchPriority: index === 0 ? options?.fetchPriority : undefined,
     });
     if (index === 3 && images.length > 4) {
-      button.append(element("span", `+${images.length - 4} 图`, "media-overlay"));
+      button.append(element("span", `+${images.length - 4}`, "media-overlay"));
     }
     grid.append(button);
   }
   return grid;
 }
 
-/* Reader Slide-Over / Bottom Sheet */
+/* Reader Sheet (iOS page sheet / macOS centered panel) */
 const readerDialog = $("#reader-dialog");
 const readerTitle = $("#reader-title");
 const readerMeta = $("#reader-meta");
@@ -450,6 +518,7 @@ const readerHeaderMeta = $("#reader-header-meta");
 const readerBody = $("#reader-body");
 const readerExternalLink = $("#reader-external-link");
 const readerScroll = $("#reader-scroll");
+const readerHeader = $("#reader-header");
 const eventDetailCache = new Map();
 let readerTrigger;
 let activeReaderId;
@@ -552,7 +621,7 @@ function renderVideoDetails(extra, cover) {
       const container = element("div");
       container.append(element("p", `${subtitleText.slice(0, 120)}…`, "transcript-preview"));
       const fold = element("details", null, "reader-transcript");
-      fold.append(element("summary", `展开完整视频字幕（共 ${numberFormat.format(subtitleText.length)} 字）`));
+      fold.append(element("summary", `展开完整字幕（共 ${numberFormat.format(subtitleText.length)} 字）`));
       const prose = renderProse(subtitleText);
       if (prose) fold.append(prose);
       container.append(fold);
@@ -589,9 +658,6 @@ function renderEventDetail(detail, eventTitle) {
     if (images.length) {
       const figures = element("div", null, "detail-images");
       for (const [position, image] of images.entries()) {
-        if (video && image.role === "cover" && items.length === 1 && position === 0) {
-          // Keep video cover clickable in detail only if no inline images, or show compactly
-        }
         const figure = element("figure");
         figure.append(imageButton(gallery, imageOffset + position, {width: 960}));
         const caption = element("figcaption", image.caption);
@@ -647,7 +713,7 @@ async function openReader(event, trigger) {
     : (event.sources || []).find(s => isHttpUrl(s.url))?.url;
   if (isHttpUrl(primary)) {
     readerExternalLink.href = primary;
-    readerExternalLink.textContent = event.video_meta ? "去 B 站看视频 ↗" : "查看原文 ↗";
+    readerExternalLink.textContent = event.video_meta ? "去 B 站 ↗" : "原文 ↗";
     readerExternalLink.hidden = false;
   } else {
     readerExternalLink.hidden = true;
@@ -657,8 +723,10 @@ async function openReader(event, trigger) {
   const loading = element("p", "正在加载全文…", "detail-status");
   loading.setAttribute("role", "status");
   readerBody.replaceChildren(loading);
+  readerDialog.style.transform = "";
   if (!readerDialog.open) readerDialog.showModal();
   readerScroll.scrollTop = 0;
+  readerHeader.classList.remove("is-scrolled");
 
   try {
     const detail = await fetchEventDetail(event.memory_id, request.signal);
@@ -667,7 +735,7 @@ async function openReader(event, trigger) {
   } catch (error) {
     if (request.signal.aborted || token !== readerSequence || !readerDialog.open) return;
     loading.textContent = error.status === 404 ? "这条信息的全文暂不可用。" : error.message;
-    const retry = createButton("重试", "expand-button");
+    const retry = createButton("重试", "btn-tinted");
     retry.addEventListener("click", () => openReader(event, trigger));
     readerBody.replaceChildren(loading, retry);
   } finally {
@@ -680,17 +748,61 @@ $("#reader-footer-close").addEventListener("click", () => readerDialog.close());
 readerDialog.addEventListener("click", event => {
   if (event.target === readerDialog) readerDialog.close();
 });
+readerScroll.addEventListener("scroll", () => {
+  readerHeader.classList.toggle("is-scrolled", readerScroll.scrollTop > 4);
+}, {passive: true});
 readerDialog.addEventListener("close", () => {
   if (readerDialog.open) return;
   readerRequest?.abort();
   readerRequest = undefined;
   activeReaderId = undefined;
+  readerDialog.classList.remove("is-dragging");
+  readerDialog.style.transform = "";
   const target = readerTrigger?.isConnected
     ? readerTrigger
     : ($(".expand-button") || $("#reports") || $("main"));
   readerTrigger = undefined;
   target?.focus({preventScroll: true});
 });
+
+/* Swipe the sheet down to dismiss (touch only) */
+{
+  let startY = 0;
+  let offset = 0;
+  let startTime = 0;
+  let dragging = false;
+  const begin = event => {
+    if (isDesktop() || event.touches.length !== 1 || event.target.closest("a, button")) return;
+    dragging = true;
+    offset = 0;
+    startY = event.touches[0].clientY;
+    startTime = performance.now();
+    readerDialog.classList.add("is-dragging");
+  };
+  const move = event => {
+    if (!dragging) return;
+    offset = Math.max(0, event.touches[0].clientY - startY);
+    readerDialog.style.transform = `translateY(${offset}px)`;
+  };
+  const end = () => {
+    if (!dragging) return;
+    dragging = false;
+    readerDialog.classList.remove("is-dragging");
+    const velocity = offset / Math.max(1, performance.now() - startTime);
+    if (offset > 140 || (offset > 40 && velocity > 0.6)) {
+      readerDialog.style.transform = "";
+      readerDialog.close();
+    } else {
+      readerDialog.style.transform = "";
+    }
+  };
+  for (const zone of [readerHeader, readerDialog.querySelector(".sheet-grabber")]) {
+    zone.addEventListener("touchstart", begin, {passive: true});
+    zone.addEventListener("touchmove", move, {passive: true});
+    zone.addEventListener("touchend", end, {passive: true});
+    zone.addEventListener("touchcancel", end, {passive: true});
+  }
+}
 
 /* Event Card Actions & Feedback */
 const feedbackState = new Map();
@@ -756,17 +868,19 @@ function renderEventFooter(event, video) {
   noteBar.hidden = !currentNote;
   const noteInput = element("input");
   noteInput.type = "text";
-  noteInput.placeholder = "写下批注，回车或点击保存…";
+  noteInput.placeholder = "写下批注…";
+  noteInput.enterKeyHint = "done";
   noteInput.setAttribute("aria-label", "批注");
   noteInput.value = currentNote;
-  const noteSave = element("button", "保存批注", "primary");
+  const noteSave = element("button", "保存", "primary");
   noteSave.type = "submit";
   noteBar.append(noteInput, noteSave);
 
-  const noteToggle = hasFullContent
-    ? createButton(currentNote ? "✎ 已批注" : "✎ 批注", "note-toggle-btn")
-    : null;
+  const noteToggle = hasFullContent ? createButton(null, "note-toggle-btn") : null;
   if (noteToggle) {
+    noteToggle.append(icon("pencil"));
+    noteToggle.setAttribute("aria-label", currentNote ? "已批注" : "批注");
+    noteToggle.title = currentNote ? "已批注" : "批注";
     noteToggle.setAttribute("aria-expanded", String(!noteBar.hidden));
     noteToggle.dataset.hasNote = String(Boolean(currentNote.trim()));
     noteToggle.addEventListener("click", () => {
@@ -804,9 +918,10 @@ function renderEventFooter(event, video) {
       const hasNote = Boolean(submittedNote.trim());
       if (noteToggle) {
         noteToggle.dataset.hasNote = String(hasNote);
-        noteToggle.textContent = hasNote ? "✎ 已批注" : "✎ 批注";
+        noteToggle.setAttribute("aria-label", hasNote ? "已批注" : "批注");
+        noteToggle.title = hasNote ? "已批注" : "批注";
       }
-      status(hasNote ? "反馈与批注已保存。" : "反馈已保存。");
+      status(hasNote ? "反馈与批注已保存" : (voteValue === 1 ? "将多推荐此类内容" : "将减少此类内容"));
     } catch (error) {
       feedbackState.set(event.memory_id, {
         vote: existing ? existing.vote : event.vote,
@@ -820,9 +935,11 @@ function renderEventFooter(event, video) {
   }
 
   if (hasFullContent) {
-    for (const [vote, icon, label] of [[1, "👍", "多关注"], [-1, "👎", "降低频率"]]) {
-      const button = createButton(icon, "vote-btn");
+    for (const [vote, glyph, label] of [[1, "thumbs-up", "多关注"], [-1, "thumbs-down", "降低频率"]]) {
+      const button = createButton(null, "vote-btn");
+      button.append(icon(glyph));
       button.setAttribute("aria-label", label);
+      button.title = label;
       button.setAttribute("aria-pressed", String(vote === currentVote));
       button.addEventListener("click", () => submitFeedback(vote));
       voteButtons.push(button);
@@ -834,7 +951,7 @@ function renderEventFooter(event, video) {
     const state = feedbackState.get(event.memory_id);
     const activeVote = state ? state.vote : event.vote;
     if (!noteInput.value.trim() && activeVote !== 1 && activeVote !== -1) {
-      status("请输入批注内容，或直接点击 👍 / 👎。");
+      status("请输入批注内容，或直接点赞 / 点踩。");
       noteInput.focus();
       return;
     }
@@ -865,13 +982,13 @@ function reportEvent(event) {
   };
 }
 
+const interactiveSelector = "a, button, input, textarea, select, label, summary, form, details, .image-button";
+
 function renderEvent(event, images, mediaOptions) {
   const card = element("article", null, "event-card");
   const video = event.video_meta;
   const title = element("h3", null, "event-title");
-  const titleLink = externalLink(event.title, event.primary_url);
-  if (titleLink) title.append(titleLink);
-  else title.textContent = event.title;
+  title.textContent = event.title;
   card.append(renderMeta(event, video), title);
 
   const preview = element("div", null, "event-preview");
@@ -892,37 +1009,59 @@ function renderEvent(event, images, mediaOptions) {
   if (preview.childElementCount) card.append(preview);
 
   card.append(renderEventFooter(event, video));
+
+  if (event.has_full_content !== false) {
+    // 整张卡片可点开阅读（与 Apple News 一致），内部链接与按钮保持各自行为。
+    card.classList.add("is-tappable");
+    const isPlain = target => {
+      const hit = target.closest(interactiveSelector);
+      return !hit || !card.contains(hit);
+    };
+    card.addEventListener("click", clickEvent => {
+      if (!isPlain(clickEvent.target)) return;
+      if (String(window.getSelection?.() || "").trim()) return;
+      openReader(event, card.querySelector(".expand-button") || card);
+    });
+    card.addEventListener("pointerdown", pointerEvent => {
+      if (pointerEvent.pointerType === "touch" && isPlain(pointerEvent.target)) card.classList.add("is-pressed");
+    });
+    for (const type of ["pointerup", "pointercancel", "pointerleave"]) {
+      card.addEventListener(type, () => card.classList.remove("is-pressed"));
+    }
+  }
   return card;
 }
 
-/* Reports View (Single Active Edition + Dual-Column Rail on Desktop) */
+/* Reports View */
 let latestReports = [];
 let activeReportIndex = 0;
+const weekdayNames = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+
+function editionName(row) {
+  return row.edition === "am" ? "早报" : row.edition === "pm" ? "晚报" : (row.content?.headline || "日报");
+}
 
 function editionShortLabel(row) {
   const day = (row.day || "").slice(5) || row.day;
-  const ed = row.edition === "am" ? "早报" : row.edition === "pm" ? "晚报" : (row.content?.headline || "");
-  return `${day} ${ed}`.trim();
+  return `${day} ${editionName(row)}`.trim();
 }
 
-function renderOverview(row, content, groups, jumpToSource) {
+function formatReportDay(day) {
+  const date = new Date(`${day}T00:00:00`);
+  if (Number.isNaN(date.getTime())) return day || "";
+  const today = new Date();
+  const sameDay = date.toDateString() === today.toDateString();
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  const prefix = sameDay ? "今天 · " : date.toDateString() === yesterday.toDateString() ? "昨天 · " : "";
+  const year = date.getFullYear() === today.getFullYear() ? "" : `${date.getFullYear()}年`;
+  return `${prefix}${year}${date.getMonth() + 1}月${date.getDate()}日 ${weekdayNames[date.getDay()]}`;
+}
+
+function renderOverview(content, groups, jumpToSource) {
   const overview = element("section", null, "report-overview");
   const top = element("div", null, "overview-top");
-  const heading = element("div", null, "overview-heading");
-  const allEvents = content.events || [];
-  const highlightedCount = allEvents.filter(event => event.highlighted).length;
-  const regularCount = allEvents.length - highlightedCount;
-  const countLabel = highlightedCount
-    ? `主报 ${numberFormat.format(regularCount)} 条 · 投喂 ${numberFormat.format(highlightedCount)} 条`
-    : `共 ${numberFormat.format(allEvents.length)} 条`;
-  heading.append(
-    element("h2", `${row.day} ${content.headline}`),
-    element("span", countLabel, "count-chip"),
-  );
-  top.append(heading);
-  if (content.llm_enabled === false) {
-    top.append(element("span", "本地规则摘要模式", "status-pill neutral"));
-  }
+  top.append(element("h3", "本期要点"));
   overview.append(top);
 
   const highlights = textList(content.overview?.highlights, "overview-highlights");
@@ -930,16 +1069,16 @@ function renderOverview(row, content, groups, jumpToSource) {
 
   if (groups.size) {
     const drawer = element("details", null, "overview-drawer");
-    const summaryText = [...groups.values()]
-      .map(g => `${g.label} ${g.overview?.count ?? g.events.length}`)
-      .join(" · ");
-    drawer.append(element("summary", `各来源速览（${summaryText}）`));
+    const summary = element("summary");
+    summary.append(element("span", `各来源速览 · ${numberFormat.format(groups.size)} 个来源`), icon("chevron-down"));
+    drawer.append(summary);
     const grid = element("div", null, "source-overviews");
     for (const group of groups.values()) {
       const info = group.overview;
       const button = createButton(null, "source-overview");
       const cardHeading = element("span", null, "source-overview-heading");
       cardHeading.append(
+        sourceDot(group.source),
         element("span", group.label),
         element("span", `${info?.count ?? group.events.length} 条`, "source-overview-count"),
       );
@@ -962,28 +1101,43 @@ function renderOverview(row, content, groups, jumpToSource) {
   }
   if (content.llm_enabled === false) {
     overview.append(element("p",
-      "提示：配置 MAGPIE_API_KEY 可开启 LLM 深度综合与封面解读。",
+      "当前为本地规则摘要。配置 MAGPIE_API_KEY 可开启 LLM 深度综合与封面解读。",
       "report-note llm-note"));
   }
   return overview;
 }
 
+function scrollToElement(target) {
+  if (!target) return;
+  const navBottom = $("#navbar").getBoundingClientRect().bottom;
+  const filters = $("#reports .report-filters");
+  const filterHeight = filters && !isDesktop() ? filters.offsetHeight : 0;
+  const top = target.getBoundingClientRect().top + window.scrollY - navBottom - filterHeight - 8;
+  if (window.scrollY > top || isDesktop()) window.scrollTo({top: Math.max(0, top), behavior: "smooth"});
+}
+
+function renderReportsEmpty() {
+  const container = $("#reports");
+  const head = element("div", null, "large-title-block");
+  head.append(element("h2", "日报", "large-title"), element("p", "新的早晚报生成后会出现在这里。", "large-subtitle"));
+  const empty = element("div", null, "report-overview");
+  empty.append(element("p", "暂无日报。可前往「采集与设置」立即采集并生成。", "report-note"));
+  container.replaceChildren(head, empty);
+  $("#sidebar-reports").replaceChildren();
+}
+
 function renderActiveReport(focusTarget) {
   const container = $("#reports");
-  const badge = $("#active-edition-badge");
   if (!latestReports.length) {
-    badge.hidden = true;
-    const panel = element("div", null, "panel");
-    panel.append(element("p", "暂无日报。", "report-empty"));
-    container.replaceChildren(panel);
+    renderReportsEmpty();
+    updateNavTitle();
     return;
   }
 
   activeReportIndex = Math.max(0, Math.min(activeReportIndex, latestReports.length - 1));
   const row = latestReports[activeReportIndex];
   const content = row.content;
-  badge.textContent = editionShortLabel(row);
-  badge.hidden = currentView !== "reports";
+  updateNavTitle();
 
   const groups = new Map();
   for (const info of content.overview?.by_source || []) {
@@ -997,52 +1151,60 @@ function renderActiveReport(focusTarget) {
     if (!groups.has(bucket)) groups.set(bucket, {source: bucket, label: bucketLabel, events: []});
     groups.get(bucket).events.push(event);
   }
+  for (const [key, group] of groups) {
+    if (!group.events.length) groups.delete(key);
+  }
 
   const workspace = element("div", null, "reports-workspace");
-  const rail = element("aside", null, "reports-rail");
-  rail.setAttribute("aria-label", "期刊与来源目录");
-  const main = element("div", null, "reports-main");
+  const sidebar = document.createDocumentFragment();
 
-  /* Mobile Edition Strip */
+  /* Hero (large title) */
+  const hero = element("header", null, "large-title-block report-hero");
+  const highlightedCount = events.filter(event => event.highlighted).length;
+  const regularCount = events.length - highlightedCount;
+  const countLabel = highlightedCount
+    ? `主报 ${numberFormat.format(regularCount)} 条 · 投喂 ${numberFormat.format(highlightedCount)} 条`
+    : `共 ${numberFormat.format(events.length)} 条`;
+  const meta = element("p", null, "hero-meta");
+  meta.append(element("span", countLabel));
+  if (content.llm_enabled === false) meta.append(element("span", "本地规则摘要", "status-pill"));
+  hero.append(element("p", formatReportDay(row.day), "hero-date"), element("h2", content.headline || editionName(row), "large-title"), meta);
+
+  /* Editions: chips on phone, sidebar on desktop */
   const editionStrip = element("div", null, "edition-strip");
   editionStrip.setAttribute("role", "group");
   editionStrip.setAttribute("aria-label", "切换期刊");
-
-  /* Desktop Rail Edition Card */
   const railEditionCard = element("section", null, "rail-card");
   railEditionCard.append(element("h3", "近期日报"));
   const railEditionList = element("div", null, "rail-list");
-
   let nextStripFocus;
   let nextRailFocus;
 
+  const selectEdition = (idx, focus) => {
+    activeReportIndex = idx;
+    renderActiveReport(focus);
+    window.scrollTo({top: 0, behavior: "smooth"});
+  };
   latestReports.forEach((rep, idx) => {
     const label = editionShortLabel(rep);
     const count = (rep.content?.events || []).length;
     const stripBtn = createButton(label, "edition-chip");
     stripBtn.setAttribute("aria-pressed", String(idx === activeReportIndex));
-    stripBtn.addEventListener("click", () => {
-      activeReportIndex = idx;
-      renderActiveReport("strip");
-      window.scrollTo({top: 0, behavior: "smooth"});
-    });
+    stripBtn.addEventListener("click", () => selectEdition(idx, "strip"));
     if (idx === activeReportIndex) nextStripFocus = stripBtn;
     editionStrip.append(stripBtn);
 
     const railBtn = createButton(null, "rail-btn");
     railBtn.setAttribute("aria-pressed", String(idx === activeReportIndex));
     railBtn.append(element("span", label), element("span", String(count), "rail-count"));
-    railBtn.addEventListener("click", () => {
-      activeReportIndex = idx;
-      renderActiveReport("rail");
-      window.scrollTo({top: 0, behavior: "smooth"});
-    });
+    railBtn.addEventListener("click", () => selectEdition(idx, "rail"));
     if (idx === activeReportIndex) nextRailFocus = railBtn;
     railEditionList.append(railBtn);
   });
   railEditionCard.append(railEditionList);
+  editionStrip.hidden = latestReports.length <= 1;
 
-  /* Sticky Mobile Source Filter Bar & Desktop Rail Source Card */
+  /* Source filters: sticky chips on phone, sidebar on desktop */
   const filters = element("div", null, "report-filters");
   const sourceBar = element("div", null, "source-filters");
   sourceBar.setAttribute("role", "group");
@@ -1051,10 +1213,10 @@ function renderActiveReport(focusTarget) {
   channelBar.setAttribute("role", "group");
   channelBar.setAttribute("aria-label", "按频道筛选");
   filters.append(sourceBar, channelBar);
-  filters.hidden = !groups.size;
+  filters.hidden = groups.size < 2;
 
   const railSourceCard = element("section", null, "rail-card");
-  railSourceCard.append(element("h3", "按来源筛选"));
+  railSourceCard.append(element("h3", "来源"));
   const railSourceList = element("div", null, "rail-list");
   const railChannelList = element("div", null, "rail-channels");
   railChannelList.hidden = true;
@@ -1074,11 +1236,10 @@ function renderActiveReport(focusTarget) {
   function selectSource(tabIndex, selectedGroup) {
     syncPressed(sourceTabButtons, tabIndex);
     syncPressed(railSourceButtons, tabIndex);
+    sourceTabButtons[tabIndex]?.scrollIntoView?.({block: "nearest", inline: "nearest"});
     for (const group of groups.values()) {
       group.section.hidden = !group.events.length || Boolean(selectedGroup && group !== selectedGroup);
-      if (selectedGroup === group || tabIndex === 1) {
-        group.section.open = true;
-      }
+      if (selectedGroup === group) group.section.open = true;
       group.cards.forEach(card => { card.hidden = false; });
     }
     empty.hidden = selectedGroup ? Boolean(selectedGroup.events.length) : Boolean(events.length);
@@ -1119,26 +1280,40 @@ function renderActiveReport(focusTarget) {
     });
   }
 
-  function addSourceOption(label, countText, group, className = "filter-pill") {
+  function addSourceOption(label, countText, group) {
     const idx = sourceTabButtons.length;
-    const mBtn = createButton(countText ? `${label} (${countText})` : label, className);
+    const mBtn = createButton(null, "filter-pill");
+    mBtn.append(element("span", label));
+    if (countText) mBtn.append(element("span", countText, "pill-count"));
     mBtn.setAttribute("aria-pressed", "false");
-    mBtn.addEventListener("click", () => selectSource(idx, group));
+    mBtn.addEventListener("click", () => {
+      selectSource(idx, group);
+      scrollToElement(sections);
+    });
     sourceTabButtons.push(mBtn);
     sourceBar.append(mBtn);
 
     const rBtn = createButton(null, "rail-btn");
     rBtn.setAttribute("aria-pressed", "false");
+    if (group) {
+      rBtn.append(sourceDot(group.source));
+    } else {
+      const all = element("span", null, "src-dot is-all");
+      all.append(icon("tray"));
+      rBtn.append(all);
+    }
     rBtn.append(element("span", label));
     if (countText) rBtn.append(element("span", countText, "rail-count"));
-    rBtn.addEventListener("click", () => selectSource(idx, group));
+    rBtn.addEventListener("click", () => {
+      selectSource(idx, group);
+      window.scrollTo({top: 0, behavior: "smooth"});
+    });
     railSourceButtons.push(rBtn);
     railSourceList.append(rBtn);
     return idx;
   }
 
-  addSourceOption("按来源分组", "", null, "filter-pill grouped-filter");
-  addSourceOption("全部展开", String(events.length), null);
+  addSourceOption("全部", String(events.length), null);
 
   let eagerCards = 0;
   for (const [source, group] of groups) {
@@ -1157,24 +1332,19 @@ function renderActiveReport(focusTarget) {
 
     const summary = element("summary", null, "source-section-summary");
     const heading = element("span", null, "source-section-title");
-    const icon = sourceIcons.get(source);
-    if (icon) {
-      const symbol = element("span", icon, "source-icon");
-      symbol.setAttribute("aria-hidden", "true");
-      heading.append(symbol);
-    }
-    heading.append(element("span", `${group.label} · ${countStr} 条`));
-    const toggleLabel = element("span", "", "source-section-toggle");
+    heading.append(sourceDot(source), element("span", group.label), element("span", countStr, "source-section-count"));
+    const toggleLabel = element("span", null, "source-section-toggle");
     toggleLabel.setAttribute("aria-hidden", "true");
+    toggleLabel.append(icon("chevron-down"));
     summary.append(heading, toggleLabel);
 
     const cardsWrap = element("div", null, "source-section-cards");
     cardsWrap.append(...group.cards);
     if (group.cards.length >= 5) {
-      const collapseBtn = createButton(`收起「${group.label}」▴`, "ghost-pill source-section-collapse");
+      const collapseBtn = createButton(`收起「${group.label}」`, "source-section-collapse");
       collapseBtn.addEventListener("click", () => {
         group.section.open = false;
-        group.section.scrollIntoView({block: "nearest", behavior: "smooth"});
+        scrollToElement(group.section);
       });
       cardsWrap.append(collapseBtn);
     }
@@ -1183,21 +1353,19 @@ function renderActiveReport(focusTarget) {
   }
 
   selectSource(0, null);
-  const overview = renderOverview(row, content, groups, group => {
+  const overview = renderOverview(content, groups, group => {
     selectSource(group.tabIndex, group);
-    if (window.innerWidth < 1040) {
-      filters.scrollIntoView({block: "start", behavior: "smooth"});
-    } else {
-      sections.scrollIntoView({block: "start", behavior: "smooth"});
-    }
+    scrollToElement(sections);
   });
 
-  rail.append(railEditionCard, railSourceCard);
-  main.append(editionStrip, overview, filters, empty, sections);
-  workspace.append(rail, main);
+  sidebar.append(railEditionCard, railSourceCard);
+  workspace.append(hero, editionStrip, overview, filters, empty, sections);
   container.replaceChildren(workspace);
+  $("#sidebar-reports").replaceChildren(sidebar);
+  $("#sidebar-reports").hidden = currentView !== "reports";
   if (focusTarget === "strip") nextStripFocus?.focus({preventScroll: true});
   else if (focusTarget === "rail") nextRailFocus?.focus({preventScroll: true});
+  updateScrollState();
 }
 
 let reportsRequestVersion = 0;
@@ -1217,57 +1385,147 @@ function clearReports() {
   activeReportIndex = 0;
   if (lightbox.open) lightbox.close();
   if (readerDialog.open) readerDialog.close();
-  $("#active-edition-badge").hidden = true;
   $("#reports").replaceChildren();
+  $("#sidebar-reports").replaceChildren();
 }
 
-/* Memory View */
+const reloadButton = $("#reload-reports");
+reloadButton.addEventListener("click", async () => {
+  if (reloadButton.getAttribute("aria-busy") === "true") return;
+  reloadButton.setAttribute("aria-busy", "true");
+  try {
+    eventDetailCache.clear();
+    await reports();
+    status("日报已是最新");
+  } catch (error) {
+    status(error.message);
+  } finally {
+    reloadButton.removeAttribute("aria-busy");
+  }
+});
+
+/* Memory View (Notes-style list + editor) */
 let selectedNote;
 let noteSelectVersion = 0;
 let allMemoryNotes = [];
 let memoryNotesExpanded = false;
-const memoryInitialVisible = 6;
+let constitutionText = "";
+let editorTarget = null;
+let editorOriginal = "";
+let memoryListScroll = 0;
+const memoryInitialVisible = 12;
+const memoryTypeOrder = ["preferences", "entities", "topics", "feedbacks"];
 const notesSearchInput = $("#notes-search");
 const notesToggleMore = $("#notes-toggle-more");
+const noteForm = $("#note-form");
+const noteText = $("#note-text");
+const noteSave = $("#note-save");
+const noteDirty = $("#note-dirty");
+const constitutionRow = $("#constitution-row");
 
-async function selectMemoryNote(note, button, {auto = false} = {}) {
+function editorIsDirty() {
+  return Boolean(editorTarget) && noteText.value !== editorOriginal;
+}
+
+function confirmDiscard() {
+  return !editorIsDirty() || window.confirm("当前修改尚未保存，确定放弃吗？");
+}
+
+function syncEditorState(message) {
+  const dirty = editorIsDirty();
+  noteSave.disabled = !dirty;
+  noteDirty.classList.toggle("is-dirty", dirty);
+  noteDirty.textContent = dirty ? "未保存" : (message || "");
+}
+
+function markCurrentRow() {
+  for (const peer of document.querySelectorAll("#memory .memory-note-btn")) {
+    const current = editorTarget?.kind === "constitution"
+      ? peer === constitutionRow
+      : editorTarget?.kind === "note" && peer.dataset.memoryId === editorTarget.id;
+    if (current) peer.setAttribute("aria-current", "true");
+    else peer.removeAttribute("aria-current");
+  }
+}
+
+function openEditor(target, {title, type, description, text}, {auto = false} = {}) {
+  editorTarget = target;
+  editorOriginal = text;
+  selectedNote = target.kind === "note" ? target.id : undefined;
+  const badge = $("#note-type-badge");
+  badge.textContent = memoryTypeLabels.get(type) || (type === "constitution" ? "兴趣宪法" : type) || "";
+  badge.dataset.tone = type || "";
+  badge.hidden = !badge.textContent;
+  $("#note-title").textContent = title;
+  $("#note-desc").textContent = description || "";
+  $("#note-desc").hidden = !description;
+  noteText.value = text;
+  noteText.placeholder = target.kind === "constitution" ? "描述你关注与排除的主题、评分偏好与破茧方向…" : "";
+  $("#note-empty").hidden = true;
+  noteForm.hidden = false;
+  syncEditorState();
+  markCurrentRow();
+  if (!isDesktop() && !auto) {
+    memoryListScroll = window.scrollY;
+    $("#memory").classList.add("is-editing");
+    document.body.classList.add("memory-editing");
+    window.scrollTo(0, 0);
+    updateScrollState();
+  }
+}
+
+function resetMemoryEditor() {
+  noteSelectVersion += 1;
+  editorTarget = null;
+  editorOriginal = "";
+  selectedNote = undefined;
+  noteText.value = "";
+  noteForm.hidden = true;
+  $("#note-empty").hidden = false;
+  $("#memory").classList.remove("is-editing");
+  document.body.classList.remove("memory-editing");
+  markCurrentRow();
+}
+
+function closeEditor() {
+  if (!confirmDiscard()) return;
+  const restore = memoryListScroll;
+  resetMemoryEditor();
+  window.scrollTo(0, restore);
+  updateScrollState();
+}
+$("#note-close").addEventListener("click", closeEditor);
+
+function selectConstitution(options) {
+  if (editorTarget?.kind !== "constitution" && !confirmDiscard()) return;
+  openEditor({kind: "constitution"}, {
+    title: "个人兴趣宪法",
+    type: "constitution",
+    description: "用于指导日报筛选、评分权重与破茧探索方向。",
+    text: constitutionText,
+  }, options);
+}
+constitutionRow.addEventListener("click", () => selectConstitution());
+
+async function selectMemoryNote(note, {auto = false} = {}) {
+  if (!(editorTarget?.kind === "note" && editorTarget.id === note.memory_id) && !confirmDiscard()) return;
   const version = ++noteSelectVersion;
   try {
     const data = await api("/api/memory/notes/" + encodeURIComponent(note.memory_id));
     if (version !== noteSelectVersion || currentView !== "memory") return;
-    selectedNote = note.memory_id;
-    for (const peer of $("#notes").querySelectorAll(".memory-note-btn")) {
-      if (peer === button) peer.setAttribute("aria-current", "true");
-      else peer.removeAttribute("aria-current");
-    }
-    const badge = $("#note-type-badge");
-    const typeLabel = memoryTypeLabels.get(data.type || note.type) || data.type || note.type || "";
-    badge.textContent = typeLabel;
-    badge.hidden = !typeLabel;
-    $("#note-title").textContent = data.title;
-    $("#note-text").value = data.text;
-    $("#note-empty").hidden = true;
-    $("#note-form").hidden = false;
-    if (!auto && window.innerWidth < 860) {
-      $("#note-form").scrollIntoView({behavior: "smooth", block: "nearest"});
-    }
+    openEditor({kind: "note", id: note.memory_id}, {
+      title: data.title,
+      type: data.type || note.type,
+      description: data.description || note.description,
+      text: data.text,
+    }, {auto});
   } catch (error) {
     if (version === noteSelectVersion) status(error.message);
   }
 }
 
-$("#note-close").addEventListener("click", () => {
-  noteSelectVersion += 1;
-  selectedNote = undefined;
-  $("#note-form").hidden = true;
-  $("#note-empty").hidden = false;
-  for (const peer of $("#notes").querySelectorAll(".memory-note-btn")) {
-    peer.removeAttribute("aria-current");
-  }
-});
-
-async function renderMemoryNotes({autoSelectDesktop = false} = {}) {
-  const list = $("#notes");
+function renderMemoryNotes() {
+  const host = $("#notes");
   const keyword = notesSearchInput.value.trim().toLowerCase();
   const filtered = keyword
     ? allMemoryNotes.filter(note => {
@@ -1279,51 +1537,81 @@ async function renderMemoryNotes({autoSelectDesktop = false} = {}) {
 
   const limitActive = !keyword && !memoryNotesExpanded && filtered.length > memoryInitialVisible;
   const visible = limitActive ? filtered.slice(0, memoryInitialVisible) : filtered;
+  constitutionRow.closest(".memory-pinned").hidden = Boolean(keyword) && !"个人兴趣宪法".includes(keyword);
 
-  list.replaceChildren();
-  const buttons = [];
+  const byType = new Map();
   for (const note of visible) {
-    const li = element("li");
-    const button = createButton(null, "memory-note-btn");
-    if (note.memory_id === selectedNote) button.setAttribute("aria-current", "true");
-    button.append(element("span", note.title, "memory-note-title"));
-    const metaParts = [memoryTypeLabels.get(note.type) || note.type, note.description].filter(Boolean);
-    if (metaParts.length) {
-      button.append(element("span", metaParts.join(" · "), "memory-note-meta"));
+    const key = note.type || "other";
+    if (!byType.has(key)) byType.set(key, []);
+    byType.get(key).push(note);
+  }
+  const orderedTypes = [...byType.keys()].sort((a, b) => {
+    const ia = memoryTypeOrder.indexOf(a);
+    const ib = memoryTypeOrder.indexOf(b);
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+  });
+
+  const nodes = [];
+  for (const type of orderedTypes) {
+    const group = element("section", null, "memory-group");
+    const header = element("h4", null, "group-header");
+    header.append(element("span", memoryTypeLabels.get(type) || type), element("span", String(byType.get(type).length)));
+    const list = element("ul", null, "list-group");
+    for (const note of byType.get(type)) {
+      const li = element("li");
+      const button = createButton(null, "list-row memory-note-btn");
+      button.dataset.memoryId = note.memory_id;
+      const dot = element("span", null, "memory-type-dot");
+      dot.dataset.tone = type;
+      const text = element("span", null, "row-text");
+      text.append(element("span", note.title, "row-title"));
+      if (note.description) text.append(element("span", note.description, "row-subtitle"));
+      button.append(dot, text, icon("chevron-right", "icon row-chevron"));
+      button.addEventListener("click", () => selectMemoryNote(note));
+      li.append(button);
+      list.append(li);
     }
-    button.addEventListener("click", () => selectMemoryNote(note, button));
-    buttons.push({note, button});
-    li.append(button);
-    list.append(li);
+    group.append(header, list);
+    nodes.push(group);
   }
 
   if (!allMemoryNotes.length) {
-    list.append(element("li", "暂无长期记忆。", "panel"));
+    const empty = element("div", null, "list-group");
+    empty.append(element("p", "暂无长期记忆。反馈与每周反思会逐渐沉淀到这里。", "memory-empty-row"));
+    nodes.push(empty);
     notesToggleMore.hidden = true;
   } else if (!filtered.length) {
-    list.append(element("li", "没有匹配的长期记忆。", "panel"));
+    const empty = element("div", null, "list-group");
+    empty.append(element("p", "没有匹配的长期记忆。", "memory-empty-row"));
+    nodes.push(empty);
     notesToggleMore.hidden = true;
   } else if (!keyword && filtered.length > memoryInitialVisible) {
     notesToggleMore.hidden = false;
     notesToggleMore.textContent = memoryNotesExpanded
-      ? `收起至前 ${memoryInitialVisible} 条 ▴`
-      : `展开全部 ${numberFormat.format(filtered.length)} 条记忆 ▾`;
+      ? "只显示前 " + memoryInitialVisible + " 条"
+      : `显示全部 ${numberFormat.format(filtered.length)} 条`;
   } else {
     notesToggleMore.hidden = true;
   }
-
-  if (autoSelectDesktop && buttons.length && window.innerWidth >= 860) {
-    await selectMemoryNote(buttons[0].note, buttons[0].button, {auto: true});
-  }
+  host.replaceChildren(...nodes);
+  markCurrentRow();
 }
 
-notesSearchInput.addEventListener("input", () => {
-  renderMemoryNotes();
-});
-
+notesSearchInput.addEventListener("input", () => renderMemoryNotes());
 notesToggleMore.addEventListener("click", () => {
   memoryNotesExpanded = !memoryNotesExpanded;
   renderMemoryNotes();
+});
+
+noteText.addEventListener("input", () => syncEditorState());
+noteText.addEventListener("keydown", event => {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+    event.preventDefault();
+    noteForm.requestSubmit();
+  }
+});
+window.addEventListener("beforeunload", event => {
+  if (editorIsDirty()) event.preventDefault();
 });
 
 let memoryLoadVersion = 0;
@@ -1332,70 +1620,42 @@ async function memory() {
   noteSelectVersion += 1;
   const [rules, index] = await Promise.all([api("/api/constitution"), api("/api/memory/index")]);
   if (loadVersion !== memoryLoadVersion || currentView !== "memory") return;
-  $("#constitution").value = rules.text;
-  selectedNote = undefined;
-  $("#note-form").hidden = true;
-  $("#note-empty").hidden = false;
+  constitutionText = rules.text || "";
   allMemoryNotes = index.notes || [];
   memoryNotesExpanded = false;
   notesSearchInput.value = "";
-  notesSearchInput.hidden = allMemoryNotes.length <= memoryInitialVisible;
   $("#notes-count").textContent = `${numberFormat.format(allMemoryNotes.length)} 条`;
-  await renderMemoryNotes({autoSelectDesktop: true});
+  resetMemoryEditor();
+  renderMemoryNotes();
+  if (isDesktop()) selectConstitution({auto: true});
 }
 
-/* Sources Health Drawer & Manual Refresh */
-const sourcePanelsStorageKey = "radar-source-panels-open-v2";
-const platformPanels = {
-  health: $("#health-channels-drawer"),
-};
-const sourcePanelsDefault = {health: false};
-
-function hasSavedHealthPanelState() {
+noteForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!editorTarget || noteSave.disabled) return;
+  const text = noteText.value;
+  noteSave.disabled = true;
   try {
-    const saved = JSON.parse(localStorage.getItem(sourcePanelsStorageKey) || "{}");
-    return typeof saved?.health === "boolean";
-  } catch {
-    return false;
+    if (editorTarget.kind === "constitution") {
+      await api("/api/constitution", "PUT", {text});
+      constitutionText = text;
+    } else {
+      await api("/api/memory/notes/" + encodeURIComponent(editorTarget.id), "PUT", {text});
+    }
+    editorOriginal = text;
+    syncEditorState("已保存");
+    status(editorTarget.kind === "constitution" ? "兴趣宪法已保存" : "记忆已保存");
+  } catch (error) {
+    syncEditorState();
+    status(error.message);
   }
-}
-
-function loadSourcePanelsState() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(sourcePanelsStorageKey) || "{}");
-    return {
-      health: typeof saved?.health === "boolean" ? saved.health : sourcePanelsDefault.health,
-    };
-  } catch {
-    return {...sourcePanelsDefault};
-  }
-}
-
-function saveSourcePanelsState() {
-  try {
-    localStorage.setItem(sourcePanelsStorageKey, JSON.stringify({
-      health: Boolean(platformPanels.health?.open),
-    }));
-  } catch {}
-}
-
-{
-  const initialPanels = loadSourcePanelsState();
-  if (platformPanels.health) {
-    platformPanels.health.open = initialPanels.health;
-    platformPanels.health.addEventListener("toggle", saveSourcePanelsState);
-  }
-}
-
-$("#health-drawer-collapse")?.addEventListener("click", () => {
-  if (!platformPanels.health) return;
-  platformPanels.health.open = false;
-  platformPanels.health.scrollIntoView({block: "nearest", behavior: "smooth"});
 });
 
+/* Collect & Refresh */
 const collectRefresh = $("#collect-refresh");
-collectRefresh?.addEventListener("click", async () => {
+collectRefresh.addEventListener("click", async () => {
   collectRefresh.disabled = true;
+  collectRefresh.setAttribute("aria-busy", "true");
   status("正在采集并重新生成日报…", {persist: true});
   try {
     const result = await api("/api/collect/refresh", "POST");
@@ -1405,15 +1665,16 @@ collectRefresh?.addEventListener("click", async () => {
     }
     eventDetailCache.clear();
     await Promise.all([reports(), loadSources()]);
-    status("采集完成，日报已更新。");
+    status("采集完成，日报已更新");
   } catch (error) {
     status(error.message);
   } finally {
     collectRefresh.disabled = false;
+    collectRefresh.removeAttribute("aria-busy");
   }
 });
 
-/* Watermarks Health Dashboard, Collapsible Groups & Local Blacklist */
+/* Watermarks Health, Collapsible Groups & Local Blacklist */
 const watermarkGroupsStorageKey = "radar-watermark-groups-open";
 const collapsibleWatermarkSources = new Set(["wechat_group", "qq_group", "wechat_mp", "tg_group", "email"]);
 const blacklistableSources = new Set(["qq_group", "wechat_group", "tg_group"]);
@@ -1473,7 +1734,7 @@ let blacklistMutationBusy = false;
 let renderedGroupDetails = [];
 
 function isMobileViewport() {
-  return window.matchMedia?.("(max-width: 767px)").matches ?? false;
+  return window.matchMedia?.("(max-width: 767px)").matches || coarsePointer?.matches || false;
 }
 
 function closeSwipeItem(item = activeSwipedItem) {
@@ -1509,7 +1770,7 @@ function populateChannelDialogMeta(badgeEl, titleEl, metaEl, row) {
   if (row.source) badgeEl.dataset.source = row.source;
   else delete badgeEl.dataset.source;
   titleEl.textContent = row.channel_name;
-  metaEl.textContent = `ID: ${row.channel_id}`;
+  metaEl.textContent = `ID：${row.channel_id}`;
 }
 
 function openChannelContextMenu(row, clientX, clientY) {
@@ -1526,7 +1787,7 @@ function openChannelContextMenu(row, clientX, clientY) {
   const y = Math.max(margin, Math.min(clientY, window.innerHeight - rect.height - margin));
   channelContextMenu.style.left = `${Math.round(x)}px`;
   channelContextMenu.style.top = `${Math.round(y)}px`;
-  ctxMenuBlacklist.focus({preventScroll: true});
+  ctxMenuCopy.focus({preventScroll: true});
 }
 
 function openChannelActionSheet(row, trigger) {
@@ -1561,7 +1822,7 @@ async function blacklistChannel(row) {
       channel_name: row.channel_name || "",
     });
     await watermarks();
-    status(`已将「${row.channel_name}」放入本地黑名单（仅限 Mac mini）。`, {
+    status(`已屏蔽「${row.channel_name}」`, {
       duration: 6500,
       actionLabel: "撤销",
       onAction: () => restoreBlacklistedChannel(row),
@@ -1580,7 +1841,7 @@ async function restoreBlacklistedChannel(row) {
     const params = new URLSearchParams({source: row.source, channel_id: row.channel_id});
     await api(`/api/channels/blacklist?${params.toString()}`, "DELETE");
     await watermarks();
-    status(`已恢复「${row.channel_name || row.channel_id}」的本地采集。`);
+    status(`已恢复「${row.channel_name || row.channel_id}」的采集`);
   } catch (error) {
     status(error.message);
   } finally {
@@ -1597,6 +1858,14 @@ ctxMenuCopy.addEventListener("click", () => {
   const target = activeContextRow;
   closeChannelContextMenu();
   copyChannelId(target);
+});
+channelContextMenu.addEventListener("keydown", event => {
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  event.preventDefault();
+  const items = [...channelContextMenu.querySelectorAll(".context-menu-item")];
+  const index = items.indexOf(document.activeElement);
+  const next = items[(index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length];
+  next?.focus();
 });
 actionSheetBlacklist.addEventListener("click", () => {
   const target = activeSheetRow;
@@ -1638,7 +1907,7 @@ window.addEventListener("scroll", closeChannelContextMenu, {passive: true});
 function attachManageableGestures(swipeItem, card, row, menuBtn) {
   const swipeWidth = 88;
   const openThreshold = 44;
-  const maxDrag = 96;
+  const maxDrag = 110;
   let tracking = false;
   let axis = null;
   let startX = 0;
@@ -1646,7 +1915,6 @@ function attachManageableGestures(swipeItem, card, row, menuBtn) {
   let wasOpen = false;
   let currentOffset = 0;
   let longPressTimer;
-  let longPressTriggered = false;
   let suppressClickUntil = 0;
 
   const clearLongPress = () => {
@@ -1656,6 +1924,10 @@ function attachManageableGestures(swipeItem, card, row, menuBtn) {
 
   card.addEventListener("contextmenu", event => {
     event.preventDefault();
+    if (isMobileViewport() && !event.button) {
+      openChannelActionSheet(row, menuBtn);
+      return;
+    }
     openChannelContextMenu(row, event.clientX, event.clientY);
   });
 
@@ -1668,17 +1940,15 @@ function attachManageableGestures(swipeItem, card, row, menuBtn) {
     startY = touch.clientY;
     wasOpen = swipeItem.classList.contains("is-swiped");
     currentOffset = wasOpen ? -swipeWidth : 0;
-    longPressTriggered = false;
     if (activeSwipedItem && activeSwipedItem !== swipeItem) closeSwipeItem();
     clearLongPress();
     if (!wasOpen) {
       longPressTimer = setTimeout(() => {
         longPressTimer = undefined;
         if (!tracking || axis !== null) return;
-        longPressTriggered = true;
         tracking = false;
         suppressClickUntil = Date.now() + 400;
-        navigator.vibrate?.(15);
+        navigator.vibrate?.(12);
         openChannelActionSheet(row, menuBtn);
       }, 480);
     }
@@ -1704,7 +1974,10 @@ function attachManageableGestures(swipeItem, card, row, menuBtn) {
     if (axis === "x") {
       event.preventDefault();
       const base = wasOpen ? -swipeWidth : 0;
-      currentOffset = Math.max(-maxDrag, Math.min(0, base + dx));
+      const raw = base + dx;
+      // 超出操作宽度后加入橡皮筋阻尼
+      currentOffset = raw < -swipeWidth ? -swipeWidth + (raw + swipeWidth) * 0.3 : Math.min(0, raw);
+      currentOffset = Math.max(-maxDrag, currentOffset);
       card.style.transform = `translateX(${currentOffset}px)`;
     }
   }, {passive: false});
@@ -1742,69 +2015,70 @@ function attachManageableGestures(swipeItem, card, row, menuBtn) {
   });
 }
 
+function watermarkState(row) {
+  if (row.error) return ["异常", "error"];
+  if (row.overdue) return ["超时", "warn"];
+  if (row.is_passive_channel && row.recent_24h_count === 0) return ["静默", "neutral"];
+  return ["正常", "ok"];
+}
+
 function buildWatermarkCard(row) {
   const manageable = blacklistableSources.has(row.source) && !row.is_sync_heartbeat;
   const card = element(manageable ? "div" : "li", null, manageable ? "watermark-card is-manageable" : "watermark-card");
+
+  const glyph = element("span", sourceGlyphs.get(row.source) || "·", "row-icon is-source");
+  glyph.dataset.source = row.source || "";
+  glyph.setAttribute("aria-hidden", "true");
+
+  const main = element("div", null, "watermark-main");
   const top = element("div", null, "watermark-top");
-  const name = element("div", null, "watermark-name");
-  const badge = element("span", row.source_label || sourceLabel(row.source), "source-badge");
-  if (row.source) badge.dataset.source = row.source;
-  const titleSpan = element("span", row.channel_name);
-  titleSpan.title = row.channel_name;
-  name.append(badge, titleSpan);
+  const name = element("span", row.channel_name, "watermark-name");
+  name.title = row.channel_name;
+  top.append(name);
 
-  let stateText = "正常";
-  let stateClass = "ok";
-  if (row.error) {
-    stateText = "异常";
-    stateClass = "error";
-  } else if (row.overdue) {
-    stateText = "超时";
-    stateClass = "warn";
-  } else if (row.is_passive_channel && row.recent_24h_count === 0) {
-    stateText = "静默";
-    stateClass = "neutral";
+  const meta = element("div", null, "watermark-meta");
+  const rel = formatRelativeTime(row.last_success);
+  const exact = formatTimeStamp(row.last_success);
+  const prefix = row.is_sync_heartbeat ? "最近同步 " : row.is_passive_channel ? "最近入库 " : "";
+  const lastSuccess = exact ? rel : prefix ? "暂无记录" : rel;
+  const timeNode = element("span", prefix + lastSuccess);
+  if (exact) timeNode.title = exact;
+  meta.append(timeNode);
+  if (row.is_active_feed) meta.append(element("span", "we-mp-rss 主动拉取"));
+  if (!row.is_sync_heartbeat && Number.isFinite(row.recent_24h_count)) {
+    meta.append(element("span", `24h 入库 ${numberFormat.format(row.recent_24h_count)} 条`));
   }
+  main.append(top, meta);
+  if (row.error) main.append(element("p", row.error, "watermark-error"));
 
+  const [stateText, stateClass] = watermarkState(row);
   const topRight = element("div", null, "watermark-top-right");
-  topRight.append(element("span", stateText, `status-pill ${stateClass}`));
+  if (stateClass !== "ok") topRight.append(element("span", stateText, `status-pill ${stateClass}`));
   let menuBtn;
   if (manageable) {
-    menuBtn = createButton("⋯", "watermark-menu-btn");
+    menuBtn = createButton(null, "watermark-menu-btn");
+    menuBtn.append(icon("ellipsis"));
     menuBtn.setAttribute("aria-label", `管理 ${row.channel_name}`);
-    menuBtn.title = "更多操作（右键 / 长按 / 左滑可拉黑）";
+    menuBtn.title = "更多操作";
     menuBtn.addEventListener("click", event => {
       event.stopPropagation();
       if (isMobileViewport()) {
         openChannelActionSheet(row, menuBtn);
       } else {
         const rect = menuBtn.getBoundingClientRect();
-        openChannelContextMenu(row, rect.left, rect.bottom + 6);
+        openChannelContextMenu(row, rect.right - 230, rect.bottom + 6);
       }
     });
     topRight.append(menuBtn);
   }
-  top.append(name, topRight);
-
-  const meta = element("div", null, "watermark-meta");
-  const rel = formatRelativeTime(row.last_success);
-  const exact = formatTimeStamp(row.last_success);
-  const prefix = row.is_sync_heartbeat ? "最近同步 " : row.is_passive_channel ? "最近入库 " : "";
-  const lastSuccess = exact ? `${rel} (${exact})` : prefix ? "暂无记录" : rel;
-  meta.append(element("span", prefix + lastSuccess));
-  if (row.is_active_feed) meta.append(element("span", "we-mp-rss 主动拉取"));
-  if (!row.is_sync_heartbeat && Number.isFinite(row.recent_24h_count)) {
-    meta.append(element("span", `近 24h 入库 ${numberFormat.format(row.recent_24h_count)} 条`));
-  }
-  card.append(top, meta);
-  if (row.error) card.append(element("p", row.error, "watermark-error"));
+  card.append(glyph, main, topRight);
 
   if (!manageable) return card;
 
   const swipeItem = element("li", null, "watermark-swipe-item");
   const swipeActions = element("div", null, "watermark-swipe-actions");
-  const swipeBtn = createButton("拉黑", "watermark-swipe-btn");
-  swipeBtn.setAttribute("aria-label", `将 ${row.channel_name} 放入黑名单`);
+  const swipeBtn = createButton("屏蔽", "watermark-swipe-btn");
+  swipeBtn.setAttribute("aria-label", `将 ${row.channel_name} 加入黑名单`);
   swipeBtn.addEventListener("click", event => {
     event.stopPropagation();
     blacklistChannel(row);
@@ -1816,13 +2090,13 @@ function buildWatermarkCard(row) {
 }
 
 function updateToggleAllButton() {
-  if (!renderedGroupDetails.length) {
+  if (renderedGroupDetails.length < 2) {
     watermarkToggleAllBtn.hidden = true;
     return;
   }
   watermarkToggleAllBtn.hidden = false;
   const allOpen = renderedGroupDetails.every(details => details.open);
-  watermarkToggleAllBtn.textContent = allOpen ? "折叠全部群组" : "展开全部群组";
+  watermarkToggleAllBtn.textContent = allOpen ? "全部折叠" : "全部展开";
 }
 
 watermarkToggleAllBtn.addEventListener("click", () => {
@@ -1852,18 +2126,18 @@ function buildWatermarkGroup(source, sourceRows, blacklistedCount) {
   details.open = openWatermarkGroups.has(source);
 
   const summary = element("summary", null, "watermark-group-summary");
-  const titleWrap = element("div", null, "watermark-group-title");
-  const badge = element("span", sourceRows[0]?.source_label || sourceLabel(source), "source-badge");
-  badge.dataset.source = source;
+  const glyph = element("span", sourceGlyphs.get(source) || "·", "row-icon is-source");
+  glyph.dataset.source = source;
+  glyph.setAttribute("aria-hidden", "true");
   const groupTitle = watermarkGroupTitles.get(source) || sourceLabel(source);
   const unit = watermarkGroupUnits.get(source) || "个通道";
   const heartbeatRows = sourceRows.filter(row => row.is_sync_heartbeat);
   const channelRows = sourceRows.filter(row => !row.is_sync_heartbeat);
   const channelCount = channelRows.length;
-  titleWrap.append(badge, element("span", groupTitle), element("span", `${numberFormat.format(channelCount)} ${unit}`, "count-chip"));
-  if (blacklistedCount > 0) {
-    titleWrap.append(element("span", `已屏蔽 ${numberFormat.format(blacklistedCount)}`, "count-chip"));
-  }
+
+  const textWrap = element("div", null, "row-text");
+  const titleWrap = element("div", null, "watermark-group-title");
+  titleWrap.append(element("span", groupTitle));
 
   let errorCount = 0;
   let warnCount = 0;
@@ -1874,44 +2148,36 @@ function buildWatermarkGroup(source, sourceRows, blacklistedCount) {
     if (Number.isFinite(row.recent_24h_count)) total24h += row.recent_24h_count;
   }
   const summaryMeta = element("div", null, "watermark-group-summary-meta");
+  summaryMeta.append(element("span", `${numberFormat.format(channelCount)} ${unit}`));
+  if (blacklistedCount > 0) summaryMeta.append(element("span", `已屏蔽 ${numberFormat.format(blacklistedCount)}`));
   if (heartbeatRows.length) {
     const hb = heartbeatRows[0];
     const hbRel = formatRelativeTime(hb.last_success);
     const hbExact = formatTimeStamp(hb.last_success);
-    const hbLabel = hb.error
-      ? "MacBook 同步异常"
-      : hb.overdue
-        ? "MacBook 同步超时"
-        : `MacBook 同步 ${hbRel}`;
-    const hbClass = hb.error
-      ? "watermark-sync-meta is-error"
-      : hb.overdue
-        ? "watermark-sync-meta is-warn"
-        : "watermark-sync-meta";
+    const hbLabel = hb.error ? "MacBook 同步异常" : hb.overdue ? "MacBook 同步超时" : `MacBook ${hbRel}`;
+    const hbClass = hb.error ? "watermark-sync-meta is-error" : hb.overdue ? "watermark-sync-meta is-warn" : "watermark-sync-meta";
     const hbNode = element("span", hbLabel, hbClass);
     hbNode.title = hb.error
       ? hb.error
-      : hbExact
-        ? `MacBook 离线同步 · 最近成功 ${hbExact}`
-        : "MacBook 离线同步 · 暂无记录";
+      : hbExact ? `MacBook 离线同步 · 最近成功 ${hbExact}` : "MacBook 离线同步 · 暂无记录";
     summaryMeta.append(hbNode);
   }
-  summaryMeta.append(element("span", `近 24h ${numberFormat.format(total24h)} 条`));
+  summaryMeta.append(element("span", `24h ${numberFormat.format(total24h)} 条`));
+  textWrap.append(titleWrap, summaryMeta);
+
   const statusWrap = element("div", null, "watermark-group-status");
   if (errorCount || warnCount) {
-    const issues = [errorCount && `${errorCount} 异常`, warnCount && `${warnCount} 超时`].filter(Boolean).join(" / ");
+    const issues = [errorCount && `${errorCount} 异常`, warnCount && `${warnCount} 超时`].filter(Boolean).join(" · ");
     statusWrap.append(element("span", issues, `status-pill ${errorCount ? "error" : "warn"}`));
   } else {
-    statusWrap.append(element("span", "全部正常", "status-pill ok"));
+    statusWrap.append(element("span", "正常", "status-pill ok"));
   }
-  statusWrap.append(element("span", "▾", "watermark-group-chevron"));
-  summary.append(titleWrap, summaryMeta, statusWrap);
+  statusWrap.append(icon("chevron-right", "icon watermark-group-chevron"));
+  summary.append(glyph, textWrap, statusWrap);
 
   const body = element("div", null, "watermark-group-body");
   for (const hb of heartbeatRows) {
-    if (hb.error) {
-      body.append(element("p", `MacBook 同步异常：${hb.error}`, "watermark-sync-alert"));
-    }
+    if (hb.error) body.append(element("p", `MacBook 同步异常：${hb.error}`, "watermark-sync-alert"));
   }
   const showSearch = channelRows.length > 5;
   const showHint = blacklistableSources.has(source) && channelCount > 0;
@@ -1937,7 +2203,7 @@ function buildWatermarkGroup(source, sourceRows, blacklistedCount) {
     if (showSearch) {
       const input = element("input", null, "watermark-filter-input");
       input.type = "search";
-      input.placeholder = `筛选${groupTitle}名称或 ID…`;
+      input.placeholder = `搜索${groupTitle}名称或 ID`;
       input.setAttribute("aria-label", `筛选${groupTitle}`);
       input.value = watermarkGroupQueries.get(source) || "";
       input.addEventListener("input", () => {
@@ -1947,7 +2213,7 @@ function buildWatermarkGroup(source, sourceRows, blacklistedCount) {
       toolbar.append(input);
     }
     if (showHint) {
-      toolbar.append(element("span", "桌面右键 / 手机长按或左滑 / 点 ⋯ 可拉黑群", "watermark-hint"));
+      toolbar.append(element("span", isMobileViewport() ? "长按或左滑群聊可屏蔽" : "右键或点 ⋯ 可屏蔽群聊", "watermark-hint"));
     }
     body.append(toolbar);
   }
@@ -1959,7 +2225,7 @@ function buildWatermarkGroup(source, sourceRows, blacklistedCount) {
     body.append(element("p", "暂无已同步的群聊明细。", "watermark-hint"));
   }
   if (channelRows.length > 8) {
-    const collapseBtn = createButton(`收起「${groupTitle}」▴`, "ghost-pill watermark-group-collapse");
+    const collapseBtn = createButton(`收起「${groupTitle}」`, "watermark-group-collapse");
     collapseBtn.addEventListener("click", () => {
       details.open = false;
       details.scrollIntoView({block: "nearest", behavior: "smooth"});
@@ -1980,65 +2246,43 @@ function renderBlacklistDrawer(items) {
   const group = $("#sources-group-blacklist");
   const host = $("#channel-blacklist-host");
   if (!items.length) {
-    if (group) group.hidden = true;
+    group.hidden = true;
     host.hidden = true;
     host.replaceChildren();
     return;
   }
-  if (group) group.hidden = false;
+  group.hidden = false;
   host.hidden = false;
-  const details = element("details", null, "panel watermark-group blacklist-drawer");
-  details.open = openWatermarkGroups.has("__blacklist__");
-
-  const summary = element("summary", null, "watermark-group-summary");
-  const titleWrap = element("div", null, "watermark-group-title");
-  titleWrap.append(
-    element("span", "本地黑名单"),
-    element("span", `${numberFormat.format(items.length)} 个已屏蔽`, "count-chip"),
-    element("span", "仅 Mac mini 本地生效", "blacklist-local-badge"),
-  );
-  const summaryMeta = element("div", null, "watermark-group-summary-meta");
-  summaryMeta.append(element("span", "不同步 MacBook"));
-  const statusWrap = element("div", null, "watermark-group-status");
-  statusWrap.append(element("span", "▾", "watermark-group-chevron"));
-  summary.append(titleWrap, summaryMeta, statusWrap);
-
-  const body = element("div", null, "watermark-group-body");
-  body.append(element("p", "黑名单中的群将跳过本地入库、OCR/视觉识别、超时告警与日报生成；MacBook 侧本地采集不受影响。", "blacklist-note"));
-
-  const list = element("ul", null, "blacklist-list");
-  for (const entry of items) {
-    const li = element("li", null, "blacklist-row");
+  host.classList.add("list-group");
+  const rows = items.map(entry => {
+    const li = element("div", null, "blacklist-row");
+    const glyph = element("span", sourceGlyphs.get(entry.source) || "·", "row-icon is-source");
+    glyph.dataset.source = entry.source || "";
+    glyph.setAttribute("aria-hidden", "true");
     const info = element("div", null, "blacklist-row-info");
-    const title = element("div", null, "blacklist-row-title");
-    const badge = element("span", entry.source_label || sourceLabel(entry.source), "source-badge");
-    if (entry.source) badge.dataset.source = entry.source;
-    const nameEl = element("span", entry.channel_name || entry.channel_id);
-    nameEl.title = entry.channel_name || entry.channel_id;
-    title.append(badge, nameEl);
-
+    const title = element("span", entry.channel_name || entry.channel_id, "blacklist-row-title");
+    title.title = entry.channel_name || entry.channel_id;
     const exact = formatTimeStamp(entry.created_at);
-    const metaText = [`ID: ${entry.channel_id}`, exact ? `屏蔽于 ${exact}` : ""].filter(Boolean).join(" · ");
-    info.append(title, element("div", metaText, "blacklist-row-meta"));
-
-    const restoreBtn = createButton("恢复采集", "blacklist-restore-btn");
+    const metaText = [entry.source_label || sourceLabel(entry.source), `ID ${entry.channel_id}`, exact ? `屏蔽于 ${exact}` : ""]
+      .filter(Boolean).join(" · ");
+    info.append(title, element("span", metaText, "blacklist-row-meta"));
+    const restoreBtn = createButton("恢复", "blacklist-restore-btn");
+    restoreBtn.setAttribute("aria-label", `恢复采集 ${entry.channel_name || entry.channel_id}`);
     restoreBtn.addEventListener("click", () => restoreBlacklistedChannel(entry));
-    li.append(info, restoreBtn);
-    list.append(li);
-  }
-  body.append(list);
-  details.append(summary, body);
-  details.addEventListener("toggle", () => {
-    if (details.open) openWatermarkGroups.add("__blacklist__");
-    else openWatermarkGroups.delete("__blacklist__");
-    saveOpenWatermarkGroups();
+    li.append(glyph, info, restoreBtn);
+    return li;
   });
-  host.replaceChildren(details);
+  host.replaceChildren(...rows);
+}
+
+function setRowValue(node, text, state) {
+  node.textContent = text;
+  node.dataset.state = state;
 }
 
 async function watermarks() {
   const container = $("#watermarks");
-  const summaryPill = $("#health-summary");
+  const summaryValue = $("#health-summary");
   closeChannelMenus();
   const [rows, blacklistPayload] = await Promise.all([
     api("/api/watermarks"),
@@ -2080,12 +2324,7 @@ async function watermarks() {
   const nodes = [];
   if (flatRows.length) {
     const flatSection = element("div", null, "watermark-section");
-    if (groupedSources.length) {
-      const head = element("div", null, "watermark-subhead");
-      head.append(element("span", "直连信息源"), element("span", `${numberFormat.format(flatRows.length)} 个`, "count-chip"));
-      flatSection.append(head);
-    }
-    const flatGrid = element("ul", null, "watermark-grid");
+    const flatGrid = element("ul", null, "list-group watermark-grid");
     flatGrid.append(...flatRows.map(buildWatermarkCard));
     flatSection.append(flatGrid);
     nodes.push(flatSection);
@@ -2094,82 +2333,64 @@ async function watermarks() {
     buildWatermarkGroup(source, bySource.get(source) || [], blacklistCounts.get(source) || 0));
   if (renderedGroupDetails.length) {
     const groupSection = element("div", null, "watermark-section");
-    if (flatRows.length) {
-      const head = element("div", null, "watermark-subhead");
-      head.append(element("span", "群组与多通道源"), element("span", `${numberFormat.format(renderedGroupDetails.length)} 类`, "count-chip"));
-      groupSection.append(head);
-    }
-    const groupStack = element("div", null, "watermark-group-stack");
+    const groupStack = element("div", null, "list-group watermark-group-stack");
     groupStack.append(...renderedGroupDetails);
     groupSection.append(groupStack);
     nodes.push(groupSection);
   }
 
   if (!nodes.length) {
-    const emptyGrid = element("ul", null, "watermark-grid");
+    const emptyGrid = element("ul", null, "list-group watermark-grid");
     const msg = blacklisted.length ? "当前所有已入库通道均已在本地黑名单中。" : "采集尚未运行。";
-    emptyGrid.append(element("li", msg, "watermark-card"));
+    emptyGrid.append(element("li", msg, "watermark-empty"));
     nodes.push(emptyGrid);
   }
   container.replaceChildren(...nodes);
-  const drawerCounts = $("#health-drawer-counts");
-  if (drawerCounts) {
-    const countParts = [
-      flatRows.length ? `${numberFormat.format(flatRows.length)} 个直连` : "",
-      renderedGroupDetails.length ? `${numberFormat.format(renderedGroupDetails.length)} 个群组源` : "",
-    ].filter(Boolean);
-    drawerCounts.textContent = countParts.length ? countParts.join(" · ") : "暂无明细";
-  }
-  if ((errorCount > 0 || warnCount > 0) && !hasSavedHealthPanelState() && platformPanels.health) {
-    platformPanels.health.open = true;
-  }
   updateToggleAllButton();
   renderBlacklistDrawer(blacklisted);
 
-  const blacklistSuffix = blacklisted.length ? ` · 已屏蔽 ${numberFormat.format(blacklisted.length)}` : "";
+  const blacklistSuffix = blacklisted.length ? ` · 屏蔽 ${numberFormat.format(blacklisted.length)}` : "";
   if (!rows.length) {
-    summaryPill.textContent = blacklisted.length ? `0 个活跃通道${blacklistSuffix}` : "尚未运行";
-    summaryPill.className = "status-pill neutral";
+    setRowValue(summaryValue, blacklisted.length ? `无活跃通道${blacklistSuffix}` : "尚未运行", "neutral");
   } else if (errorCount || warnCount) {
-    const issues = [errorCount && `${errorCount} 异常`, warnCount && `${warnCount} 超时`].filter(Boolean).join(" / ");
-    summaryPill.textContent = `${numberFormat.format(rows.length)} 个通道 · ${issues}${blacklistSuffix}`;
-    summaryPill.className = `status-pill ${errorCount ? "error" : "warn"}`;
+    const issues = [errorCount && `${errorCount} 异常`, warnCount && `${warnCount} 超时`].filter(Boolean).join(" · ");
+    setRowValue(summaryValue, `${issues}`, errorCount ? "error" : "warn");
+    summaryValue.title = `${numberFormat.format(rows.length)} 个通道${blacklistSuffix}`;
   } else {
-    summaryPill.textContent = `${numberFormat.format(rows.length)} 个通道全部正常${blacklistSuffix}`;
-    summaryPill.className = "status-pill ok";
+    setRowValue(summaryValue, `${numberFormat.format(rows.length)} 个通道正常`, "ok");
+    summaryValue.title = blacklistSuffix.replace(/^ · /, "");
   }
 }
 
 async function refreshPushStatus() {
-  const pill = $("#push-status");
+  const value = $("#push-status");
+  const subscribeBtn = $("#subscribe");
+  const testBtn = $("#push-test");
+  const resubBtn = $("#resubscribe");
+  const showSubscribed = subscribed => {
+    subscribeBtn.hidden = subscribed;
+    testBtn.hidden = !subscribed;
+    resubBtn.hidden = !subscribed;
+  };
   if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
-    pill.textContent = "需从 iPhone 主屏幕或桌面浏览器开启";
-    pill.className = "status-pill neutral";
+    setRowValue(value, "需添加到主屏幕", "neutral");
+    showSubscribed(false);
     return;
   }
   if (Notification.permission === "denied") {
-    pill.textContent = "浏览器通知权限已拒绝";
-    pill.className = "status-pill warn";
+    setRowValue(value, "通知权限已拒绝", "warn");
+    showSubscribed(false);
     return;
   }
   try {
     await ensureServiceWorker();
     const reg = await navigator.serviceWorker.ready;
     const sub = await reg.pushManager.getSubscription();
-    if (sub) {
-      pill.textContent = "当前设备已订阅";
-      pill.className = "status-pill ok";
-      $("#subscribe").classList.remove("primary");
-      $("#push-test").classList.add("primary");
-    } else {
-      pill.textContent = "当前设备未订阅";
-      pill.className = "status-pill neutral";
-      $("#subscribe").classList.add("primary");
-      $("#push-test").classList.remove("primary");
-    }
+    setRowValue(value, sub ? "已开启" : "未开启", sub ? "ok" : "neutral");
+    showSubscribed(Boolean(sub));
   } catch {
-    pill.textContent = "推送状态未知";
-    pill.className = "status-pill neutral";
+    setRowValue(value, "状态未知", "neutral");
+    showSubscribed(false);
   }
 }
 
@@ -2178,37 +2399,79 @@ async function loadSources() {
     watermarks().catch(error => {
       renderedGroupDetails = [];
       updateToggleAllButton();
-      const blacklistGroup = $("#sources-group-blacklist");
-      if (blacklistGroup) blacklistGroup.hidden = true;
+      $("#sources-group-blacklist").hidden = true;
       $("#channel-blacklist-host").hidden = true;
-      const drawerCounts = $("#health-drawer-counts");
-      if (drawerCounts) drawerCounts.textContent = "加载失败";
-      if (platformPanels.health) platformPanels.health.open = true;
-      $("#health-summary").textContent = "加载失败";
-      $("#health-summary").className = "status-pill error";
-      const grid = element("ul", null, "watermark-grid");
-      grid.append(element("li", error.message, "watermark-card"));
+      setRowValue($("#health-summary"), "加载失败", "error");
+      const grid = element("ul", null, "list-group watermark-grid");
+      grid.append(element("li", error.message, "watermark-empty"));
       $("#watermarks").replaceChildren(grid);
     }),
     refreshPushStatus(),
   ]);
 }
 
+/* Navigation, nav bar & scroll edge appearance */
 let currentView = "reports";
+const viewTitles = {memory: "记忆", sources: "采集与设置"};
+
+function updateNavTitle() {
+  let title = viewTitles[currentView] || "日报";
+  if (currentView === "reports" && latestReports.length) {
+    title = editionShortLabel(latestReports[activeReportIndex]);
+  }
+  $("#navbar-title").textContent = title;
+  document.title = currentView === "reports" ? `${title} · 信息雷达` : `${title} · 信息雷达`;
+}
+
+let scrollFrame = 0;
+function updateScrollState() {
+  scrollFrame = 0;
+  const view = $("#" + currentView);
+  if (!view || $("#content").hidden) return;
+  const navBottom = $("#navbar").getBoundingClientRect().bottom;
+  const title = [...view.querySelectorAll(".large-title")].find(node => node.offsetParent !== null);
+  const scrolled = title ? title.getBoundingClientRect().bottom < navBottom + 2 : window.scrollY > 4;
+  document.body.classList.toggle("is-scrolled", scrolled);
+  const filters = view.querySelector(".report-filters");
+  if (filters && !filters.hidden) {
+    filters.classList.toggle("is-stuck", window.scrollY > 0 && filters.getBoundingClientRect().top <= navBottom + 0.5);
+  }
+}
+window.addEventListener("scroll", () => {
+  if (!scrollFrame) scrollFrame = requestAnimationFrame(updateScrollState);
+}, {passive: true});
+window.addEventListener("resize", () => {
+  if (!scrollFrame) scrollFrame = requestAnimationFrame(updateScrollState);
+});
+
 async function show(view) {
+  if (view !== currentView && currentView === "memory" && !confirmDiscard()) return;
+  const sameView = view === currentView && !$("#content").hidden;
   currentView = view;
-  if (view !== "sources") {
-    closeChannelMenus();
+  if (view !== "sources") closeChannelMenus();
+  if (view !== "memory") {
+    $("#memory").classList.remove("is-editing");
+    document.body.classList.remove("memory-editing");
   }
   for (const tab of document.querySelectorAll("[data-view]")) {
-    const active = tab.dataset.view === view;
-    tab.setAttribute("aria-pressed", String(active));
+    tab.setAttribute("aria-pressed", String(tab.dataset.view === view));
   }
   for (const panelId of ["reports", "memory", "sources"]) {
     $("#" + panelId).hidden = panelId !== view;
   }
-  $("#active-edition-badge").hidden = view !== "reports" || !latestReports.length;
+  $("#sidebar-reports").hidden = view !== "reports";
+  reloadButton.hidden = view !== "reports";
+  updateNavTitle();
+  if (!sameView) window.scrollTo(0, 0);
+  updateScrollState();
   await {reports, memory, sources: loadSources}[view]();
+  updateScrollState();
+}
+
+function showLogin() {
+  $("#login").hidden = false;
+  $("#content").hidden = true;
+  document.body.classList.remove("is-scrolled", "memory-editing");
 }
 
 async function load() {
@@ -2216,30 +2479,37 @@ async function load() {
     await show("reports");
     $("#login").hidden = true;
     $("#content").hidden = false;
-    $("#desktop-nav").hidden = false;
-    $("#logout").hidden = tailnetAuth;
+    $("#logout-group").hidden = tailnetAuth;
+    updateScrollState();
     status("");
   } catch (error) {
     clearReports();
-    selectedNote = undefined;
-    $("#note-form").hidden = true;
-    $("#note-empty").hidden = false;
-    $("#note-text").value = "";
-    $("#login").hidden = error.status !== 401;
-    $("#content").hidden = true;
-    $("#desktop-nav").hidden = true;
-    $("#logout").hidden = true;
+    resetMemoryEditor();
+    if (error.status === 401) {
+      showLogin();
+      $("#token").focus({preventScroll: true});
+    } else {
+      $("#login").hidden = true;
+      $("#content").hidden = true;
+    }
     status(error.status === 401 ? "" : error.message, {persist: true});
   }
 }
 
 $("#login").addEventListener("submit", async event => {
   event.preventDefault();
+  const submit = event.currentTarget.querySelector("button[type=submit]");
+  submit.disabled = true;
   try {
     await api("/api/auth/login", "POST", {token: $("#token").value});
     $("#token").value = "";
+    $("#token").blur();
     await load();
-  } catch (error) { status(error.message); }
+  } catch (error) {
+    status(error.message);
+  } finally {
+    submit.disabled = false;
+  }
 });
 
 $("#logout").addEventListener("click", async () => {
@@ -2252,29 +2522,29 @@ $("#logout").addEventListener("click", async () => {
     }
   }
   clearReports();
+  resetMemoryEditor();
   await load();
 });
 
 document.querySelectorAll("[data-view]").forEach(button =>
-  button.addEventListener("click", () => show(button.dataset.view).catch(error => status(error.message))));
+  button.addEventListener("click", () => {
+    // 再次轻点当前标签：回到顶部（iOS 行为）
+    if (button.dataset.view === currentView && window.scrollY > 0) {
+      window.scrollTo({top: 0, behavior: "smooth"});
+      return;
+    }
+    show(button.dataset.view).catch(error => status(error.message));
+  }));
 
-$("#constitution-form").addEventListener("submit", async event => {
-  event.preventDefault();
-  try {
-    await api("/api/constitution", "PUT", {text: $("#constitution").value});
-    status("兴趣宪法已保存。");
-  } catch (error) { status(error.message); }
+/* Hide the tab bar while the on-screen keyboard is up */
+document.addEventListener("focusin", event => {
+  if (coarsePointer?.matches && event.target.matches?.("input:not([type=button]):not([type=submit]), textarea")) {
+    document.body.classList.add("keyboard-open");
+  }
 });
+document.addEventListener("focusout", () => document.body.classList.remove("keyboard-open"));
 
-$("#note-form").addEventListener("submit", async event => {
-  event.preventDefault();
-  if (!selectedNote) return;
-  try {
-    await api("/api/memory/notes/" + encodeURIComponent(selectedNote), "PUT", {text: $("#note-text").value});
-    status("记忆已保存。");
-  } catch (error) { status(error.message); }
-});
-
+/* Web Push */
 function decodeKey(key) {
   const data = atob(key.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - key.length % 4) % 4));
   return Uint8Array.from(data, char => char.charCodeAt(0));
@@ -2292,7 +2562,7 @@ function ensureServiceWorker() {
 
 async function subscribe(replace) {
   if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
-    status("请在支持 Web Push 的浏览器中打开。iPhone 上需先添加到主屏幕。");
+    status("请在支持 Web Push 的浏览器中打开。iPhone 需先添加到主屏幕。");
     return;
   }
   try {
@@ -2315,7 +2585,7 @@ async function subscribe(replace) {
     }
     sub ||= await registration.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: decodeKey(key)});
     await api("/api/push/subscribe", "POST", sub.toJSON());
-    status("推送已订阅。");
+    status("推送已开启");
     await refreshPushStatus();
   } catch (error) { status(error.message); }
 }
@@ -2325,7 +2595,7 @@ $("#resubscribe").addEventListener("click", () => subscribe(true));
 $("#push-test").addEventListener("click", async () => {
   try {
     const response = await api("/api/push/test", "POST");
-    status(response.delivered ? "测试推送已发送。" : "没有可用的推送订阅。");
+    status(response.delivered ? "测试推送已发送" : "没有可用的推送订阅");
   } catch (error) { status(error.message); }
 });
 if ("serviceWorker" in navigator) ensureServiceWorker().catch(() => {});

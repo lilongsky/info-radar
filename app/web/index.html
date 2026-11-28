@@ -3,10 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" id="theme-meta" content="#f6f5f1">
+  <meta name="theme-color" id="theme-meta" content="#f2f2f7">
+  <meta name="color-scheme" content="light dark">
   <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="信息雷达">
+  <meta name="format-detection" content="telephone=no">
   <title>信息雷达</title>
   <link rel="manifest" href="/manifest.json">
   <link rel="apple-touch-icon" href="/icon-192.png">
@@ -14,219 +17,249 @@
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="brand">
-        <span class="mark" aria-hidden="true"></span>
-        <h1>信息雷达</h1>
-        <span class="edition-pill" id="active-edition-badge" hidden></span>
-      </div>
-      <nav class="primary-nav desktop-nav" id="desktop-nav" aria-label="主导航" hidden>
-        <button type="button" data-view="reports" aria-pressed="true">日报</button>
-        <button type="button" data-view="memory" aria-pressed="false">记忆</button>
-        <button type="button" data-view="sources" aria-pressed="false">采集与设置</button>
-      </nav>
-      <div class="topbar-actions">
-        <button type="button" id="theme-toggle" class="icon-pill">主题：自动</button>
-        <button type="button" id="logout" class="ghost-pill" hidden>退出</button>
-      </div>
-    </div>
-  </header>
+  <!-- SF Symbols 风格图标（线性 24 栅格） -->
+  <svg class="icon-sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-newspaper" viewBox="0 0 24 24"><rect x="3" y="4" width="14" height="16" rx="2.5"/><path d="M17 8.5h1.5A2.5 2.5 0 0 1 21 11v6.5a2.5 2.5 0 0 1-2.5 2.5H6"/><path d="M7 8.5h6M7 12h6M7 15.5h4"/></symbol>
+    <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M10.5 3.5l1.7 4.6 4.6 1.7-4.6 1.7-1.7 4.6-1.7-4.6-4.6-1.7 4.6-1.7z"/><path d="M18 14l.9 2.1 2.1.9-2.1.9L18 20l-.9-2.1-2.1-.9 2.1-.9z"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.4M12 18.8v2.4M21.2 12h-2.4M5.2 12H2.8M18.5 5.5l-1.7 1.7M7.2 16.8l-1.7 1.7M18.5 18.5l-1.7-1.7M7.2 7.2L5.5 5.5"/><circle cx="12" cy="12" r="6.8"/></symbol>
+    <symbol id="i-antenna" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1.8"/><path d="M15.9 8.1a5.5 5.5 0 0 1 0 7.8M8.1 15.9a5.5 5.5 0 0 1 0-7.8M18.7 5.3a9.5 9.5 0 0 1 0 13.4M5.3 18.7a9.5 9.5 0 0 1 0-13.4"/></symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="M9.5 5.5L16 12l-6.5 6.5"/></symbol>
+    <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="M5.5 9.5L12 16l6.5-6.5"/></symbol>
+    <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="M14.5 5.5L8 12l6.5 6.5"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5v4.5H15"/></symbol>
+    <symbol id="i-thumbs-up" viewBox="0 0 24 24"><path d="M7.5 10.5L11 3.5a2.4 2.4 0 0 1 2.4 2.4V9.5h5a2 2 0 0 1 2 2.3l-1.2 7a2 2 0 0 1-2 1.7H7.5z"/><path d="M7.5 10.5h-3a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h3"/></symbol>
+    <symbol id="i-thumbs-down" viewBox="0 0 24 24"><path d="M16.5 13.5L13 20.5a2.4 2.4 0 0 1-2.4-2.4v-3.6h-5a2 2 0 0 1-2-2.3l1.2-7a2 2 0 0 1 2-1.7h9.7z"/><path d="M16.5 13.5h3a1 1 0 0 0 1-1v-8a1 1 0 0 0-1-1h-3"/></symbol>
+    <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M15.5 4.5l4 4L9 19l-5 1 1-5z"/><path d="M13.5 6.5l4 4"/></symbol>
+    <symbol id="i-arrow-up-right" viewBox="0 0 24 24"><path d="M7 17L17 7M8.5 7H17v8.5"/></symbol>
+    <symbol id="i-xmark" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></symbol>
+    <symbol id="i-ellipsis" viewBox="0 0 24 24"><circle class="icon-fill" cx="5.5" cy="12" r="1.5"/><circle class="icon-fill" cx="12" cy="12" r="1.5"/><circle class="icon-fill" cx="18.5" cy="12" r="1.5"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5l4.5 4.5"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 9.5a6 6 0 0 0-12 0c0 6-2.5 7.5-2.5 7.5h17S18 15.5 18 9.5"/><path d="M10 20.5a2.2 2.2 0 0 0 4 0"/></symbol>
+    <symbol id="i-doc" viewBox="0 0 24 24"><path d="M14 3H7.5A2.5 2.5 0 0 0 5 5.5v13A2.5 2.5 0 0 0 7.5 21h9a2.5 2.5 0 0 0 2.5-2.5V8z"/><path d="M14 3v5h5M9 13h6M9 16.5h4"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path class="icon-fill" d="M8 5.5v13l10.5-6.5z"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M15 9V6.5A2.5 2.5 0 0 0 12.5 4h-6A2.5 2.5 0 0 0 4 6.5v6A2.5 2.5 0 0 0 6.5 15H9"/></symbol>
+    <symbol id="i-nosign" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M6 6l12 12"/></symbol>
+    <symbol id="i-restore" viewBox="0 0 24 24"><path d="M9 14.5L4.5 10 9 5.5"/><path d="M4.5 10H15a4.5 4.5 0 0 1 0 9h-3"/></symbol>
+    <symbol id="i-logout" viewBox="0 0 24 24"><path d="M10 20H6.5A2.5 2.5 0 0 1 4 17.5v-11A2.5 2.5 0 0 1 6.5 4H10"/><path d="M15.5 16.5L20 12l-4.5-4.5M20 12H9.5"/></symbol>
+    <symbol id="i-appearance" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 0 0 17z" class="icon-fill"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2.5L4.5 13.5H11l-1 8 8.5-11H12z"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6.5c-1.8-1.6-4.6-2-7.5-1.5v13c2.9-.5 5.7-.1 7.5 1.5 1.8-1.6 4.6-2 7.5-1.5V5c-2.9-.5-5.7-.1-7.5 1.5z"/><path d="M12 6.5v13"/></symbol>
+    <symbol id="i-tray" viewBox="0 0 24 24"><path d="M3.5 13.5l2.6-7.2A2 2 0 0 1 8 5h8a2 2 0 0 1 1.9 1.3l2.6 7.2V18a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M3.5 13.5H8l1.5 2.5h5l1.5-2.5h4.5"/></symbol>
+  </svg>
 
   <div class="toast-host">
     <p class="status" id="status" role="status" aria-live="polite"></p>
   </div>
 
-  <main class="shell">
-    <form id="login" class="panel login-panel" hidden>
-      <div class="login-head">
-        <span class="mark mark-lg" aria-hidden="true"></span>
-        <div>
-          <h2>访问信息雷达</h2>
-          <p class="panel-subtitle">输入访问口令以同步早晚简报与长期记忆。</p>
-        </div>
+  <form id="login" class="login" hidden>
+    <div class="login-card">
+      <span class="app-mark app-mark-xl" aria-hidden="true"></span>
+      <h1 class="login-title">信息雷达</h1>
+      <p class="login-subtitle">输入访问口令，同步早晚简报与长期记忆。</p>
+      <label for="token" class="sr-only">访问口令</label>
+      <input id="token" class="login-input" type="password" autocomplete="current-password" placeholder="访问口令" required>
+      <button type="submit" class="btn-filled btn-large">继续</button>
+    </div>
+  </form>
+
+  <div id="content" class="app" hidden>
+    <aside class="sidebar" aria-label="侧边栏">
+      <div class="sidebar-head">
+        <span class="app-mark" aria-hidden="true"></span>
+        <span class="sidebar-title">信息雷达</span>
       </div>
-      <label for="token">访问口令</label>
-      <div class="row">
-        <input id="token" type="password" autocomplete="current-password" placeholder="请输入访问口令" required>
-        <button type="submit" class="primary">进入</button>
-      </div>
-    </form>
+      <nav class="sidebar-nav" id="desktop-nav" aria-label="主导航">
+        <button type="button" data-view="reports" aria-pressed="true">
+          <svg class="icon" aria-hidden="true"><use href="#i-newspaper"/></svg><span>日报</span>
+        </button>
+        <button type="button" data-view="memory" aria-pressed="false">
+          <svg class="icon" aria-hidden="true"><use href="#i-sparkles"/></svg><span>记忆</span>
+        </button>
+        <button type="button" data-view="sources" aria-pressed="false">
+          <svg class="icon" aria-hidden="true"><use href="#i-gear"/></svg><span>采集与设置</span>
+        </button>
+      </nav>
+      <div id="sidebar-reports" class="sidebar-extra"></div>
+    </aside>
 
-    <div id="content" hidden>
-      <section id="reports" aria-label="日报"></section>
-
-      <section id="memory" hidden>
-        <div class="section-intro">
-          <div>
-            <h2>兴趣宪法与长期记忆</h2>
-            <p class="panel-subtitle">定义你的阅读优先级，并管理沉淀下来的长期偏好与主题笔记。</p>
+    <div class="main-column">
+      <header class="navbar" id="navbar">
+        <div class="navbar-inner">
+          <div class="navbar-side navbar-leading"></div>
+          <h1 class="navbar-title" id="navbar-title">日报</h1>
+          <div class="navbar-side navbar-trailing">
+            <button type="button" id="reload-reports" class="nav-icon-btn" aria-label="刷新日报" title="刷新日报">
+              <svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>
+            </button>
           </div>
         </div>
+      </header>
 
-        <section class="panel memory-constitution-panel" aria-labelledby="constitution-heading">
-          <div class="panel-header">
-            <div>
-              <h3 id="constitution-heading">个人兴趣宪法</h3>
-              <p class="panel-subtitle">用于指导日报筛选、评分权重与破茧探索方向。</p>
-            </div>
-          </div>
-          <form id="constitution-form">
-            <label for="constitution" class="sr-only">宪法正文</label>
-            <textarea id="constitution" rows="11" placeholder="在此描述你关注与排除的主题…"></textarea>
-            <div class="form-footer">
-              <button class="primary" type="submit">保存宪法</button>
-            </div>
-          </form>
-        </section>
+      <main class="content" id="main">
+        <section id="reports" class="view" aria-label="日报"></section>
 
-        <section class="memory-library" aria-labelledby="notes-heading">
-          <div class="section-subhead">
-            <h3 id="notes-heading">长期记忆库</h3>
-            <span id="notes-count" class="count-chip">0 条</span>
+        <section id="memory" class="view" hidden aria-labelledby="memory-title">
+          <div class="large-title-block">
+            <h2 class="large-title" id="memory-title">记忆</h2>
+            <p class="large-subtitle">兴趣宪法与沉淀下来的长期偏好</p>
           </div>
-          <div class="memory-workspace">
+          <div class="memory-split">
             <div class="memory-list-pane">
-              <input id="notes-search" class="memory-search-input" type="search" placeholder="筛选长期记忆…" aria-label="筛选长期记忆" hidden>
-              <ul id="notes" class="memory-list" aria-label="长期记忆列表"></ul>
-              <button type="button" id="notes-toggle-more" class="ghost-pill memory-more-btn" hidden></button>
-            </div>
-            <div class="memory-editor-pane">
-              <div id="note-empty" class="panel memory-empty">
-                <p>从左侧选择一条记忆，查看或微调它的权重与说明。</p>
+              <label class="search-field">
+                <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                <input id="notes-search" type="search" placeholder="搜索记忆" aria-label="搜索长期记忆" enterkeyhint="search">
+              </label>
+              <ul class="list-group memory-pinned">
+                <li>
+                  <button type="button" id="constitution-row" class="list-row memory-note-btn is-chevron">
+                    <span class="row-icon" data-tone="indigo" aria-hidden="true"><svg class="icon"><use href="#i-doc"/></svg></span>
+                    <span class="row-text">
+                      <span class="row-title">个人兴趣宪法</span>
+                      <span class="row-subtitle">指导日报筛选、评分权重与破茧探索方向</span>
+                    </span>
+                    <svg class="icon row-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+                  </button>
+                </li>
+              </ul>
+              <div class="memory-groups-head" hidden>
+                <h3 class="group-header">长期记忆</h3>
+                <span id="notes-count" class="group-header-meta">0 条</span>
               </div>
-              <form id="note-form" class="panel memory-editor" hidden>
-                <div class="memory-editor-head">
-                  <div>
-                    <span id="note-type-badge" class="source-badge" hidden></span>
-                    <h4 id="note-title"></h4>
-                  </div>
-                  <button type="button" id="note-close" class="ghost-pill compact-btn">收起</button>
+              <div id="notes" class="memory-groups" aria-label="长期记忆列表"></div>
+              <button type="button" id="notes-toggle-more" class="text-btn memory-more-btn" hidden></button>
+            </div>
+
+            <div class="memory-editor-pane">
+              <div id="note-empty" class="memory-empty">
+                <svg class="icon" aria-hidden="true"><use href="#i-sparkles"/></svg>
+                <p>选择宪法或一条记忆，查看并微调它的内容。</p>
+              </div>
+              <form id="note-form" class="memory-editor" hidden>
+                <div class="editor-bar">
+                  <button type="button" id="note-close" class="bar-btn bar-back">
+                    <svg class="icon" aria-hidden="true"><use href="#i-chevron-left"/></svg><span>记忆</span>
+                  </button>
+                  <span id="note-dirty" class="editor-state" aria-live="polite"></span>
+                  <button type="submit" id="note-save" class="bar-btn bar-done" disabled>保存</button>
+                </div>
+                <div class="editor-head">
+                  <span id="note-type-badge" class="type-tag" hidden></span>
+                  <h3 id="note-title" class="editor-title"></h3>
+                  <p id="note-desc" class="editor-desc" hidden></p>
                 </div>
                 <label for="note-text" class="sr-only">记忆正文</label>
-                <textarea id="note-text" rows="12"></textarea>
-                <div class="form-footer">
-                  <button class="primary" type="submit">保存记忆</button>
-                </div>
+                <textarea id="note-text" class="editor-text" spellcheck="false"></textarea>
               </form>
             </div>
           </div>
         </section>
-      </section>
 
-      <section id="sources" hidden>
-        <div class="section-intro">
-          <div>
-            <h2>采集与设置</h2>
-            <p class="panel-subtitle">查看各信息源运行健康度、管理通道屏蔽与当前设备的推送通知。</p>
+        <section id="sources" class="view settings" hidden aria-labelledby="sources-title">
+          <div class="large-title-block">
+            <h2 class="large-title" id="sources-title">采集与设置</h2>
+            <p class="large-subtitle">通道健康度、屏蔽管理与当前设备设置</p>
           </div>
-        </div>
 
-        <div class="sources-group" role="region" aria-labelledby="sources-group-notify">
-          <div class="sources-group-head">
-            <h3 id="sources-group-notify">通知与设备设置</h3>
-            <p>配置当前设备的早晚报 Web Push 推送通知</p>
-          </div>
-          <section class="panel push-panel" aria-labelledby="push-heading">
-            <div class="panel-header wrap-header">
-              <div>
-                <div class="title-with-pill">
-                  <h3 id="push-heading">早晚报推送通知</h3>
-                  <span id="push-status" class="status-pill neutral">检测设备支持…</span>
-                </div>
-                <p class="panel-subtitle">新日报生成后自动推送到当前设备；iPhone 需先「添加到主屏幕」。</p>
+          <div class="settings-group" role="region" aria-labelledby="sources-group-notify">
+            <h3 class="group-header" id="sources-group-notify">推送通知</h3>
+            <div class="list-group">
+              <div class="list-row">
+                <span class="row-icon" data-tone="red" aria-hidden="true"><svg class="icon"><use href="#i-bell"/></svg></span>
+                <span class="row-text"><span class="row-title">早晚报推送</span></span>
+                <span id="push-status" class="row-value" data-state="neutral">检测中…</span>
               </div>
-              <div class="row">
-                <button type="button" id="subscribe" class="primary">开启早晚推送</button>
-                <button type="button" id="push-test">发送测试推送</button>
-                <button type="button" id="resubscribe">重新订阅</button>
+              <button type="button" id="subscribe" class="list-row row-action">开启早晚推送</button>
+              <button type="button" id="push-test" class="list-row row-action">发送测试推送</button>
+              <button type="button" id="resubscribe" class="list-row row-action">重新订阅</button>
+            </div>
+            <p class="group-footer">新日报生成后推送到当前设备。iPhone 需先在 Safari 中「添加到主屏幕」。</p>
+          </div>
+
+          <div class="settings-group" role="region" aria-labelledby="sources-group-status">
+            <h3 class="group-header" id="sources-group-status">采集</h3>
+            <div class="list-group">
+              <div class="list-row">
+                <span class="row-icon" data-tone="green" aria-hidden="true"><svg class="icon"><use href="#i-antenna"/></svg></span>
+                <span class="row-text"><span class="row-title">通道状态</span></span>
+                <span id="health-summary" class="row-value" data-state="neutral">检查中…</span>
+              </div>
+              <button type="button" id="collect-refresh" class="list-row row-action">
+                <span>立即采集并刷新日报</span>
+                <span class="spinner" aria-hidden="true"></span>
+              </button>
+            </div>
+            <p class="group-footer">展示各来源最近一次成功同步时间与近 24 小时入库量。</p>
+          </div>
+
+          <div class="settings-group" role="region" aria-labelledby="sources-group-channels">
+            <div class="group-header-row">
+              <h3 class="group-header" id="sources-group-channels">通道明细</h3>
+              <button type="button" id="watermark-toggle-all" class="text-btn group-header-btn" hidden>全部展开</button>
+            </div>
+            <div id="watermarks" class="watermarks-layout" aria-label="采集通道列表"></div>
+            <p class="group-footer">桌面右键、手机长按或左滑群聊，可将其加入本地黑名单。</p>
+          </div>
+
+          <div class="settings-group" id="sources-group-blacklist" role="region" aria-labelledby="sources-group-blacklist-heading" hidden>
+            <h3 class="group-header" id="sources-group-blacklist-heading">本地屏蔽</h3>
+            <div id="channel-blacklist-host" class="blacklist-host" hidden></div>
+            <p class="group-footer">黑名单仅保存在 Mac mini 本地：跳过入库、OCR 与视觉识别、超时告警及日报生成，不影响 MacBook 侧采集。</p>
+          </div>
+
+          <div class="settings-group" role="region" aria-labelledby="sources-group-appearance">
+            <h3 class="group-header" id="sources-group-appearance">外观</h3>
+            <div class="list-group">
+              <div class="list-row">
+                <span class="row-icon" data-tone="gray" aria-hidden="true"><svg class="icon"><use href="#i-appearance"/></svg></span>
+                <span class="row-text"><span class="row-title">主题</span></span>
+                <div class="segmented" id="theme-control" role="radiogroup" aria-label="主题">
+                  <button type="button" role="radio" data-theme-value="auto" aria-checked="true">自动</button>
+                  <button type="button" role="radio" data-theme-value="light" aria-checked="false">浅色</button>
+                  <button type="button" role="radio" data-theme-value="dark" aria-checked="false">深色</button>
+                </div>
               </div>
             </div>
-          </section>
-        </div>
-
-        <div class="sources-group" role="region" aria-labelledby="sources-group-status">
-          <div class="sources-group-head">
-            <h3 id="sources-group-status">运行状态</h3>
-            <p>各信息源同步水位与近 24 小时入库量</p>
           </div>
-          <section class="panel sources-health" aria-labelledby="health-heading">
-            <div class="panel-header wrap-header">
-              <div>
-                <div class="title-with-pill">
-                  <h3 id="health-heading">采集通道健康度</h3>
-                  <span id="health-summary" class="status-pill neutral">检查中…</span>
-                </div>
-                <p class="panel-subtitle">展示各来源最近成功同步时间与近 24 小时入库量。</p>
-              </div>
-              <div class="row sources-health-actions">
-                <button type="button" class="primary" id="collect-refresh">立即采集并刷新日报</button>
-              </div>
+
+          <div class="settings-group" id="logout-group" hidden>
+            <div class="list-group">
+              <button type="button" id="logout" class="list-row row-action is-destructive">退出登录</button>
             </div>
-            <details id="health-channels-drawer" class="health-drawer">
-              <summary class="health-drawer-summary">
-                <div class="health-drawer-title">
-                  <span id="health-drawer-label">各通道同步明细</span>
-                  <span id="health-drawer-counts" class="count-chip">检查中…</span>
-                </div>
-                <span class="platform-card-toggle">
-                  <span class="platform-toggle-label" aria-hidden="true"></span>
-                  <span class="watermark-group-chevron" aria-hidden="true">▾</span>
-                </span>
-              </summary>
-              <div class="health-drawer-body">
-                <div class="health-drawer-toolbar">
-                  <button type="button" id="watermark-toggle-all" class="ghost-pill" hidden>展开全部群组</button>
-                </div>
-                <div id="watermarks" class="watermarks-layout" aria-label="采集通道列表"></div>
-                <button type="button" id="health-drawer-collapse" class="ghost-pill platform-card-collapse">收起通道明细 ▴</button>
-              </div>
-            </details>
-          </section>
-        </div>
-
-        <div class="sources-group" id="sources-group-blacklist" role="region" aria-labelledby="sources-group-blacklist-heading" hidden>
-          <div class="sources-group-head">
-            <h3 id="sources-group-blacklist-heading">本地屏蔽管理</h3>
-            <p>仅保存在 Mac mini 本地，不同步或影响 MacBook 采集</p>
           </div>
-          <div id="channel-blacklist-host" class="blacklist-host" hidden></div>
-        </div>
-      </section>
-
-      <nav class="mobile-tabbar" id="mobile-tabbar" aria-label="底部导航">
-        <button type="button" data-view="reports" aria-pressed="true">
-          <span class="tab-glyph" aria-hidden="true">◎</span>
-          <span>日报</span>
-        </button>
-        <button type="button" data-view="memory" aria-pressed="false">
-          <span class="tab-glyph" aria-hidden="true">✦</span>
-          <span>记忆</span>
-        </button>
-        <button type="button" data-view="sources" aria-pressed="false">
-          <span class="tab-glyph" aria-hidden="true">❖</span>
-          <span>采集与源</span>
-        </button>
-      </nav>
+        </section>
+      </main>
     </div>
-  </main>
 
-  <dialog id="reader-dialog" class="reader-dialog" aria-labelledby="reader-title">
+    <nav class="tabbar" id="mobile-tabbar" aria-label="底部导航">
+      <button type="button" data-view="reports" aria-pressed="true">
+        <svg class="icon" aria-hidden="true"><use href="#i-newspaper"/></svg><span>日报</span>
+      </button>
+      <button type="button" data-view="memory" aria-pressed="false">
+        <svg class="icon" aria-hidden="true"><use href="#i-sparkles"/></svg><span>记忆</span>
+      </button>
+      <button type="button" data-view="sources" aria-pressed="false">
+        <svg class="icon" aria-hidden="true"><use href="#i-gear"/></svg><span>设置</span>
+      </button>
+    </nav>
+  </div>
+
+  <dialog id="reader-dialog" class="sheet reader-dialog" aria-labelledby="reader-title">
     <div class="reader-shell">
-      <div class="reader-header">
+      <div class="sheet-grabber" aria-hidden="true"></div>
+      <div class="reader-header" id="reader-header">
         <div class="reader-header-meta" id="reader-header-meta"></div>
         <div class="reader-header-actions">
-          <a id="reader-external-link" class="original-link compact-link" target="_blank" rel="noreferrer" hidden>查看原文 ↗</a>
-          <button id="reader-close" type="button" class="ghost-pill compact-btn" autofocus>关闭</button>
+          <a id="reader-external-link" class="bar-btn reader-link" target="_blank" rel="noreferrer" hidden>查看原文 ↗</a>
+          <button id="reader-close" type="button" class="bar-btn bar-done" autofocus>完成</button>
         </div>
       </div>
       <div class="reader-scroll" id="reader-scroll">
         <article class="reader-article">
           <h2 id="reader-title" class="reader-title"></h2>
-          <div id="reader-meta" class="event-meta reader-meta"></div>
+          <div id="reader-meta" class="reader-meta"></div>
           <div id="reader-body" class="reader-body"></div>
           <div class="reader-footer">
-            <button id="reader-footer-close" type="button" class="ghost-pill">收起全文</button>
+            <button id="reader-footer-close" type="button" class="btn-tinted">收起全文</button>
           </div>
         </article>
       </div>
@@ -235,16 +268,21 @@
 
   <dialog id="image-lightbox" class="lightbox" aria-label="图片预览">
     <div class="lightbox-toolbar">
+      <button id="lightbox-close" type="button" class="lightbox-btn" autofocus>完成</button>
       <span id="lightbox-counter" role="status"></span>
-      <button id="lightbox-close" type="button" autofocus>关闭</button>
+      <span class="lightbox-spacer" aria-hidden="true"></span>
     </div>
     <figure>
       <img id="lightbox-image" alt="">
       <figcaption id="lightbox-caption" hidden></figcaption>
     </figure>
     <div id="lightbox-controls" class="lightbox-controls">
-      <button id="lightbox-prev" type="button">上一张</button>
-      <button id="lightbox-next" type="button">下一张</button>
+      <button id="lightbox-prev" type="button" class="lightbox-nav" aria-label="上一张">
+        <svg class="icon" aria-hidden="true"><use href="#i-chevron-left"/></svg>
+      </button>
+      <button id="lightbox-next" type="button" class="lightbox-nav" aria-label="下一张">
+        <svg class="icon" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+      </button>
     </div>
   </dialog>
 
@@ -256,29 +294,29 @@
         <span id="ctx-menu-sub"></span>
       </div>
     </div>
-    <button type="button" id="ctx-menu-blacklist" class="context-menu-item danger" role="menuitem">
-      <span>放入黑名单（不再采集）</span>
-      <small>仅保存在 Mac mini 本地，不同步 MacBook</small>
-    </button>
     <button type="button" id="ctx-menu-copy" class="context-menu-item" role="menuitem">
       <span>复制群 ID</span>
+      <svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>
+    </button>
+    <button type="button" id="ctx-menu-blacklist" class="context-menu-item danger" role="menuitem">
+      <span>加入黑名单</span>
+      <svg class="icon" aria-hidden="true"><use href="#i-nosign"/></svg>
     </button>
   </div>
 
   <dialog id="channel-action-sheet" class="action-sheet" aria-labelledby="action-sheet-title">
-    <div class="action-sheet-handle" aria-hidden="true"></div>
-    <div class="action-sheet-head">
-      <span id="action-sheet-badge" class="source-badge"></span>
-      <div class="action-sheet-titles">
+    <div class="action-sheet-card">
+      <div class="action-sheet-head">
+        <span id="action-sheet-badge" class="source-badge"></span>
         <h3 id="action-sheet-title"></h3>
         <p id="action-sheet-meta"></p>
+        <p class="action-sheet-note">加入黑名单后仅在 Mac mini 本地忽略该群，不影响 MacBook 采集。</p>
       </div>
+      <button type="button" id="action-sheet-copy" class="action-sheet-btn">复制群 ID</button>
+      <button type="button" id="action-sheet-blacklist" class="action-sheet-btn danger">加入黑名单</button>
     </div>
-    <p class="action-sheet-note">加入黑名单后仅在 Mac mini 本地忽略该群，不会同步或影响 MacBook 本地采集。</p>
-    <div class="action-sheet-actions">
-      <button type="button" id="action-sheet-blacklist" class="danger-btn">放入黑名单（不再采集）</button>
-      <button type="button" id="action-sheet-copy">复制群 ID</button>
-      <button type="button" id="action-sheet-cancel" class="ghost-btn">取消</button>
+    <div class="action-sheet-card">
+      <button type="button" id="action-sheet-cancel" class="action-sheet-btn cancel">取消</button>
     </div>
   </dialog>
 </body>
