@@ -146,6 +146,33 @@ curl -X POST "http://127.0.0.1:8787/api/ingest" \
 - 请妥善保管 `.env` 与各类 Token，切勿提交到版本库。
 - 建议将服务端绑定在 `127.0.0.1`，并通过 Tailscale 等内网隧道配合 `ALLOWED_TS_USERS` 与 `PWA_ACCESS_TOKEN` 进行访问控制。
 
+## 开源溯源与致谢
+
+Info Radar 的业务代码均为独立编写（仓库内未拷贝或内嵌第三方源码），在架构设计、外部基础设施协同与底层能力上受益于以下优秀开源项目，特此溯源与致谢：
+
+### 1. 设计理念与架构启发（仅借鉴设计思路，未复用源码）
+
+- **[zexuanw958-svg/dafeiyu-config-pack](https://github.com/zexuanw958-svg/dafeiyu-config-pack)**（`MIT`）：启发了严格的来源与时间标签防串台机制（`[来源·频道 时间]` 原文溯源）、周期性偏好提炼与演化思路（在本项目中演进为「个人兴趣宪法」与每周自动反思），以及多源每日时间线归并实践。
+- **[lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory)**（[AstrBot](https://github.com/AstrBotDevs/AstrBot) 生态插件，`AGPL-3.0`）：启发了长期记忆动态生命周期、混合检索与周期性反思演化的设计理念（本项目 `app/memory/` 为独立全新实现，未包含或衍生自其代码）。
+
+### 2. 协同开源服务与模型底座（标准协议通信 / 独立容器协同）
+
+- **[yetone/magpie](https://github.com/yetone/magpie)**（`MIT`）：OpenAI 兼容的大模型与多模态统一网关，提供模型路由、降级兜底与密钥管理。
+- **[DIYgod/RSSHub](https://github.com/DIYgod/RSSHub)**（`AGPL-3.0`）：可选的外部独立 RSS 生成容器（见 `docker/docker-compose.yml`）；本项目仅通过标准 HTTP 协议订阅其输出的 RSS/Atom 流，未静态链接或打包任何 RSSHub 代码。
+- **[qdrant/qdrant](https://github.com/qdrant/qdrant)**（`Apache-2.0`）：可选向量检索引擎，支撑长期记忆与历史事件的语义召回（`app/vector_store.py`）。
+- **[ollama/ollama](https://github.com/ollama/ollama)**（`MIT`）与 **[FlagOpen/FlagEmbedding](https://github.com/FlagOpen/FlagEmbedding)**（`BAAI/bge-m3`，`MIT`）：本地 Embedding 推理服务与默认多语言向量模型（`app/pipeline/embed.py`）。
+- **[tailscale/tailscale](https://github.com/tailscale/tailscale)**（`BSD-3-Clause`）：内网组网与 HTTPS 反向代理，配合身份请求头实现零信任访问控制（`app/security.py`）。
+- **[astral-sh/uv](https://github.com/astral-sh/uv)**（`Apache-2.0 / MIT`）：高性能 Python 依赖与环境管理工具。
+
+### 3. 核心开源依赖库
+
+本项目直接依赖的开源组件均采用与 `MIT` 兼容的开源协议：
+
+- **Web 框架与数据校验**：[FastAPI](https://github.com/fastapi/fastapi)（`MIT`）、[Starlette](https://github.com/Kludex/starlette)（`BSD-3-Clause`）、[Uvicorn](https://github.com/Kludex/uvicorn)（`BSD-3-Clause`）、[Pydantic](https://github.com/pydantic/pydantic)（`MIT`）、[python-multipart](https://github.com/Kludex/python-multipart)（`Apache-2.0`）
+- **网络通信、订阅与邮件解析**：[HTTPX](https://github.com/encode/httpx)（`BSD-3-Clause`）、[Requests](https://github.com/psf/requests)（`Apache-2.0`）、[feedparser](https://github.com/kurtmckee/feedparser)（`BSD-2-Clause`）、[imap-tools](https://github.com/ikvk/imap_tools)（`Apache-2.0`）、[PyYAML](https://github.com/yaml/pyyaml)（`MIT`）、[python-dotenv](https://github.com/theskumar/python-dotenv)（`BSD-3-Clause`）
+- **图像处理、感知哈希与本地 OCR**：[Pillow](https://github.com/python-pillow/Pillow)（`MIT-CMU`）、[ImageHash](https://github.com/JohannesBuchner/imagehash)（`BSD-2-Clause`）、[PyObjC](https://github.com/ronaldoussoren/pyobjc)（`pyobjc-framework-Vision` / `pyobjc-framework-Quartz`，`MIT`，驱动 macOS Apple Vision 本地 OCR）
+- **Web Push 推送、全文检索与测试**：[pywebpush](https://github.com/web-push-libs/pywebpush)（`MPL-2.0`）、[py-vapid](https://github.com/mozilla-services/vapid)（`MPL-2.0`）、[SQLite & FTS5](https://www.sqlite.org/)（`Public Domain`）、[pytest](https://github.com/pytest-dev/pytest)（`MIT`）
+
 ## 免责声明
 
 本项目仅包含标准开放协议接入与本地 AI 处理/展示引擎，仅供个人学习与技术研究使用。如使用者自行编写外部采集插件接入第三方平台数据，请严格遵守对应平台的服务条款、robots 协议及相关法律法规，一切后果由使用者自行承担。
