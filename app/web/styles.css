@@ -1651,6 +1651,17 @@ button.list-row:active:not(:disabled),
 }
 .memory-list-pane .list-group:has(.memory-type-dot) > * { --sep-inset: 38px; }
 .memory-more-btn { display: block; margin: 10px auto 0; }
+.memory-note-btn[data-draft="true"] .row-title::after {
+  content: "未保存";
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--orange) 16%, transparent);
+  color: var(--orange-ink);
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: 1px;
+}
 .memory-empty-row { padding: 16px; color: var(--label-2); font-size: 15px; }
 
 .memory-editor-pane { min-width: 0; }

@@ -70,7 +70,6 @@ function handleSessionExpired() {
   closeChannelMenus();
   clearReports();
   resetMemoryEditor();
-  constitutionText = null;
   allMemoryNotes = [];
   memoryNotesExpanded = false;
   notesSearchInput.value = "";
@@ -876,6 +875,9 @@ function renderEventFooter(event, video) {
   noteInput.enterKeyHint = "done";
   noteInput.setAttribute("aria-label", "批注");
   noteInput.value = currentNote;
+  // 用户在这个输入框里改过内容后，外部同步不再覆盖它，避免吞掉正在写的批注。
+  let noteEdited = false;
+  noteInput.addEventListener("input", () => { noteEdited = true; });
   const noteSave = element("button", "保存", "primary");
   noteSave.type = "submit";
   noteBar.append(noteInput, noteSave);
@@ -903,8 +905,11 @@ function renderEventFooter(event, video) {
       peer.setAttribute("aria-pressed", String((index === 0 ? 1 : -1) === vote));
     });
     for (const peer of [...voteButtons, noteSave]) peer.disabled = Boolean(state?.pending);
-    if (noteToggle && state && !state.pending) {
-      const hasNote = Boolean((state.note || "").trim());
+    // 同步批注正文：刷新后的新卡片也要拿到刚保存的批注，否则下一次投票会提交空批注。
+    const note = state ? state.note : (event.note || "");
+    if (!noteEdited) noteInput.value = note;
+    if (noteToggle) {
+      const hasNote = Boolean((note || "").trim());
       noteToggle.dataset.hasNote = String(hasNote);
       noteToggle.setAttribute("aria-label", hasNote ? "已批注" : "批注");
       noteToggle.title = hasNote ? "已批注" : "批注";
@@ -920,13 +925,15 @@ function renderEventFooter(event, video) {
       note: existing ? existing.note : (event.note || ""),
       pending: false,
     };
-    feedbackState.set(event.memory_id, {...previous, pending: true});
+    // 提交期间批注按已提交的正文显示；这期间重新渲染出的卡片因此也带着这段批注。
+    feedbackState.set(event.memory_id, {...previous, note: submittedNote, pending: true});
     notifyFeedback(event.memory_id);
     try {
       await api("/api/feedback", "POST", {event_id: event.memory_id, vote: voteValue, note: submittedNote});
       event.vote = voteValue;
       event.note = submittedNote;
       feedbackState.set(event.memory_id, {vote: voteValue, note: submittedNote, pending: false});
+      if (noteInput.value === submittedNote) noteEdited = false;
       const hasNote = Boolean(submittedNote.trim());
       status(hasNote ? "反馈与批注已保存" : (voteValue === 1 ? "将多推荐此类内容" : "将减少此类内容"));
     } catch (error) {
@@ -1419,19 +1426,29 @@ reloadButton.addEventListener("click", async () => {
   }
 });
 
-/* Memory View (Notes-style list + editor) */
-let selectedNote;
+/* Memory View (Notes-style list + editor)
+ *
+ * 每份文档（宪法 / 每条笔记）各自保存状态，编辑器只是其中一份的视图：
+ *   confirmed  已确认的服务端正文（null 表示尚未读到，此时禁止打开，避免用空白覆盖原文）
+ *   revision   每次提交写入、写入完成都会递增；读取结果只在发起后 revision 未变且无进行中的保存时才采用
+ *   pending    最近一次已提交、尚未确认的保存 {text, seq}；草稿判断以它为基准
+ *   draft      保存失败时若该文档不在编辑器中，保留失败的正文，直到重试成功或用户主动放弃
+ * 所有保存进入同一个串行队列，服务端按提交顺序收到，页面按提交顺序处理响应。
+ */
 let noteSelectVersion = 0;
 let allMemoryNotes = [];
 let memoryNotesExpanded = false;
-let constitutionText = null; // null：尚未从服务端读到，禁止打开以免用空白内容覆盖原文
 let editorTarget = null;
-let editorConfirmed = ""; // 当前文档已确认写入服务端的版本
-// 已提交但尚未确认的保存：docKey → {text, seq}。草稿判断以它为基准，保存按提交顺序串行执行。
-const pendingSaves = new Map();
 let saveSeq = 0;
 let saveQueue = Promise.resolve();
 let memoryListScroll = 0;
+const docs = new Map();
+const CONSTITUTION = {kind: "constitution"};
+const constitutionMeta = {
+  title: "个人兴趣宪法",
+  type: "constitution",
+  description: "用于指导日报筛选、评分权重与破茧探索方向。",
+};
 const memoryInitialVisible = 12;
 const memoryTypeOrder = ["preferences", "entities", "topics", "feedbacks"];
 const notesSearchInput = $("#notes-search");
@@ -1444,13 +1461,37 @@ const constitutionRow = $("#constitution-row");
 
 const docKey = target => (target.kind === "constitution" ? "constitution" : `note:${target.id}`);
 
+function docState(target) {
+  const key = docKey(target);
+  if (!docs.has(key)) {
+    docs.set(key, {
+      target, confirmed: null, revision: 0, readSeq: 0, appliedRead: 0,
+      pending: null, draft: null, failed: false,
+      meta: target.kind === "constitution" ? constitutionMeta : null,
+    });
+  }
+  return docs.get(key);
+}
+
+function sameEditorTarget(a, b) {
+  return Boolean(a && b) && docKey(a) === docKey(b);
+}
+
+const isEditing = target => sameEditorTarget(editorTarget, target);
+const hasDraft = target => docs.get(docKey(target))?.draft != null;
+
 function editorBaseline() {
-  const pending = editorTarget && pendingSaves.get(docKey(editorTarget));
-  return pending ? pending.text : editorConfirmed;
+  if (!editorTarget) return "";
+  const doc = docState(editorTarget);
+  return doc.pending ? doc.pending.text : (doc.confirmed ?? "");
 }
 
 function editorIsDirty() {
   return Boolean(editorTarget) && noteText.value !== editorBaseline();
+}
+
+function hasUnsavedMemory() {
+  return editorIsDirty() || [...docs.values()].some(doc => doc.pending || doc.draft != null);
 }
 
 function confirmDiscard() {
@@ -1459,10 +1500,12 @@ function confirmDiscard() {
 
 function syncEditorState(message) {
   const dirty = editorIsDirty();
-  const saving = Boolean(editorTarget) && pendingSaves.has(docKey(editorTarget));
+  const doc = editorTarget && docState(editorTarget);
   noteSave.disabled = !dirty;
   noteDirty.classList.toggle("is-dirty", dirty);
-  noteDirty.textContent = dirty ? "未保存" : saving ? "正在保存…" : (message || "");
+  noteDirty.textContent = dirty
+    ? (doc?.failed ? "未保存 · 上次保存失败" : "未保存")
+    : doc?.pending ? "正在保存…" : (message || "");
 }
 
 function setMemoryLoading(loading) {
@@ -1483,10 +1526,6 @@ function markCurrentRow() {
   }
 }
 
-function sameEditorTarget(a, b) {
-  return Boolean(a && b) && a.kind === b.kind && (a.kind === "constitution" || a.id === b.id);
-}
-
 function enterEditingView() {
   if (isDesktop() || $("#memory").classList.contains("is-editing")) return;
   memoryListScroll = window.scrollY;
@@ -1496,32 +1535,66 @@ function enterEditingView() {
   updateScrollState();
 }
 
-function openEditor(target, {title, type, description, text}, {auto = false} = {}) {
+/* 读取：只在发起后没有新的写入时才采用结果，避免过期读取盖过刚保存的正文。 */
+async function readDocument(target) {
+  const doc = docState(target);
+  const revision = doc.revision;
+  const readId = ++doc.readSeq;
+  const data = target.kind === "constitution"
+    ? await api("/api/constitution")
+    : await api("/api/memory/notes/" + encodeURIComponent(target.id));
+  if (target.kind === "note") {
+    doc.meta = {title: data.title, type: data.type, description: data.description};
+  }
+  const fresh = doc.revision === revision && !doc.pending && readId > doc.appliedRead;
+  if (fresh || doc.confirmed === null) {
+    // 必须在更新已确认正文之前判断编辑框是否干净，否则旧正文会被误判为草稿。
+    const editorWasClean = isEditing(target) && !editorIsDirty();
+    doc.confirmed = typeof data.text === "string" ? data.text : "";
+    doc.appliedRead = readId;
+    if (editorWasClean && noteText.value !== doc.confirmed) {
+      noteText.value = doc.confirmed;
+      syncEditorState();
+    }
+  }
+  return doc;
+}
+
+/* 编辑器干净时，把文档的最新已确认正文同步进编辑框。 */
+function refreshEditorFrom(target) {
+  if (!isEditing(target) || editorIsDirty()) return;
+  const doc = docState(target);
+  if (doc.pending || doc.confirmed === null) return;
+  if (noteText.value !== doc.confirmed) noteText.value = doc.confirmed;
+  syncEditorState();
+}
+
+function openEditor(target, {auto = false} = {}) {
+  const doc = docState(target);
+  const meta = doc.meta || {};
   editorTarget = target;
-  editorConfirmed = text;
-  const pending = pendingSaves.get(docKey(target));
-  selectedNote = target.kind === "note" ? target.id : undefined;
   const badge = $("#note-type-badge");
-  badge.textContent = memoryTypeLabels.get(type) || (type === "constitution" ? "兴趣宪法" : type) || "";
-  badge.dataset.tone = type || "";
+  badge.textContent = memoryTypeLabels.get(meta.type) || (meta.type === "constitution" ? "兴趣宪法" : meta.type) || "";
+  badge.dataset.tone = meta.type || "";
   badge.hidden = !badge.textContent;
-  $("#note-title").textContent = title;
-  $("#note-desc").textContent = description || "";
-  $("#note-desc").hidden = !description;
-  noteText.value = pending ? pending.text : text;
+  $("#note-title").textContent = meta.title || "";
+  $("#note-desc").textContent = meta.description || "";
+  $("#note-desc").hidden = !meta.description;
+  // 保存失败留下的草稿优先，其次是进行中的保存，最后是已确认正文。
+  noteText.value = doc.draft ?? (doc.pending ? doc.pending.text : (doc.confirmed ?? ""));
+  doc.draft = null; // 草稿已回到编辑框，之后按普通未保存内容对待
   noteText.placeholder = target.kind === "constitution" ? "描述你关注与排除的主题、评分偏好与破茧方向…" : "";
   $("#note-empty").hidden = true;
   noteForm.hidden = false;
   syncEditorState();
   markCurrentRow();
+  updateDraftIndicators();
   if (!auto) enterEditingView();
 }
 
 function resetMemoryEditor() {
   noteSelectVersion += 1;
   editorTarget = null;
-  editorConfirmed = "";
-  selectedNote = undefined;
   noteText.value = "";
   noteForm.hidden = true;
   $("#note-empty").hidden = false;
@@ -1539,31 +1612,43 @@ function closeEditor() {
 }
 $("#note-close").addEventListener("click", closeEditor);
 
+function updateDraftIndicators() {
+  constitutionRow.dataset.draft = String(hasDraft(CONSTITUTION));
+  for (const row of document.querySelectorAll("#notes .memory-note-btn")) {
+    row.dataset.draft = String(hasDraft({kind: "note", id: row.dataset.memoryId}));
+  }
+}
+
 function selectConstitution(options = {}) {
   // 任何新的选择都作废尚在加载中的笔记请求，避免其晚到后覆盖当前编辑内容。
   noteSelectVersion += 1;
-  if (editorTarget?.kind === "constitution") {
+  if (isEditing(CONSTITUTION)) {
     // 重选当前项：保留草稿，只在手机上进入编辑视图。
     if (!options.auto) enterEditingView();
     markCurrentRow();
     return;
   }
-  if (constitutionText === null) return;
+  const doc = docState(CONSTITUTION);
+  if (doc.confirmed === null && doc.draft == null) return;
   if (!confirmDiscard()) return;
-  openEditor({kind: "constitution"}, {
-    title: "个人兴趣宪法",
-    type: "constitution",
-    description: "用于指导日报筛选、评分权重与破茧探索方向。",
-    text: constitutionText,
-  }, options);
+  openEditor(CONSTITUTION, options);
 }
 constitutionRow.addEventListener("click", () => selectConstitution());
 
 async function selectMemoryNote(note, {auto = false} = {}) {
   const target = {kind: "note", id: note.memory_id};
-  if (sameEditorTarget(editorTarget, target)) {
+  if (isEditing(target)) {
     noteSelectVersion += 1;
     if (!auto) enterEditingView();
+    // 重选当前笔记且没有草稿：重新读取，拿到其他设备上的修改。
+    if (!editorIsDirty() && !docState(target).pending) {
+      try {
+        await readDocument(target);
+        refreshEditorFrom(target);
+      } catch (error) {
+        status(error.message);
+      }
+    }
     return;
   }
   if (!confirmDiscard()) return;
@@ -1571,17 +1656,14 @@ async function selectMemoryNote(note, {auto = false} = {}) {
   const targetAtRequest = editorTarget;
   const draftAtRequest = noteText.value;
   try {
-    const data = await api("/api/memory/notes/" + encodeURIComponent(note.memory_id));
+    const doc = docState(target);
+    if (!doc.meta) doc.meta = {title: note.title, type: note.type, description: note.description};
+    await readDocument(target);
     // 回填前核对：期间没有发生新的选择，且当前视图仍是记忆。
     if (version !== noteSelectVersion || currentView !== "memory" || editorTarget !== targetAtRequest) return;
     // 等待期间又编辑了当前文档：再次确认，避免静默丢失草稿。
     if (noteText.value !== draftAtRequest && editorIsDirty() && !confirmDiscard()) return;
-    openEditor(target, {
-      title: data.title,
-      type: data.type || note.type,
-      description: data.description || note.description,
-      text: data.text,
-    }, {auto});
+    openEditor(target, {auto});
   } catch (error) {
     if (version === noteSelectVersion) status(error.message);
   }
@@ -1624,6 +1706,7 @@ function renderMemoryNotes() {
       const li = element("li");
       const button = createButton(null, "list-row memory-note-btn");
       button.dataset.memoryId = note.memory_id;
+      button.dataset.draft = String(hasDraft({kind: "note", id: note.memory_id}));
       const dot = element("span", null, "memory-type-dot");
       dot.dataset.tone = type;
       const text = element("span", null, "row-text");
@@ -1658,6 +1741,7 @@ function renderMemoryNotes() {
   }
   host.replaceChildren(...nodes);
   markCurrentRow();
+  constitutionRow.dataset.draft = String(hasDraft(CONSTITUTION));
 }
 
 notesSearchInput.addEventListener("input", () => renderMemoryNotes());
@@ -1674,27 +1758,31 @@ noteText.addEventListener("keydown", event => {
   }
 });
 window.addEventListener("beforeunload", event => {
-  if (editorIsDirty() || pendingSaves.size) event.preventDefault();
+  if (hasUnsavedMemory()) event.preventDefault();
 });
 
 let memoryLoadVersion = 0;
 async function memory() {
   const loadVersion = ++memoryLoadVersion;
-  const firstLoad = constitutionText === null;
+  const constitutionDoc = docState(CONSTITUTION);
+  const firstLoad = constitutionDoc.confirmed === null;
   if (firstLoad) setMemoryLoading(true);
-  let rules;
+  // 正在编辑一条没有草稿的笔记时，一并重新读取，拿到其他设备上的修改。
+  const openNote = editorTarget?.kind === "note" ? editorTarget : null;
   let index;
   try {
-    [rules, index] = await Promise.all([api("/api/constitution"), api("/api/memory/index")]);
+    [, index] = await Promise.all([
+      readDocument(CONSTITUTION),
+      api("/api/memory/index"),
+      openNote ? readDocument(openNote) : null,
+    ]);
   } catch (error) {
-    if (loadVersion === memoryLoadVersion && constitutionText === null) {
+    if (loadVersion === memoryLoadVersion && constitutionDoc.confirmed === null) {
       constitutionRow.querySelector(".row-subtitle").textContent = "加载失败，再次轻点「记忆」重试";
     }
     throw error;
   }
   if (loadVersion !== memoryLoadVersion || currentView !== "memory") return;
-  // 有排队中的宪法保存时，服务端读回的可能是旧版本，以保存结果为准。
-  if (!pendingSaves.has("constitution")) constitutionText = rules.text || "";
   allMemoryNotes = index.notes || [];
   if (firstLoad) {
     memoryNotesExpanded = false;
@@ -1702,42 +1790,65 @@ async function memory() {
   }
   $("#notes-count").textContent = `${numberFormat.format(allMemoryNotes.length)} 条`;
   renderMemoryNotes();
-  // 只在回包这一刻判断：编辑器没有内容时才自动选中；未修改的宪法同步为最新版本；有草稿则原样保留。
+  // 只在回包这一刻判断：编辑器为空时才自动选中；干净的编辑器同步为最新正文；有草稿则原样保留。
   if (!editorTarget) {
     if (isDesktop()) selectConstitution({auto: true});
-  } else if (editorTarget.kind === "constitution" && !editorIsDirty() && !pendingSaves.has("constitution")) {
-    editorConfirmed = constitutionText;
-    noteText.value = constitutionText;
-    syncEditorState();
+  } else {
+    refreshEditorFrom(editorTarget);
   }
 }
 
 function saveDocument(target, text) {
-  const key = docKey(target);
+  const doc = docState(target);
   const seq = ++saveSeq;
-  pendingSaves.set(key, {text, seq});
-  const isCurrent = () => sameEditorTarget(editorTarget, target);
-  const isLatest = () => pendingSaves.get(key)?.seq === seq;
+  doc.pending = {text, seq};
+  doc.failed = false;
+  doc.revision += 1;
+  const title = () => doc.meta?.title || "记忆";
+  const isLatest = () => doc.pending?.seq === seq;
   // 串行执行，保证服务端按提交顺序收到、页面按提交顺序处理响应。
   saveQueue = saveQueue.then(async () => {
     try {
       if (target.kind === "constitution") {
         await api("/api/constitution", "PUT", {text});
-        constitutionText = text;
       } else {
         await api("/api/memory/notes/" + encodeURIComponent(target.id), "PUT", {text});
       }
-      if (isCurrent()) editorConfirmed = text;
+      doc.confirmed = text;
+      doc.revision += 1;
       if (!isLatest()) return; // 之后还有更新的版本在排队，由它来收尾
-      pendingSaves.delete(key);
+      doc.pending = null;
       status(target.kind === "constitution" ? "兴趣宪法已保存" : "记忆已保存");
-      if (isCurrent()) syncEditorState("已保存");
+      if (isEditing(target)) syncEditorState("已保存");
     } catch (error) {
-      if (isLatest()) pendingSaves.delete(key);
-      status(error.message);
-      if (isCurrent()) syncEditorState();
+      doc.revision += 1;
+      if (!isLatest()) return;
+      doc.pending = null;
+      if (isEditing(target)) {
+        // 正文仍在编辑框里，显示为未保存即可重试。
+        doc.failed = true;
+        syncEditorState();
+        status(`保存失败：${error.message}`, {persist: true});
+      } else {
+        // 已离开该文档：保留失败的正文，直到重试成功或用户主动放弃。
+        doc.draft = text;
+        doc.failed = true;
+        updateDraftIndicators();
+        status(`「${title()}」保存失败，草稿已保留`, {
+          persist: true,
+          actionLabel: "返回编辑",
+          onAction: () => reopenDocument(target),
+        });
+      }
     }
   });
+}
+
+async function reopenDocument(target) {
+  if (currentView !== "memory") await show("memory");
+  if (currentView !== "memory") return;
+  if (target.kind === "constitution") selectConstitution();
+  else selectMemoryNote(allMemoryNotes.find(note => note.memory_id === target.id) || {memory_id: target.id});
 }
 
 noteForm.addEventListener("submit", event => {
@@ -2581,8 +2692,6 @@ async function show(view) {
   updateNavTitle();
   if (!sameView) window.scrollTo(0, 0);
   updateScrollState();
-  // 停留在记忆页且有未保存草稿时不重新加载，避免还原编辑内容。
-  if (sameView && view === "memory" && editorIsDirty()) return;
   await {reports, memory, sources: loadSources}[view]();
   updateScrollState();
 }
@@ -2632,6 +2741,7 @@ $("#login").addEventListener("submit", async event => {
 });
 
 $("#logout").addEventListener("click", async () => {
+  if (hasUnsavedMemory() && !window.confirm("有未保存或正在保存的记忆，退出后将丢失。确定退出吗？")) return;
   try {
     await api("/api/auth/logout", "POST");
   } catch (error) {
@@ -2642,7 +2752,7 @@ $("#logout").addEventListener("click", async () => {
   }
   clearReports();
   resetMemoryEditor();
-  constitutionText = null;
+  docs.clear();
   await load();
 });
 
