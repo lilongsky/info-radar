@@ -76,20 +76,30 @@ class Settings:
             return yaml.safe_load(file.read_text(encoding="utf-8")) or {}
         return {}
 
+    def http_proxy(self, scheme: str, host: str) -> str | None:
+        excluded = self.csv("NO_PROXY", "localhost,127.0.0.1,::1,.ts.net")
+        if host in {"localhost", "127.0.0.1", "::1"} or host in excluded or any(
+            host.endswith(rule) for rule in excluded if rule.startswith(".")
+        ):
+            return None
+        return self.get("HTTPS_PROXY" if scheme == "https" else "HTTP_PROXY") or None
+
+    def outbound_ssl_context(self, host: str) -> ssl.SSLContext | None:
+        if host not in self.csv("OUTBOUND_CA_HOSTS", ""):
+            return None
+        ca_raw = self.get("OUTBOUND_CA_FILE").strip()
+        if not ca_raw:
+            return None
+        extra_ca = self.path("OUTBOUND_CA_FILE", ca_raw)
+        if not extra_ca.is_file():
+            return None
+        context = ssl.create_default_context()
+        context.load_verify_locations(cafile=extra_ca)
+        return context
+
     def http(self, url: str, timeout: float = 20) -> httpx.Client:
         target = urlsplit(url)
         host = target.hostname or ""
-        excluded = self.csv("NO_PROXY", "localhost,127.0.0.1,::1,.ts.net")
-        proxy = None
-        if host not in {"localhost", "127.0.0.1", "::1"} and host not in excluded and not any(
-            host.endswith(rule) for rule in excluded if rule.startswith(".")
-        ):
-            proxy = self.get("HTTPS_PROXY" if target.scheme == "https" else "HTTP_PROXY")
-        trust: bool | ssl.SSLContext = True
-        extra_hosts = self.csv("OUTBOUND_CA_HOSTS", "")
-        ca_raw = self.get("OUTBOUND_CA_FILE").strip()
-        extra_ca = self.path("OUTBOUND_CA_FILE", ca_raw) if ca_raw else None
-        if target.scheme == "https" and host in extra_hosts and extra_ca and extra_ca.is_file():
-            trust = ssl.create_default_context()
-            trust.load_verify_locations(cafile=extra_ca)
-        return httpx.Client(timeout=timeout, trust_env=False, proxy=proxy or None, verify=trust)
+        context = self.outbound_ssl_context(host) if target.scheme == "https" else None
+        return httpx.Client(timeout=timeout, trust_env=False, proxy=self.http_proxy(target.scheme, host),
+                            verify=context or True)

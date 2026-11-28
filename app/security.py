@@ -25,6 +25,7 @@ SIGNED_COOKIE = "radar_session"
 SESSION_SECONDS = 21_600
 TAILSCALE_NETWORKS = (ipaddress.ip_network("100.64.0.0/10"),
                       ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+GLOBAL_IPV6_UNICAST = ipaddress.ip_network("2000::/3")
 
 
 class MediaRejected(ValueError):
@@ -122,14 +123,26 @@ def public_addresses(host: str) -> tuple[str, ...]:
         ip = ipaddress.ip_address(address)
         if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
             ip = ip.ipv4_mapped
-        if not ip.is_global or ip.is_multicast:
+        if (not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local
+                or ip.is_unspecified or any(ip in network for network in TAILSCALE_NETWORKS)
+                or (ip.version == 6 and (ip not in GLOBAL_IPV6_UNICAST or ip.sixtofour or ip.scope_id))):
             raise MediaRejected("Image host resolves outside public unicast space")
     return addresses
 
 
+class _PinnedHTTP(http.client.HTTPConnection):
+    def __init__(self, host: str, address: str, *, timeout: float = 8, port: int = 80):
+        super().__init__(host, port, timeout=timeout)
+        self.address = address
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection((self.address, self.port), self.timeout)
+
+
 class _PinnedHTTPS(http.client.HTTPSConnection):
-    def __init__(self, host: str, address: str):
-        super().__init__(host, 443, timeout=8, context=ssl.create_default_context())
+    def __init__(self, host: str, address: str, *, timeout: float = 8, port: int = 443,
+                 context: ssl.SSLContext | None = None):
+        super().__init__(host, port, timeout=timeout, context=context or ssl.create_default_context())
         self.address = address
 
     def connect(self) -> None:

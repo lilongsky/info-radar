@@ -8,7 +8,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import logging
-import threading
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -27,6 +26,7 @@ from .pipeline.ingest import MAX_BODY, ingest, parse_items
 from .pipeline.ocr import OCRUnavailable
 from .pipeline.sanitize import json_value, normalize_video_extra, source_display_label
 from .pipeline.shortcut_ingest import ingest_shortcut, parse_shortcut_payload
+from .pipeline.shortcut_url import enrich_shortcut_url
 from .push.fallback_alert import overdue_sources
 from .push.webpush import notify, validate_subscription
 from .schemas import (OFFLINE_SYNC_CHANNEL_ID, WECHAT_MP_ACTIVE_FEED_ID,
@@ -37,13 +37,10 @@ from .vector_store import VectorStore
 
 WEB = Path(__file__).parent / "web"
 _log = logging.getLogger(__name__)
-_SHORTCUT_VECTOR_LOCK = threading.Lock()
 
 
 def _index_shortcut_vectors(settings: Settings, db: Database) -> None:
     if not settings.flag("MEMORY_VECTOR_ENABLED", True):
-        return
-    if not _SHORTCUT_VECTOR_LOCK.acquire(blocking=False):
         return
     try:
         vectors = VectorStore(settings)
@@ -51,8 +48,16 @@ def _index_shortcut_vectors(settings: Settings, db: Database) -> None:
         vectors.index_new_items(db)
     except Exception as error:
         _log.warning("Shortcut vector indexing deferred (%s)", type(error).__name__)
-    finally:
-        _SHORTCUT_VECTOR_LOCK.release()
+
+
+def _enrich_and_index_shortcut(settings: Settings, db: Database, item_id: str) -> None:
+    try:
+        state = enrich_shortcut_url(settings, db, item_id)
+    except Exception as error:
+        _log.warning("Shortcut enrichment deferred (%s)", type(error).__name__)
+        return
+    if state and state["status"] != "pending":
+        _index_shortcut_vectors(settings, db)
 
 
 class Login(BaseModel):
@@ -194,8 +199,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(422, detail) from error
         except OCRUnavailable as error:
             raise HTTPException(503, "OCR backend unavailable") from error
-        if result["accepted"] > 0 and settings.flag("MEMORY_VECTOR_ENABLED", True):
-            background_tasks.add_task(_index_shortcut_vectors, settings, db)
+        if result["accepted"] > 0:
+            if result["url"]:
+                background_tasks.add_task(_enrich_and_index_shortcut, settings, db, result["ids"][0])
+            elif settings.flag("MEMORY_VECTOR_ENABLED", True):
+                background_tasks.add_task(_index_shortcut_vectors, settings, db)
         return result
 
     def format_reports(rows: list[dict], actor: str) -> list[dict]:

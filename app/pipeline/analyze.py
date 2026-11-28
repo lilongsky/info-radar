@@ -15,8 +15,9 @@ from ..config import Settings
 from ..memory.reflect import CONSTITUTION_PROMPT_LIMIT, split_constitution_feedback
 from ..memory.retriever import MemoryQuery, MemoryRetriever
 from .grounding import SENTENCE_BREAK, check_grounding, grounded_entities, source_video_features
-from .sanitize import (CHAT_SPEAKER, CHAT_SPEAKER_PREFIX, clean_lines, is_chat_group, json_value, llm_content, redact,
-                       source_display_label, source_label, strip_source_prefix)
+from .sanitize import (CHAT_SPEAKER, CHAT_SPEAKER_PREFIX, SHORTCUT_UNAVAILABLE, clean_lines, clean_shortcut_promo,
+                       clean_shortcut_share_text, is_chat_group, is_shortcut_url, item_body_text, json_value,
+                       llm_content, redact, shortcut_share_urls, source_display_label, source_label, strip_source_prefix)
 
 log = logging.getLogger(__name__)
 PREFERENCE_FACTS = '禁止将 constitution 或 preferences 中的历史事件标题或内容作为当前素材事实。'
@@ -165,7 +166,9 @@ def _summary(excerpts: Iterable[str]) -> str:
 
 
 def _item_body(row: dict) -> str:
-    text = _clean(row.get("content"))
+    text = redact(clean_lines(item_body_text(row)))
+    if is_shortcut_url(row):
+        return clean_lines("\n".join(line for line in text.splitlines() if line not in {"【字幕】", "【热评】"}))
     if is_chat_group(row):
         lines = CHAT_SPEAKER_PREFIX.sub("", text).splitlines()
         text = "\n".join(line for line in lines if any(char.isalnum() for char in line)
@@ -173,8 +176,13 @@ def _item_body(row: dict) -> str:
     return text
 
 
+def _item_ocr(row: dict, share_urls: set[str]) -> str:
+    ocr = row.get("ocr_text") or ""
+    return clean_shortcut_share_text(ocr, urls=share_urls) if share_urls else ocr
+
+
 def _item_text(row: dict) -> str:
-    return _item_body(row) or _clean(row.get("ocr_text"))
+    return _item_body(row) or _clean(_item_ocr(row, shortcut_share_urls(row)))
 
 
 def _video_excerpts(extra: dict, article: list[str], title: str) -> tuple[list[str], list[str]]:
@@ -205,7 +213,10 @@ def _local_analyze(rows: list[dict]) -> Analysis:
     text = _item_text(primary)
     line, newline, _ = text.partition("\n")
     lead = _bullet(line) if newline else next(iter(_excerpts(line)), "")
-    title = _line(extra.get("title"))
+    title = extra.get("title")
+    if isinstance(title, str) and (share_urls := shortcut_share_urls(primary)):
+        title = clean_shortcut_share_text(title, urls=share_urls)
+    title = _line(title)
     if is_chat_group(primary):
         lead = next((part for part in _excerpts(text) if len(_text_key(part)) >= 8), lead)
         title = CHAT_SPEAKER_PREFIX.sub("", title)
@@ -216,9 +227,17 @@ def _local_analyze(rows: list[dict]) -> Analysis:
     points: list[str] = []
     for row in rows:
         body = _item_body(row)
-        article = _excerpts(body, title) + _excerpts(row.get("ocr_text"), title)
         extra = json_value(row.get("extra_json", row.get("extra")), {})
-        if row.get("source") == "bilibili" and extra:
+        share_urls = shortcut_share_urls(row)
+        article = _excerpts(body, title) + _excerpts(_item_ocr(row, share_urls), title)
+        if share_urls:
+            note = clean_shortcut_promo(_clean(extra.get("user_note")))
+            if note:
+                article.extend(_excerpts(f"用户批注：{note}"))
+            if not article and lead:
+                summaries.append(lead)
+            article.append(SHORTCUT_UNAVAILABLE)
+        if (row.get("source") == "bilibili" and extra) or extra.get("video_meta"):
             excerpts, video_points = _video_excerpts(extra, article, title)
             summaries.extend(excerpts)
             points.extend(video_points)
@@ -304,8 +323,9 @@ def _analysis_material(rows: list[dict]) -> tuple[str, str, frozenset[str]]:
         items.append(item)
         if body:
             evidence.append(body)
-            extra = json_value(row.get("extra_json", row.get("extra")), {}) if row.get("source") == "bilibili" else None
-            features.update(source_video_features(body, bilibili_extra=extra, url=row.get("url") or "",
+            extra = json_value(row.get("extra_json", row.get("extra")), {})
+            bili = extra if row.get("source") == "bilibili" or extra.get("video_meta") else None
+            features.update(source_video_features(body, bilibili_extra=bili, url=row.get("url") or "",
                                                   ocr_text=row.get("ocr_text") or ""))
         remaining -= len(item) + 1
         if remaining <= 0:
@@ -370,7 +390,8 @@ class Analyzer:
         return "\n".join(line for line in lines if line)[:max_chars]
 
     def _prepare_analysis(self, rows: list[dict], constitution: str = "") -> _PreparedAnalysis | Analysis:
-        if not rows or not self.settings.get("MAGPIE_API_KEY").strip():
+        if (not rows or not self.settings.get("MAGPIE_API_KEY").strip()
+                or all(shortcut_share_urls(row) for row in rows)):
             return _local_analyze(rows)
         try:
             text, evidence, features = _analysis_material(rows)
@@ -378,7 +399,8 @@ class Analyzer:
                 json_value(row.get("extra_json", row.get("extra")), {}).get("discovery_bucket") == "serendipity"
                 or row.get("channel_id") == "discovery" for row in rows
             )
-            has_bilibili = any(row.get("source") == "bilibili" for row in rows)
+            has_bilibili = any(row.get("source") == "bilibili" or
+                               json_value(row.get("extra_json", row.get("extra")), {}).get("video_meta") for row in rows)
             preferences = ""
             if is_serendipity:
                 system = SERENDIPITY_SYSTEM
@@ -397,12 +419,17 @@ class Analyzer:
         if isinstance(prepared, Analysis):
             return prepared
         rows = prepared.rows
+        share_urls = {url for row in rows for url in shortcut_share_urls(row)}
+
+        def output(value: object) -> object:
+            return clean_shortcut_share_text(value, urls=share_urls) if share_urls and isinstance(value, str) else value
+
         try:
             results = self._request(prepared.text, prepared.preferences, system=prepared.system)
             scores = [float(item["score"]) for item in results]
             if not all(math.isfinite(value) for value in scores):
                 raise ValueError("Magpie returned an invalid score")
-            raw_title = results[0].get("title")
+            raw_title = output(results[0].get("title"))
             title = _line(raw_title, keep_newlines=True)
             if not title:
                 raise ValueError("Magpie returned an empty title")
@@ -410,13 +437,13 @@ class Analyzer:
             summary_sentences = []
             sentence_limit = 2 if len(results) == 1 else 1
             for item in results:
-                sentences = _excerpts(item.get("summary"), title)
+                sentences = _excerpts(output(item.get("summary")), title)
                 summary = _summary(sentences[:sentence_limit])
                 if not summary:
                     raise ValueError("Magpie returned an empty summary")
                 summaries.append(summary)
                 summary_sentences.extend(sentences)
-            points = _distinct((_bullet(point, title, keep_newlines=True) for item in results
+            points = _distinct((_bullet(output(point), title, keep_newlines=True) for item in results
                                 for point in json_value(item.get("key_points"), [])), 4, 120)
             issue, points = check_grounding(prepared.evidence, title, summary_sentences, points,
                                             video_features=prepared.video_features, allow_summary_title=True)

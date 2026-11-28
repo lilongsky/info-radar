@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import fcntl
 import re
+from contextlib import contextmanager
 
 import httpx
 
@@ -10,6 +12,19 @@ from .memory.markdown_store import MarkdownStore
 from .pipeline.embed import Embedder
 
 COLLECTIONS = ("items", "events", "entities", "feedbacks")
+_PENDING_ITEM = """r.source='manual' AND
+    json_extract(CASE WHEN json_valid(r.extra_json) THEN r.extra_json END,'$.url_parse.status') IS 'pending'"""
+
+
+@contextmanager
+def _index_lock(db: Database, kind: str, *, blocking: bool = False):
+    with (db.path.parent / f".vector-{kind}.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
 
 
 class VectorStore:
@@ -80,18 +95,14 @@ class VectorStore:
         return max((float(row["score"]) for row in (result.get("result") or [])), default=0.0)
 
     def index_new_items(self, db: Database, limit: int | None = None) -> int:
-        return self._index_since_cursor(db, "items", limit, """
-            SELECT rowid,memory_id,channel_name title,content||char(10)||ocr_text text
-            FROM raw_items WHERE status='active' AND rowid>? ORDER BY rowid LIMIT ?
-            """, "vector_item_rowid")
+        return self._index_rows(db, "items", "raw_items", "r.channel_name title,r.content||char(10)||r.ocr_text text",
+                                "vector_item_rowid", limit, pending=_PENDING_ITEM)
 
     def index_new_events(self, db: Database, limit: int | None = None) -> int:
-        return self._index_since_cursor(db, "events", limit, """
-            SELECT rowid,memory_id,title,summary text
-            FROM events WHERE status='active' AND rowid>? ORDER BY rowid LIMIT ?
-            """, "vector_event_rowid")
+        return self._index_rows(db, "events", "events", "r.title,r.summary text", "vector_event_rowid", limit)
 
-    def _index_since_cursor(self, db: Database, kind: str, limit: int | None, query: str, mark_name: str) -> int:
+    def _index_rows(self, db: Database, kind: str, table: str, document: str, mark_name: str,
+                    limit: int | None, *, pending: str = "0") -> int:
         if not self.enabled:
             return 0
         if limit is None:
@@ -99,20 +110,56 @@ class VectorStore:
                 limit = max(0, self.settings.integer("VECTOR_INDEX_MAX_PER_RUN", 1200))
             except ValueError:
                 limit = 1200
+        if limit <= 0:
+            return 0
+        # API and launchd jobs share the cursor and the same Qdrant point IDs.
+        with _index_lock(db, kind) as acquired:
+            if not acquired:
+                return 0
+            queued = db.rows(f"""
+                SELECT q.memory_id,q.revision,r.status,{document}
+                FROM vector_updates q LEFT JOIN {table} r ON r.memory_id=q.memory_id
+                WHERE q.kind=? AND (r.status IS NOT 'active' OR NOT ({pending})) ORDER BY q.rowid LIMIT ?
+                """, (kind, limit))
+            count = self._index_since_cursor(db, kind, limit - len(queued), f"""
+                SELECT r.rowid,r.memory_id,{document},q.memory_id IS NOT NULL queued
+                FROM {table} r LEFT JOIN vector_updates q ON q.kind=? AND q.memory_id=r.memory_id
+                WHERE r.status='active' AND r.rowid>? AND NOT ({pending}) ORDER BY r.rowid LIMIT ?
+                """, mark_name)
+            return count + self._index_updates(db, kind, queued)
+
+    def _index_since_cursor(self, db: Database, kind: str, limit: int, query: str, mark_name: str) -> int:
         mark = db.rows("SELECT value FROM job_state WHERE name=?", (mark_name,))
         cursor = int(mark[0]["value"]) if mark else 0
-        rows = db.rows(query, (cursor, limit))
+        rows = db.rows(query, (kind, cursor, limit))
         count = 0
         for start in range(0, len(rows), 16):
             batch = rows[start:start+16]
             entries = [{key: row[key] for key in ("memory_id", "title", "text")}
-                       for row in batch if row["text"].strip()]
+                       for row in batch if not row["queued"] and row["text"].strip()]
             self.upsert(kind, entries)
             db.execute("""
                 INSERT INTO job_state VALUES (?,?)
                 ON CONFLICT(name) DO UPDATE SET value=max(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER))
                 """, (mark_name, str(batch[-1]["rowid"])))
             count += len(entries)
+        return count
+
+    def _index_updates(self, db: Database, kind: str, rows: list[dict]) -> int:
+        count = 0
+        for start in range(0, len(rows), 16):
+            batch = rows[start:start + 16]
+            entries = [{key: row[key] for key in ("memory_id", "title", "text")} for row in batch
+                       if row["status"] == "active" and row["text"].strip()]
+            self.upsert(kind, entries)
+            active = {row["memory_id"] for row in entries}
+            if removed := [row["memory_id"] for row in batch if row["memory_id"] not in active]:
+                self._request("POST", f"/collections/{self.names[kind]}/points/delete?wait=true", {"points": removed})
+            with db.connect() as conn:
+                # An edit during embedding leaves its newer revision in the queue.
+                conn.executemany("DELETE FROM vector_updates WHERE kind=? AND memory_id=? AND revision=?",
+                                 ((kind, row["memory_id"], row["revision"]) for row in batch))
+            count += len(entries) + len(removed)
         return count
 
     @staticmethod
@@ -166,13 +213,14 @@ class VectorStore:
     def truth_documents(cls, db: Database, notes: MarkdownStore):
         """Yield the documents for each collection, including Markdown overrides."""
         sources = {
-            "items": "SELECT memory_id,channel_name title,content||char(10)||ocr_text text FROM raw_items",
+            "items": "SELECT memory_id,channel_name title,content||char(10)||ocr_text text FROM raw_items r",
             "events": "SELECT memory_id,title,summary text FROM events",
         }
         memory = cls._memory_points(db, notes)
         for kind, query in sources.items():
             with db.connect() as conn:
-                documents = {row["memory_id"]: dict(row) for row in conn.execute(query + " WHERE status='active'")}
+                where = " WHERE status='active'" + (f" AND NOT ({_PENDING_ITEM})" if kind == "items" else "")
+                documents = {row["memory_id"]: dict(row) for row in conn.execute(query + where)}
             documents.update(memory.pop(kind, {}))
             yield kind, documents
         yield from memory.items()
@@ -182,13 +230,14 @@ class VectorStore:
             return 0
         self.ensure()
         count = 0
-        for kind, documents in self.truth_documents(db, notes):
-            active = [row for row in documents.values() if row["text"].strip()]
-            for start in range(0, len(active), 16):
-                self.upsert(kind, active[start:start + 16])
-            removed = [key for key, row in documents.items() if not row["text"].strip()]
-            for start in range(0, len(removed), 64):
-                self._request("POST", f"/collections/{self.names[kind]}/points/delete?wait=true",
-                              {"points": removed[start:start + 64]})
-            count += len(active)
+        with _index_lock(db, "items", blocking=True), _index_lock(db, "events", blocking=True):
+            for kind, documents in self.truth_documents(db, notes):
+                active = [row for row in documents.values() if row["text"].strip()]
+                for start in range(0, len(active), 16):
+                    self.upsert(kind, active[start:start + 16])
+                removed = [key for key, row in documents.items() if not row["text"].strip()]
+                for start in range(0, len(removed), 64):
+                    self._request("POST", f"/collections/{self.names[kind]}/points/delete?wait=true",
+                                  {"points": removed[start:start + 64]})
+                count += len(active)
         return count

@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
@@ -17,8 +18,14 @@ from app.main import create_app
 from app.memory.entities import update_entities
 from app.pipeline import ocr as ocr_mod
 from app.pipeline.sanitize import llm_text
+from app.pipeline.shortcut_http import Page
 from app.schemas import IngestItem
 from app.vector_store import VectorStore
+
+
+@pytest.fixture(autouse=True)
+def offline_shortcut_links(monkeypatch):
+    monkeypatch.setattr("app.pipeline.shortcut_url.get", lambda _settings, url, *args, **kwargs: Page(url, 404))
 
 
 def _make_png(size: tuple[int, int] = (320, 200), text: str = "INFO RADAR") -> bytes:

@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import json
 import logging
+import time
 from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -25,9 +26,11 @@ from ..pipeline.chat_distill import (build_map_batches, map_chat_batches, reduce
 from ..pipeline.consolidate import consolidate_events
 from ..pipeline.image_reader import image_budget_for_item, inline_image_refs
 from ..pipeline.ocr import COVER_VISION_PROMPT, OCR, OCRUnavailable, VISION_PROMPT, describe_image_vision
-from ..pipeline.sanitize import (CHAT_GROUP_SOURCES, STAT_KEYS, clean_lines, extract_bvid, json_value,
-                                 merge_ocr_text, normalize_hot_comments, source_display_label,
-                                 strip_source_prefix, video_url)
+from ..pipeline.sanitize import (CHAT_GROUP_SOURCES, SHORTCUT_UNAVAILABLE, STAT_KEYS, clean_lines,
+                                 clean_shortcut_share_text, extract_bvid, is_shortcut_url, json_value, merge_ocr_text,
+                                 normalize_hot_comments, shortcut_share_urls, source_display_label, strip_source_prefix,
+                                 video_url)
+from ..pipeline.shortcut_url import enrich_shortcut_url, needs_url_enrichment
 from ..push.webpush import notify
 from ..schemas import CollectedItem
 from ..vector_store import VectorStore
@@ -56,9 +59,11 @@ def _count(value: object) -> int:
 
 
 def _video_meta(source: str, url: str | None, item: dict, saved: dict) -> dict | None:
-    if source != "bilibili":
-        return None
     extra = json_value(item.get("extra"), {})
+    shortcut_video = json_value(extra.get("video_meta"), {}) if is_shortcut_url(item) else {}
+    if source != "bilibili" and not shortcut_video:
+        return None
+    saved = {**saved, **shortcut_video}
     bvid = extract_bvid(extra.get("bvid"), saved.get("bvid"), extra.get("video_url"), item.get("url"), url)
     if not bvid:
         return None
@@ -145,7 +150,10 @@ def hydrate_report_event(event: dict, items: list[dict], *, has_full_content: bo
         if type(width) is int and width > 0 and type(height) is int and height > 0 and "width" not in preview:
             preview.update(width=width, height=height)
 
+    shortcut = is_shortcut_url(primary_item)
     primary_urls = (event.get("primary_url"), primary.get("url"), primary_item.get("url"))
+    if shortcut:
+        primary_urls = (primary_extra.get("canonical_url"), primary_item.get("url"), *primary_urls)
     source_urls = (row.get("url") for row in sources)
     primary_url = next((url for value in chain(primary_urls, source_urls) if (url := _url(value))), None)
     video = _video_meta(source, primary_url, primary_item, json_value(event.get("video_meta"), {}))
@@ -157,6 +165,14 @@ def hydrate_report_event(event: dict, items: list[dict], *, has_full_content: bo
     summary = clean_lines(strip_source_prefix(_text(event.get("summary"))))
     key_points = [cleaned for point in json_value(event.get("key_points"), [])
                   if isinstance(point, str) and (cleaned := clean_lines(strip_source_prefix(point)))]
+    if share_urls := {url for item in items for url in shortcut_share_urls(item)}:
+        title = clean_shortcut_share_text(title, urls=share_urls)
+        summary = clean_shortcut_share_text(summary, urls=share_urls)
+        key_points = [cleaned for point in key_points if (cleaned := clean_shortcut_share_text(point, urls=share_urls))]
+    if (shortcut and json_value(primary_extra.get("url_parse"), {}).get("status") in {"parsed", "partial"}
+            and any(SHORTCUT_UNAVAILABLE in text for text in (summary, *key_points))):
+        local = _local_analyze(ordered_items)
+        title, summary, key_points = local.title, local.summary, list(local.key_points)
     if items and (not title or not summary or not key_points):
         local = _local_analyze(ordered_items)
         title = title or local.title
@@ -164,7 +180,7 @@ def hydrate_report_event(event: dict, items: list[dict], *, has_full_content: bo
         key_points = key_points or list(local.key_points)
     user_note = _text(event.get("user_note")) or next(
         (text for item in ordered_items
-         if (text := _text(json_value(item.get("extra"), {}).get("user_note")).strip())),
+         if (text := _text(json_value(item.get("extra"), {}).get("user_note"))).strip()),
         "",
     )
     shared_app = _text(event.get("shared_app")) or next(
@@ -172,6 +188,8 @@ def hydrate_report_event(event: dict, items: list[dict], *, has_full_content: bo
          if (text := _text(json_value(item.get("extra"), {}).get("shared_app")).strip())),
         "",
     )
+    if shortcut:
+        shared_app = _text(primary_extra.get("shared_app")) or shared_app
     highlighted = bool(
         event.get("highlighted")
         or event.get("is_highlighted")
@@ -267,6 +285,53 @@ def _recent_analysis_groups(db: Database, selected: list[dict]) -> Iterator[tupl
                 yield evidence, members, event_id
     for group in groups([row for row in selected if row["memory_id"] not in assigned]):
         yield group, group, None
+
+
+def _shortcut_analysis_versions(rows: list[dict]) -> dict[str, int]:
+    versions = {}
+    for row in rows:
+        if is_shortcut_url(row):
+            extra = json_value(row.get("extra_json", row.get("extra")), {})
+            state = json_value(extra.get("url_parse"), {})
+            attempts = state.get("attempts")
+            if state.get("status") in {"parsed", "partial", "failed"} and type(attempts) is int:
+                versions[row["memory_id"]] = attempts
+    return versions
+
+
+def _linked_shortcuts(db: Database, cutoff: str, until: str) -> list[dict]:
+    extra = "CASE WHEN json_valid(r.extra_json) THEN r.extra_json END"
+    status = f"json_extract({extra},'$.url_parse.status')"
+    versions = "CASE WHEN json_valid(e.meta_json) THEN e.meta_json END"
+    return db.rows(f"""
+        SELECT DISTINCT r.* FROM raw_items r JOIN event_items ei ON ei.item_id=r.memory_id
+        JOIN events e ON e.memory_id=ei.event_id AND e.status='active'
+        WHERE r.status='active' AND r.source='manual' AND r.url<>'' AND {UNBLOCKED}
+            AND r.timestamp BETWEEN ? AND ? AND (r.channel_id='shortcut' OR {status} IS NOT NULL)
+            AND ({status} IS NULL OR {status}='pending' OR json_extract({extra},'$.url_parse.retryable') IS 1
+                OR json_extract({extra},'$.url_parse.attempts') > coalesce(
+                    json_extract({versions},'$.shortcut_url_analysis."' || r.memory_id || '"'),0))
+        ORDER BY r.highlighted DESC,r.timestamp DESC,r.memory_id LIMIT 24
+        """, (cutoff, until))
+
+
+def _reanalyze_groups(db: Database, analyzer: Analyzer, reference: str,
+                      recent: list[tuple[list[dict], list[dict], str | None]]) -> list[str]:
+    results = analyzer.analyze_batch([evidence for evidence, _, _ in recent], reference)
+    updated_ids = []
+    for (evidence, members, event_id), result in zip(recent, results, strict=True):
+        revisions = _shortcut_analysis_versions(evidence)
+        meta = {"shortcut_url_analysis": revisions} if revisions else None
+        with db.transaction():
+            if event_id is None:
+                event_id = db.add_event(result.title, result.summary, result.score, members,
+                                        key_points=result.key_points, meta=meta)
+            else:
+                db.update_event(event_id, result.title, result.summary, result.score, members,
+                                key_points=result.key_points, meta=meta)
+            update_entities(db, result.entities, result.summary, event_id=event_id)
+        updated_ids.append(event_id)
+    return updated_ids
 
 
 @dataclass(frozen=True)
@@ -467,6 +532,36 @@ def _remember_chat_retries(db: Database, item_ids: list[str], sources: list[str]
         """, (CHAT_RETRY_STATE, json.dumps(item_ids), json.dumps(sources)))
 
 
+def backfill_shortcut_urls(settings: Settings, db: Database, selected: list[dict]) -> None:
+    ids = list(dict.fromkeys(row["memory_id"] for row in selected if needs_url_enrichment(row)))
+    if not ids:
+        return
+    try:
+        limit = max(0, min(20, settings.integer("SHORTCUT_URL_DIGEST_MAX_ITEMS", 6)))
+        seconds = max(0, min(60, settings.integer("SHORTCUT_URL_DIGEST_SECONDS", 26)))
+    except ValueError:
+        limit, seconds = 6, 26
+    if not limit or not seconds:
+        return
+
+    deadline = time.monotonic() + seconds
+    for item_id in ids[:limit]:
+        if time.monotonic() >= deadline:
+            break
+        try:
+            enrich_shortcut_url(settings, db, item_id, deadline=deadline, allow_vision=False)
+        except Exception as error:
+            log.warning("Digest shortcut enrichment deferred (%s)", type(error).__name__)
+
+    # The API worker may have finished a row it owned while the digest was backfilling.
+    current = {row["memory_id"]: row for row in db.rows("""
+        SELECT * FROM raw_items WHERE memory_id IN (SELECT value FROM json_each(?))
+        """, (json.dumps(ids),))}
+    for row in selected:
+        if updated := current.get(row["memory_id"]):
+            row.update(updated)
+
+
 def _longest_first(rows: list[dict]) -> list[dict]:
     return sorted(rows, key=lambda row: len(row["content"]), reverse=True)
 
@@ -573,21 +668,14 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
     sampled = _sampled_pending(db, cutoff, until, reanalyze_recent, excluded)
     highlighted = _highlighted_pending(db, cutoff, until, reanalyze_recent)
     highlighted_ids = {row["memory_id"] for row in highlighted}
+    linked = _linked_shortcuts(db, cutoff, until) if not reanalyze_recent else []
+    backfill_shortcut_urls(settings, db, highlighted + linked + sampled)
 
     if reanalyze_recent:
         selected = list({row["memory_id"]: row for row in chain(highlighted, sampled)}.values())
         backfill_pending_vision(settings, db, selected)
         recent = list(_recent_analysis_groups(db, selected))
-        results = analyzer.analyze_batch([evidence for evidence, _, _ in recent], reference)
-        updated_ids = []
-        for (_, members, event_id), result in zip(recent, results, strict=True):
-            if event_id is None:
-                event_id = db.add_event(result.title, result.summary, result.score, members, key_points=result.key_points)
-            else:
-                db.update_event(event_id, result.title, result.summary, result.score, members, key_points=result.key_points)
-            updated_ids.append(event_id)
-            update_entities(db, result.entities, result.summary, event_id=event_id)
-        return updated_ids, ""
+        return _reanalyze_groups(db, analyzer, reference, recent), ""
 
     mp_pending = [
         row for row in (
@@ -628,14 +716,23 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
     analysis_groups = groups(regular) + mp_groups
     analyses = analyzer.analyze_batch(analysis_groups, reference)
     for members, result in zip(analysis_groups, analyses, strict=True):
+        revisions = _shortcut_analysis_versions(members)
         with db.transaction():
-            event_id = db.add_event(result.title, result.summary, result.score, members, key_points=result.key_points)
+            event_id = db.add_event(result.title, result.summary, result.score, members, key_points=result.key_points,
+                                    meta={"shortcut_url_analysis": revisions} if revisions else None)
             if members[0]["source"] == "wechat_mp" or any(row.get("highlighted") for row in members):
                 db.mark_reviewed((row["memory_id"] for row in members), "event")
             update_entities(db, result.entities, result.summary, event_id=event_id)
     db.mark_reviewed((row["memory_id"] for row in chain.from_iterable(mp_filtered)), "filtered")
 
-    updated_ids = []
+    revisits = []
+    for evidence, members, event_id in _recent_analysis_groups(db, linked):
+        if event_id is not None and (versions := _shortcut_analysis_versions(evidence)):
+            saved = db.rows("SELECT meta_json FROM events WHERE memory_id=?", (event_id,))
+            applied = json_value(json_value(saved[0]["meta_json"], {}).get("shortcut_url_analysis"), {}) if saved else {}
+            if any(version != applied.get(item_id) for item_id, version in versions.items()):
+                revisits.append((evidence, members, event_id))
+    updated_ids = _reanalyze_groups(db, analyzer, reference, revisits) if revisits else []
     for upgrade in upgrades:
         result = analyzer.analyze(upgrade.evidence, reference)
         # Commit the new links with the upgraded summary so an interrupted analysis stays retryable.
@@ -779,6 +876,16 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
         try:
             vectors = VectorStore(settings)
             vectors.ensure()
+            if db.rows("""
+                SELECT 1 FROM vector_updates q JOIN raw_items r ON r.memory_id=q.memory_id
+                WHERE q.kind='items' AND r.source='manual' AND
+                    json_extract(CASE WHEN json_valid(r.extra_json) THEN r.extra_json END,'$.url_parse.status')
+                    IN ('parsed','partial','failed') LIMIT 1
+                """):
+                try:
+                    vectors.index_new_items(db)
+                except Exception as error:
+                    log.warning("Digest shortcut vector indexing deferred (%s)", type(error).__name__)
             vectors.index_new_events(db)
             vectors.index_changed_memory(db, notes)
         except Exception as error:

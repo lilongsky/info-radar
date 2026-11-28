@@ -21,6 +21,80 @@ EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
 SOURCE_PREFIX = re.compile(r"(?m)^\s*\[[^\[\]\n]+[·・][^\[\]\n]+\s+\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}\][ \t]*")
 VISION_PREFIX = "[画面解读] "
 IMAGE_OCR_LIMIT = 400
+SHORTCUT_URL = re.compile(r"https?://[^\s<>\"'{}|\\^`【】「」『』《》〈〉，。；！、（）]+", re.I)
+_SHORTCUT_LINK = re.compile(r"\[([^\[\]\n]+)\]\((https?://[^\s)]+)\)|(" + SHORTCUT_URL.pattern + r")", re.I)
+_TRAILING_URL_PUNCT = "】》）」』”’.,;:!?]}，。；：！？、"
+_SHORTCUT_CLIPBOARD = re.compile(
+    r"(?im)^\s*Clipboard\s+\d{4}年\d{1,2}月\d{1,2}日\s+\d{1,2}[.:：]\d{2}(?:[.:：]\d{2})?[ \t]*"
+)
+_SHORTCUT_PROMO = re.compile(
+    r"【小红书】上有超棒的笔记[，,]?[ \t]*快来瞧瞧[！!。]?"
+    r"|前往[【\[「]?小红书[】\]」]?\s*一探究竟吧[！!。]?"
+    r"|复制(?:这段文字|本条信息|此消息|这条消息)[，,\s]*打开[【\[「]?(?:小红书|抖音|微博|哔哩哔哩|B站)[】\]」]?"
+    r"\s*(?:App\s*)?(?:一键直达(?:笔记|视频)|查看(?:精彩)?内容|观看(?:精彩)?视频)[。！!]?"
+    r"|(?:打开|使用)[【\[「]?(?:小红书|抖音|哔哩哔哩|B站)[】\]」]?\s*(?:App\s*)?"
+    r"(?:查看(?:精彩)?内容|观看(?:精彩)?视频)[。！!]?"
+    r"|^(?:[\d.]+\s+)?复制打开抖音[，,]\s*看看(?:【[^】\n]{1,100}的作品】)?\s*"
+    r"|[-—]\s*哔哩哔哩(?=】\s*(?:https?://|$))|^\s*(?:微信扫一扫[，,]阅读原文|查看 X 上的帖子)[。！!]?\s*$"
+    r"|(?:[，。, \t]|^)复制后打开[。！!]?\s*$"
+    r"|(?:[，。, \t]|^)(?:长按|点击)?复制(?:此|该)?(?:分享)?口令[。！!]?\s*$",
+    re.I | re.M,
+)
+_SHARE_CODE = re.compile(r"(?:[￥¥$][A-Za-z0-9/]{4,32}[￥¥$]|([😆😄😊🔑])\s*[A-Za-z0-9]{6,32}\s*\1)")
+_LONE_SHARE_CODE = re.compile(r"(?im)(?:\n|^)(?:分享口令[：:]\s*)?(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{9,24}\s*\Z")
+SHORTCUT_UNAVAILABLE = "链接解析受限，正文暂不可用。"
+
+
+def is_shortcut_url(row: dict) -> bool:
+    if row.get("source") != "manual" or not row.get("url"):
+        return False
+    return row.get("channel_id") == "shortcut" or "url_parse" in json_value(row.get("extra_json", row.get("extra")), {})
+
+
+def shortcut_share_urls(row: dict) -> set[str]:
+    if not is_shortcut_url(row):
+        return set()
+    extra = json_value(row.get("extra_json", row.get("extra")), {})
+    if json_value(extra.get("url_parse"), {}).get("status") in {"parsed", "partial"}:
+        return set()
+    return {url for url in (row["url"], extra.get("original_url"), *json_value(extra.get("urls"), []))
+            if isinstance(url, str) and url}
+
+
+def strip_url_trailing(url: str) -> str:
+    while url and url[-1] in _TRAILING_URL_PUNCT:
+        if url[-1] == ")" and url.count("(") >= url.count(")"):
+            break
+        if url[-1] == "]" and url.count("[") >= url.count("]"):
+            break
+        url = url[:-1]
+    return url
+
+
+def clean_shortcut_promo(value: str) -> str:
+    return clean_lines(_SHORTCUT_PROMO.sub("", value))
+
+
+def clean_shortcut_share_text(value: str, *, urls: set[str] | None = None) -> str:
+    text = _SHORTCUT_PROMO.sub("", _SHORTCUT_CLIPBOARD.sub("", value))
+
+    def remove_share_link(match: re.Match) -> str:
+        link = match[2] or match[3]
+        if urls is None or link in urls or strip_url_trailing(link) in urls:
+            return match[1] or ""
+        return match[0]
+
+    without_links = _SHORTCUT_LINK.sub(remove_share_link, text)
+    if urls is not None and without_links == value:
+        return clean_lines(value)
+    cleaned = _SHARE_CODE.sub("", without_links)
+    if without_links != text:
+        cleaned = _LONE_SHARE_CODE.sub("", cleaned)
+    return clean_lines("\n".join(
+        re.sub(r"[ \t]{2,}", " ", line).strip(" \t,，、|↗🔗\ufeff")
+        if any(char.isalnum() for char in line) else ""
+        for line in cleaned.splitlines()
+    ))
 
 
 def is_chat_group(row: dict) -> bool:
@@ -69,6 +143,16 @@ def clean_lines(text: str) -> str:
 
 def strip_source_prefix(text: str) -> str:
     return SOURCE_PREFIX.sub("", text)
+
+
+def item_body_text(row: dict) -> str:
+    content = row.get("content")
+    if not isinstance(content, str):
+        return ""
+    text = strip_source_prefix(content)
+    if not is_shortcut_url(row):
+        return text
+    return clean_shortcut_share_text(text) if shortcut_share_urls(row) else clean_shortcut_promo(text)
 
 
 def _is_media_player_card_control(label: str) -> bool:
@@ -243,10 +327,11 @@ def source_label(row: dict) -> str:
 
 
 def llm_content(row: dict) -> str:
-    parts = [strip_source_prefix(row.get("content", ""))]
+    parts = [item_body_text(row)]
+    share_urls = shortcut_share_urls(row)
     extra = json_value(row.get("extra_json", row.get("extra")), {})
     ocr = row.get("ocr_text") or ""
-    if row.get("source") == "bilibili" and extra:
+    if (row.get("source") == "bilibili" and extra) or (is_shortcut_url(row) and extra.get("video_meta")):
         fields = (("cover_ocr", "封面文字", 1000), ("cover_vision", "封面画面", 600),
                   ("ai_conclusion", "B站 AI 总结", 1000), ("subtitle_text", "字幕摘录", 2400))
         for key, label, limit in fields:
@@ -284,10 +369,12 @@ def llm_content(row: dict) -> str:
         if isinstance(shared_app := extra.get("shared_app"), str) and shared_app.strip():
             parts.append(f"分享来源App：{shared_app.strip()[:60]}")
         if isinstance(user_note := extra.get("user_note"), str) and user_note.strip():
-            parts.append(f"用户批注：{user_note.strip()[:1000]}")
+            note = clean_shortcut_promo(user_note) if is_shortcut_url(row) else user_note.strip()
+            if note:
+                parts.append(f"用户批注：{note[:1000]}")
     if note_lines:
         ocr = "\n".join(line for line in ocr.splitlines() if line.strip() not in note_lines)
-    parts.append(ocr)
+    parts.append(clean_shortcut_share_text(ocr, urls=share_urls) if share_urls else ocr)
     return redact(clean_lines("\n".join(parts)))
 
 

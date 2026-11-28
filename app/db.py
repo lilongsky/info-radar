@@ -15,6 +15,26 @@ from .pipeline.sanitize import (clean_lines, json_value, merge_image_entries, me
 from .schemas import (OFFLINE_SYNC_CHANNEL_ID, OFFLINE_SYNC_LABELS, WECHAT_MP_ACTIVE_FEED_ID,
                       CollectedItem, IngestItem, SyncHeartbeat, is_offline_channel_watermark)
 
+_RAW_FTS = (
+    """CREATE VIRTUAL TABLE IF NOT EXISTS raw_items_fts USING fts5(
+        content, channel_name, ocr_text, author, content='raw_items', content_rowid='rowid', tokenize='trigram'
+    )""",
+    """CREATE TRIGGER IF NOT EXISTS raw_items_insert AFTER INSERT ON raw_items BEGIN
+        INSERT INTO raw_items_fts(rowid, content, channel_name, ocr_text, author)
+        VALUES (new.rowid, new.content, new.channel_name, new.ocr_text, new.author);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS raw_items_delete AFTER DELETE ON raw_items BEGIN
+        INSERT INTO raw_items_fts(raw_items_fts, rowid, content, channel_name, ocr_text, author)
+        VALUES ('delete', old.rowid, old.content, old.channel_name, old.ocr_text, old.author);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS raw_items_update AFTER UPDATE OF content, channel_name, ocr_text, author ON raw_items BEGIN
+        INSERT INTO raw_items_fts(raw_items_fts, rowid, content, channel_name, ocr_text, author)
+        VALUES ('delete', old.rowid, old.content, old.channel_name, old.ocr_text, old.author);
+        INSERT INTO raw_items_fts(rowid, content, channel_name, ocr_text, author)
+        VALUES (new.rowid, new.content, new.channel_name, new.ocr_text, new.author);
+    END""",
+)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS raw_items (
     rowid INTEGER PRIMARY KEY, memory_id TEXT UNIQUE NOT NULL,
@@ -27,24 +47,6 @@ CREATE TABLE IF NOT EXISTS raw_items (
     UNIQUE(source, channel_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS raw_items_timestamp ON raw_items(timestamp);
-CREATE VIRTUAL TABLE IF NOT EXISTS raw_items_fts USING fts5(
-    content, channel_name, ocr_text, content='raw_items', content_rowid='rowid',
-    tokenize='trigram'
-);
-CREATE TRIGGER IF NOT EXISTS raw_items_insert AFTER INSERT ON raw_items BEGIN
-    INSERT INTO raw_items_fts(rowid, content, channel_name, ocr_text)
-    VALUES (new.rowid, new.content, new.channel_name, new.ocr_text);
-END;
-CREATE TRIGGER IF NOT EXISTS raw_items_delete AFTER DELETE ON raw_items BEGIN
-    INSERT INTO raw_items_fts(raw_items_fts, rowid, content, channel_name, ocr_text)
-    VALUES ('delete', old.rowid, old.content, old.channel_name, old.ocr_text);
-END;
-CREATE TRIGGER IF NOT EXISTS raw_items_update AFTER UPDATE OF content, channel_name, ocr_text ON raw_items BEGIN
-    INSERT INTO raw_items_fts(raw_items_fts, rowid, content, channel_name, ocr_text)
-    VALUES ('delete', old.rowid, old.content, old.channel_name, old.ocr_text);
-    INSERT INTO raw_items_fts(rowid, content, channel_name, ocr_text)
-    VALUES (new.rowid, new.content, new.channel_name, new.ocr_text);
-END;
 CREATE TABLE IF NOT EXISTS ocr_cache (
     sha256 TEXT PRIMARY KEY, phash TEXT NOT NULL, ocr_text TEXT NOT NULL,
     avg_confidence REAL NOT NULL
@@ -120,6 +122,10 @@ CREATE TABLE IF NOT EXISTS memory_notes (
 CREATE TABLE IF NOT EXISTS job_state (
     name TEXT PRIMARY KEY, value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS vector_updates (
+    kind TEXT NOT NULL, memory_id TEXT NOT NULL, revision INTEGER NOT NULL,
+    PRIMARY KEY (kind, memory_id)
+);
 CREATE TABLE IF NOT EXISTS channel_blacklist (
     source TEXT NOT NULL,
     channel_id TEXT NOT NULL,
@@ -141,6 +147,24 @@ CREATE TABLE IF NOT EXISTS source_profiles (
     PRIMARY KEY (source, channel_id)
 );
 """
+
+_VECTOR_TRIGGERS = (
+    """CREATE TRIGGER IF NOT EXISTS raw_items_vector_update
+    AFTER UPDATE OF content, channel_name, ocr_text, extra_json ON raw_items
+    WHEN old.content IS NOT new.content OR old.ocr_text IS NOT new.ocr_text OR old.channel_name IS NOT new.channel_name
+        OR (new.source='manual' AND
+            json_extract(CASE WHEN json_valid(old.extra_json) THEN old.extra_json END,'$.url_parse.status') IS NOT
+            json_extract(CASE WHEN json_valid(new.extra_json) THEN new.extra_json END,'$.url_parse.status'))
+    BEGIN
+        INSERT INTO vector_updates VALUES ('items',new.memory_id,1)
+        ON CONFLICT(kind,memory_id) DO UPDATE SET revision=revision+1;
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS events_vector_update AFTER UPDATE OF title, summary ON events
+    WHEN old.title IS NOT new.title OR old.summary IS NOT new.summary BEGIN
+        INSERT INTO vector_updates VALUES ('events',new.memory_id,1)
+        ON CONFLICT(kind,memory_id) DO UPDATE SET revision=revision+1;
+    END""",
+)
 
 
 _CJK_RUN = re.compile(r"([\u4e00-\u9fff]+)")
@@ -320,6 +344,17 @@ class Database:
                 for column, definition in columns.items():
                     if column not in existing:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            fts_columns = {row["name"] for row in db.execute("PRAGMA table_info(raw_items_fts)")}
+            if fts_columns and "author" not in fts_columns:
+                for trigger in ("raw_items_insert", "raw_items_delete", "raw_items_update"):
+                    db.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+                db.execute("DROP TABLE raw_items_fts")
+            for statement in _RAW_FTS:
+                db.execute(statement)
+            if "author" not in fts_columns:
+                db.execute("INSERT INTO raw_items_fts(raw_items_fts) VALUES ('rebuild')")
+            for statement in _VECTOR_TRIGGERS:
+                db.execute(statement)
             db.execute("CREATE INDEX IF NOT EXISTS events_merged_into ON events(merged_into)")
             db.execute("""
                 UPDATE channel_watermarks SET expected_interval_hours=NULL, alert_at=NULL
@@ -406,10 +441,13 @@ class Database:
 
     def upsert_item_enrichment(self, source: str, channel_id: str, message_id: str, *,
                                content: str | None = None, author: str | None = None,
+                               url: str | None = None,
                                ocr_text: str | None = None, media_json: str | None = None,
                                extra_json: str | None = None, merge_images: bool = False) -> None:
-        populated = {key: value for key, value in {"content": content, "author": author, "ocr_text": ocr_text}.items()
+        populated = {key: value for key, value in {"url": url, "author": author, "ocr_text": ocr_text}.items()
                      if value and value.strip()}
+        if content is not None:
+            populated["content"] = content
         media = json_value(media_json, [])
         extra = json_value(extra_json, {})
         if media:
@@ -439,7 +477,7 @@ class Database:
                         extra["image_notes"] = merge_image_entries(json_value(previous.get("image_notes"), []), notes)
                     populated["extra_json"] = json.dumps({**previous, **extra}, ensure_ascii=False)
             assignments = ",".join(f"{column}=?" for column in populated)
-            changed = " OR ".join(f"{column}<>?" for column in populated)
+            changed = " OR ".join(f"{column} IS NOT ?" for column in populated)
             db.execute(f"""
                 UPDATE raw_items SET {assignments} WHERE source=? AND channel_id=? AND message_id=? AND ({changed})
                 """, (*populated.values(), *identity, *populated.values()))
@@ -552,7 +590,7 @@ class Database:
                 """, (query, limit))
         return self.rows("""
             SELECT * FROM raw_items WHERE status='active'
-                AND instr(lower(content || ' ' || ocr_text || ' ' || channel_name),lower(?)) > 0
+                AND instr(lower(content || ' ' || ocr_text || ' ' || channel_name || ' ' || author),lower(?)) > 0
             ORDER BY timestamp DESC LIMIT ?
             """, (cleaned, limit))
 

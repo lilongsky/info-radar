@@ -25,19 +25,18 @@ from ..schemas import CollectedItem, ImageRef
 from ..security import MAX_IMAGE_BYTES, MediaRejected
 from .ingest import MAX_BODY, ingest
 from .ocr import OCR
+from .sanitize import SHORTCUT_URL, clean_shortcut_share_text, strip_url_trailing
 
 log = logging.getLogger(__name__)
 
 _BASE64_WS = str.maketrans("", "", " \t\r\n")
-_URL_RE = re.compile(r"https?://[^\s<>\"'{}|\\^`\[\]]+", re.IGNORECASE)
-_TRAILING_PUNCT = "】》）」』”’.,;:!?]}，。；：！？、"
 _DEFAULT_IMAGE_TITLE = re.compile(
     r"^(?:img[_-]?\d+|image(?:[_-]?\d+)?|photo(?:[_-]?\d+)?|"
     r"screenshot[\s_-]*[\d.-]*|截屏[\s_-]*[\d.-]*|图片[\s_-]*\d*)$",
     re.IGNORECASE,
 )
 _APP_DOMAIN_MAP: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("xiaohongshu.com", "xhslink.com"), "小红书"),
+    (("xiaohongshu.com", "xhslink.com", "xhslink.cn"), "小红书"),
     (("bilibili.com", "b23.tv"), "B站"),
     (("mp.weixin.qq.com", "weixin.qq.com"), "微信"),
     (("x.com", "twitter.com", "t.co"), "X"),
@@ -49,9 +48,11 @@ _APP_DOMAIN_MAP: tuple[tuple[tuple[str, ...], str], ...] = (
     (("youtube.com", "youtu.be"), "YouTube"),
     (("t.me", "telegram.me"), "Telegram"),
     (("weibo.com", "weibo.cn"), "微博"),
+    (("douyin.com", "iesdouyin.com"), "抖音"),
+    (("kuaishou.com", "gifshow.com"), "快手"),
     (("v2ex.com",), "V2EX"),
     (("arxiv.org",), "arXiv"),
-    (("reddit.com",), "Reddit"),
+    (("reddit.com", "redd.it"), "Reddit"),
 )
 _DATA_URI_SPLIT_RE = re.compile(r"(?=data:image/)", re.IGNORECASE)
 _PIL_TO_MIME_EXT = {"PNG": "png", "JPEG": "jpeg", "WEBP": "webp"}
@@ -59,26 +60,18 @@ MAX_SHORTCUT_DIM = 3072
 MAX_DIRECT_DIM = 4096
 
 
-def _strip_url_trailing(raw: str) -> str:
-    url = raw.strip()
-    while url and url[-1] in _TRAILING_PUNCT:
-        if url[-1] == ")" and url.count("(") >= url.count(")"):
-            break
-        if url[-1] == "]" and url.count("[") >= url.count("]"):
-            break
-        url = url[:-1]
-    return url
-
-
 def _extract_urls(text: str) -> list[str]:
     urls: list[str] = []
     seen: set[str] = set()
-    for match in _URL_RE.findall(text or ""):
-        cleaned = _strip_url_trailing(match)
+    for match in SHORTCUT_URL.findall(text or ""):
+        cleaned = strip_url_trailing(match)
         if not cleaned.lower().startswith(("http://", "https://")):
             continue
-        parsed = urlsplit(cleaned)
-        if not parsed.netloc:
+        try:
+            host = urlsplit(cleaned).hostname
+        except ValueError:
+            continue
+        if not host:
             continue
         if cleaned not in seen:
             seen.add(cleaned)
@@ -89,7 +82,10 @@ def _extract_urls(text: str) -> list[str]:
 def infer_shared_app(url: str | None) -> str:
     if not url:
         return ""
-    host = (urlsplit(url).hostname or "").lower()
+    try:
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
     if not host:
         return ""
     for domains, label in _APP_DOMAIN_MAP:
@@ -340,8 +336,8 @@ async def parse_shortcut_payload(headers: Headers, body: bytes) -> dict:
         else:
             raise ValueError("Invalid JSON shortcut payload")
     else:
-        text_body = body.decode("utf-8-sig", errors="replace").strip()
-        if text_body:
+        text_body = body.decode("utf-8-sig", errors="replace")
+        if text_body.strip():
             fields["text"] = [text_body]
 
     def get_values(*names: str) -> list[str]:
@@ -366,9 +362,11 @@ async def parse_shortcut_payload(headers: Headers, body: bytes) -> dict:
     raw_image_blobs: list[bytes] = []
     attachment_names: list[str] = []
 
-    _append_unique(texts, get_values("text", "content", "body"))
+    raw_texts = get_values("text", "content", "body")
+    raw_notes = get_values("note", "user_note")
+    _append_unique(texts, raw_texts)
     _append_unique(titles, get_values("title", "name"))
-    _append_unique(notes, get_values("note", "user_note"))
+    _append_unique(notes, raw_notes)
     for raw_url_field in get_values("url", "urls"):
         _append_unique(urls, _extract_urls(raw_url_field))
 
@@ -379,6 +377,7 @@ async def parse_shortcut_payload(headers: Headers, body: bytes) -> dict:
         if text_extract is not None:
             extracted_text, extracted_urls = text_extract
             if extracted_text:
+                raw_texts.append(extracted_text)
                 _append_unique(texts, [extracted_text])
             _append_unique(urls, extracted_urls)
             continue
@@ -415,7 +414,7 @@ async def parse_shortcut_payload(headers: Headers, body: bytes) -> dict:
         _append_unique(urls, _extract_urls(text_piece))
 
     primary_url = urls[0] if urls else None
-    user_note = "\n".join(notes).strip()
+    user_note = "\n".join(dict.fromkeys(note for note in raw_notes if note != ""))
 
     has_body_or_images = bool(texts or urls or normalized_images or user_note)
     clean_titles = [t for title in titles if (t := _clean_title(title, has_body_or_images=has_body_or_images))]
@@ -435,8 +434,8 @@ async def parse_shortcut_payload(headers: Headers, body: bytes) -> dict:
     content = "\n\n".join(content_parts)
     if not content and primary_url:
         content = primary_url
-    if not content and user_note:
-        content = user_note
+    if not content and user_note.strip():
+        content = user_note.strip()
 
     if not content and not primary_url and not normalized_images:
         if skipped_image_errors:
@@ -469,14 +468,22 @@ async def parse_shortcut_payload(headers: Headers, body: bytes) -> dict:
             "url": primary_url or "",
             "urls": urls[1:],
             "content": content,
-            "note": user_note,
+            "note": "\n".join(notes).strip(),
             "images": image_hashes,
         }, sort_keys=True, ensure_ascii=False)
         message_id = "sc_" + hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:40]
 
     extra: dict[str, object] = {}
+    if raw_texts:
+        extra["raw_shortcut_text"] = "\n\n".join(dict.fromkeys(raw_texts))
+    if primary_url:
+        content = clean_shortcut_share_text(content)
+        extra.setdefault("raw_shortcut_text", "")
+        extra.update(original_url=primary_url[:4000], url_parse={"status": "pending"})
+    elif raw_texts:
+        content = clean_shortcut_share_text(content) or content
     if user_note:
-        extra["user_note"] = user_note[:4000]
+        extra["user_note"] = user_note
     if shared_app:
         extra["shared_app"] = shared_app[:60]
     if len(urls) > 1:
@@ -522,7 +529,8 @@ def ingest_shortcut(parsed: dict, settings: Settings, db: Database, ocr: OCR | N
             "shared_app": parsed["shared_app"],
             "summary": "该通道已屏蔽，已忽略",
         }
-    ids = ingest([item], settings, db, ocr=ocr, allow_vision=True, strict_media=False)
+    ids = ingest([item], settings, db, ocr=ocr, allow_vision=not item.url, strict_media=False, allow_unread=bool(item.url),
+                 preserve_extra_on_duplicate=True)
     ocr_chars = 0
     if ids:
         rows = db.rows("SELECT ocr_text FROM raw_items WHERE memory_id=?", (ids[0],))

@@ -55,7 +55,7 @@ def _static_image(data: bytes, *, minimum_dimension: int = 150) -> tuple[str, in
 
 
 def ingest_image(data: bytes, source: str, settings: Settings, db: Database, ocr: OCR, *,
-                 allow_vision: bool, sticker: bool = False, supplied: str = "") -> dict | None:
+                 allow_vision: bool, sticker: bool = False, supplied: str = "", allow_unread: bool = False) -> dict | None:
     minimum_dimension = 1 if source == "tg_group" else 150
     if sticker or (details := _static_image(data, minimum_dimension=minimum_dimension)) is None:
         return None
@@ -63,7 +63,7 @@ def ingest_image(data: bytes, source: str, settings: Settings, db: Database, ocr
     try:
         text, vision, _ = ocr.analyze_image(data, supplied=supplied, allow_vision=allow_vision)
     except OCRUnavailable:
-        if source != "tg_group":
+        if source != "tg_group" and not allow_unread:
             raise
         # Keep Telegram attachments available for reading and for a later OCR retry.
         text = vision = ""
@@ -77,7 +77,8 @@ def ingest_image(data: bytes, source: str, settings: Settings, db: Database, ocr
 
 
 def ingest(items: list[IngestItem], settings: Settings, db: Database, ocr: OCR | None = None, *,
-           allow_vision: bool = True, strict_media: bool = True) -> list[str]:
+           allow_vision: bool = True, strict_media: bool = True, allow_unread: bool = False,
+           preserve_extra_on_duplicate: bool = False) -> list[str]:
     blocked = db.blacklisted_channels()
     eligible = [item for item in items if (item.source, item.channel_id) not in blocked]
     if not eligible:
@@ -99,7 +100,7 @@ def ingest(items: list[IngestItem], settings: Settings, db: Database, ocr: OCR |
                     raise MediaRejected("Combined inline images exceed 20 MB")
                 data = image_bytes(image.ref, media, allowed_hosts)
                 if ref := ingest_image(data, item.source, settings, db, ocr, allow_vision=allow_vision,
-                                       sticker=image.is_sticker, supplied=image.ocr_text):
+                                       sticker=image.is_sticker, supplied=image.ocr_text, allow_unread=allow_unread):
                     refs.append(ref)
                 inline_size += size
             except MediaRejected as error:
@@ -122,9 +123,11 @@ def ingest(items: list[IngestItem], settings: Settings, db: Database, ocr: OCR |
     ids = db.ingest(prepared)
     if len(ids) < len(eligible):
         for item in enrichments:
+            extra = {"image_notes": item.extra["image_notes"]} if "image_notes" in item.extra else {}
             db.upsert_item_enrichment(item.source, item.channel_id, item.message_id,
                                       ocr_text=item.ocr_text, media_json=json.dumps(item.media, ensure_ascii=False),
-                                      extra_json=json.dumps(item.extra, ensure_ascii=False), merge_images=True)
+                                      extra_json=json.dumps(extra if preserve_extra_on_duplicate else item.extra,
+                                                            ensure_ascii=False), merge_images=True)
     return ids
 
 

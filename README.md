@@ -10,7 +10,7 @@
   - **RSS / Atom 订阅（`app/collectors/rss.py`）**：按 `config/channels.yaml` 拉取标准订阅源，可按需搭配 `docker/docker-compose.yml` 中的 RSSHub 使用。
   - **IMAP 只读邮件（`app/collectors/email_imap.py`）**：强制以 `EXAMINE` 只读模式同步，绝不修改未读状态；支持关键词与发件人本地硬过滤（`config/email_accounts.yaml`）。
   - **本地 Dropzone / iCloud 收件箱（`app/collectors/dropzone.py`、`app/collectors/icloud_inbox.py`）**：支持自动扫描本地 `data/dropzone/pending/` 的 `.jsonl` / 文本文件与跨设备 iCloud 截图、`.webloc` / `.url` 链接投喂。
-  - **iOS 快捷指令投喂（`POST /api/ingest/shortcut`）**：支持表单上传图片、文本与批注，内置长图切片 OCR。
+  - **iOS 快捷指令投喂（`POST /api/ingest/shortcut`）**：支持表单上传图片、文本与批注，内置短链重定向追踪、网页/平台公开正文解析与长图切片 OCR。
   - **标准 Webhook API（`POST /api/ingest`）**：为外部自建采集脚本或自动化工具提供统一的 JSON 批量投喂入口。
 - **智能处理流水线（`app/pipeline/`）**
   - **内容清洗与脱敏（`sanitize.py`）**：过滤播放器噪声，发送给模型前自动脱敏手机号、邮箱与号码串。

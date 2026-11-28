@@ -4,9 +4,9 @@ import http.client
 import io
 import logging
 import re
-import socket
 import sqlite3
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
 
@@ -56,17 +56,8 @@ def allowed_host(host: str, suffixes: tuple[str, ...]) -> bool:
     return False
 
 
-class _PinnedHTTP(http.client.HTTPConnection):
-    def __init__(self, host: str, address: str):
-        super().__init__(host, 80, timeout=8)
-        self.address = address
-
-    def connect(self) -> None:
-        self.sock = socket.create_connection((self.address, self.port), self.timeout)
-
-
 def _request_image(scheme: str, host: str, addresses: tuple[str, ...], path: str) -> bytes | str:
-    connection = security._PinnedHTTPS if scheme == "https" else _PinnedHTTP
+    connection = security._PinnedHTTPS if scheme == "https" else security._PinnedHTTP
     for index, address in enumerate(addresses):
         conn = connection(host, address)
         try:
@@ -215,7 +206,8 @@ def _thumbnail(root: Path, original: Path, mime_type: str, media_id: str, url: s
     return path, MIME_TYPES[ext]
 
 
-def _original(settings: Settings, db: Database, media_id: str, asset: dict, root: Path) -> tuple[Path, str]:
+def _original(settings: Settings, db: Database, media_id: str, asset: dict, root: Path,
+              downloader: Callable[[str], bytes] | None) -> tuple[Path, str]:
     if asset["local_path"] and asset["mime_type"] in MIME_TYPES.values():
         try:
             path = Path(asset["local_path"]).resolve()
@@ -225,7 +217,10 @@ def _original(settings: Settings, db: Database, media_id: str, asset: dict, root
             pass
     if asset["url"].startswith(INGEST_URL_PREFIX):
         raise MediaRejected("Ingest image is missing from the local cache")
-    data = _download(asset["url"], CDN_HOSTS + settings.csv("IMAGE_URL_HOSTS"))
+    data = (downloader(asset["url"]) if downloader is not None
+            else _download(asset["url"], CDN_HOSTS + settings.csv("IMAGE_URL_HOSTS")))
+    if len(data) > MAX_IMAGE_BYTES:
+        raise MediaRejected("Image exceeds 15 MB")
     ext, width, height = _inspect(data)
     root.mkdir(parents=True, exist_ok=True)
     path = root / f"{media_id}.{ext}"
@@ -236,13 +231,14 @@ def _original(settings: Settings, db: Database, media_id: str, asset: dict, root
 
 
 def ensure_cached(settings: Settings, db: Database, media_id: str, *,
-                  max_width: int | None = None) -> tuple[Path, str] | None:
+                  max_width: int | None = None,
+                  downloader: Callable[[str], bytes] | None = None) -> tuple[Path, str] | None:
     asset = db.get_media(media_id)
     if not asset or media_id != stable_id("media", asset["url"]):
         return None
     try:
         root = _cache_root(settings)
-        path, mime_type = _original(settings, db, media_id, asset, root)
+        path, mime_type = _original(settings, db, media_id, asset, root, downloader)
     except (OSError, http.client.HTTPException, ValueError, SyntaxError, Image.DecompressionBombError,
             sqlite3.Error) as error:
         _warn_failure(media_id, asset["url"], error, "Original image download, validation or cache write failed")
