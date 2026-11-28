@@ -482,9 +482,6 @@ function renderPreviewMedia(images, video, options) {
     const cover = images[index];
     const button = imageButton(images, index, {...options, width: 960});
     button.classList.add("video-cover");
-    const play = element("span", null, "play-badge");
-    play.append(icon("play"));
-    button.append(play);
     const duration = durationLabel(video.duration);
     if (duration) button.append(element("span", duration, "media-overlay duration"));
     const recognition = [
@@ -1213,7 +1210,6 @@ function renderActiveReport(focusTarget) {
   channelBar.setAttribute("role", "group");
   channelBar.setAttribute("aria-label", "按频道筛选");
   filters.append(sourceBar, channelBar);
-  filters.hidden = groups.size < 2;
 
   const railSourceCard = element("section", null, "rail-card");
   railSourceCard.append(element("h3", "来源"));
@@ -1352,7 +1348,17 @@ function renderActiveReport(focusTarget) {
     sections.append(group.section);
   }
 
-  selectSource(0, null);
+  // 多来源可按来源筛选；即使只有一个来源，只要它包含多个频道也要保留筛选栏。
+  const singleGroup = groups.size === 1 ? [...groups.values()][0] : null;
+  filters.hidden = !(groups.size > 1 || singleGroup?.channels.size > 1);
+
+  if (singleGroup && singleGroup.channels.size > 1) {
+    // 单来源时来源胶囊没有意义：直接选中该来源并展示频道筛选。
+    sourceBar.hidden = true;
+    selectSource(singleGroup.tabIndex, singleGroup);
+  } else {
+    selectSource(0, null);
+  }
   const overview = renderOverview(content, groups, group => {
     selectSource(group.tabIndex, group);
     scrollToElement(sections);
@@ -1448,6 +1454,19 @@ function markCurrentRow() {
   }
 }
 
+function sameEditorTarget(a, b) {
+  return Boolean(a && b) && a.kind === b.kind && (a.kind === "constitution" || a.id === b.id);
+}
+
+function enterEditingView() {
+  if (isDesktop() || $("#memory").classList.contains("is-editing")) return;
+  memoryListScroll = window.scrollY;
+  $("#memory").classList.add("is-editing");
+  document.body.classList.add("memory-editing");
+  window.scrollTo(0, 0);
+  updateScrollState();
+}
+
 function openEditor(target, {title, type, description, text}, {auto = false} = {}) {
   editorTarget = target;
   editorOriginal = text;
@@ -1465,13 +1484,7 @@ function openEditor(target, {title, type, description, text}, {auto = false} = {
   noteForm.hidden = false;
   syncEditorState();
   markCurrentRow();
-  if (!isDesktop() && !auto) {
-    memoryListScroll = window.scrollY;
-    $("#memory").classList.add("is-editing");
-    document.body.classList.add("memory-editing");
-    window.scrollTo(0, 0);
-    updateScrollState();
-  }
+  if (!auto) enterEditingView();
 }
 
 function resetMemoryEditor() {
@@ -1496,8 +1509,16 @@ function closeEditor() {
 }
 $("#note-close").addEventListener("click", closeEditor);
 
-function selectConstitution(options) {
-  if (editorTarget?.kind !== "constitution" && !confirmDiscard()) return;
+function selectConstitution(options = {}) {
+  // 任何新的选择都作废尚在加载中的笔记请求，避免其晚到后覆盖当前编辑内容。
+  noteSelectVersion += 1;
+  if (editorTarget?.kind === "constitution") {
+    // 重选当前项：保留草稿，只在手机上进入编辑视图。
+    if (!options.auto) enterEditingView();
+    markCurrentRow();
+    return;
+  }
+  if (!confirmDiscard()) return;
   openEditor({kind: "constitution"}, {
     title: "个人兴趣宪法",
     type: "constitution",
@@ -1508,12 +1529,23 @@ function selectConstitution(options) {
 constitutionRow.addEventListener("click", () => selectConstitution());
 
 async function selectMemoryNote(note, {auto = false} = {}) {
-  if (!(editorTarget?.kind === "note" && editorTarget.id === note.memory_id) && !confirmDiscard()) return;
+  const target = {kind: "note", id: note.memory_id};
+  if (sameEditorTarget(editorTarget, target)) {
+    noteSelectVersion += 1;
+    if (!auto) enterEditingView();
+    return;
+  }
+  if (!confirmDiscard()) return;
   const version = ++noteSelectVersion;
+  const targetAtRequest = editorTarget;
+  const draftAtRequest = noteText.value;
   try {
     const data = await api("/api/memory/notes/" + encodeURIComponent(note.memory_id));
-    if (version !== noteSelectVersion || currentView !== "memory") return;
-    openEditor({kind: "note", id: note.memory_id}, {
+    // 回填前核对：期间没有发生新的选择，且当前视图仍是记忆。
+    if (version !== noteSelectVersion || currentView !== "memory" || editorTarget !== targetAtRequest) return;
+    // 等待期间又编辑了当前文档：再次确认，避免静默丢失草稿。
+    if (noteText.value !== draftAtRequest && editorIsDirty() && !confirmDiscard()) return;
+    openEditor(target, {
       title: data.title,
       type: data.type || note.type,
       description: data.description || note.description,
@@ -1633,21 +1665,25 @@ async function memory() {
 noteForm.addEventListener("submit", async event => {
   event.preventDefault();
   if (!editorTarget || noteSave.disabled) return;
+  // 记住发起保存的文档；响应只回写这份文档，不影响期间切换到的其他文档。
+  const target = editorTarget;
   const text = noteText.value;
+  const isCurrent = () => sameEditorTarget(editorTarget, target);
   noteSave.disabled = true;
   try {
-    if (editorTarget.kind === "constitution") {
+    if (target.kind === "constitution") {
       await api("/api/constitution", "PUT", {text});
       constitutionText = text;
     } else {
-      await api("/api/memory/notes/" + encodeURIComponent(editorTarget.id), "PUT", {text});
+      await api("/api/memory/notes/" + encodeURIComponent(target.id), "PUT", {text});
     }
+    status(target.kind === "constitution" ? "兴趣宪法已保存" : "记忆已保存");
+    if (!isCurrent()) return;
     editorOriginal = text;
     syncEditorState("已保存");
-    status(editorTarget.kind === "constitution" ? "兴趣宪法已保存" : "记忆已保存");
   } catch (error) {
-    syncEditorState();
     status(error.message);
+    if (isCurrent()) syncEditorState();
   }
 });
 
@@ -1737,9 +1773,20 @@ function isMobileViewport() {
   return window.matchMedia?.("(max-width: 767px)").matches || coarsePointer?.matches || false;
 }
 
+function setSwipeActionsEnabled(item, enabled) {
+  const actions = item?.querySelector(".watermark-swipe-actions");
+  if (!actions) return;
+  actions.inert = !enabled;
+  if (enabled) actions.removeAttribute("aria-hidden");
+  else actions.setAttribute("aria-hidden", "true");
+  const button = actions.querySelector(".watermark-swipe-btn");
+  if (button) button.tabIndex = enabled ? 0 : -1;
+}
+
 function closeSwipeItem(item = activeSwipedItem) {
   if (!item) return;
   item.classList.remove("is-swiped", "is-swiping");
+  setSwipeActionsEnabled(item, false);
   const card = item.querySelector(".watermark-card");
   if (card) {
     card.classList.remove("is-swiping");
@@ -1993,6 +2040,7 @@ function attachManageableGestures(swipeItem, card, row, menuBtn) {
       card.style.transform = "";
       if (currentOffset <= -openThreshold) {
         swipeItem.classList.add("is-swiped");
+        setSwipeActionsEnabled(swipeItem, true);
         activeSwipedItem = swipeItem;
       } else {
         closeSwipeItem(swipeItem);
@@ -2079,8 +2127,13 @@ function buildWatermarkCard(row) {
   const swipeActions = element("div", null, "watermark-swipe-actions");
   const swipeBtn = createButton("屏蔽", "watermark-swipe-btn");
   swipeBtn.setAttribute("aria-label", `将 ${row.channel_name} 加入黑名单`);
+  // 该按钮被卡片遮住，仅在左滑露出后才可聚焦与触发；键盘用户使用 ⋯ 菜单。
+  swipeBtn.tabIndex = -1;
+  swipeActions.setAttribute("aria-hidden", "true");
+  swipeActions.inert = true;
   swipeBtn.addEventListener("click", event => {
     event.stopPropagation();
+    if (!swipeItem.classList.contains("is-swiped")) return;
     blacklistChannel(row);
   });
   swipeActions.append(swipeBtn);
@@ -2464,6 +2517,8 @@ async function show(view) {
   updateNavTitle();
   if (!sameView) window.scrollTo(0, 0);
   updateScrollState();
+  // 停留在记忆页且有未保存草稿时不重新加载，避免还原编辑内容。
+  if (sameView && view === "memory" && editorIsDirty()) return;
   await {reports, memory, sources: loadSources}[view]();
   updateScrollState();
 }
@@ -2528,8 +2583,14 @@ $("#logout").addEventListener("click", async () => {
 
 document.querySelectorAll("[data-view]").forEach(button =>
   button.addEventListener("click", () => {
+    const sameView = button.dataset.view === currentView && !$("#content").hidden;
+    // 手机上编辑记忆时再次轻点「记忆」：返回列表（有草稿会先确认），与 iOS 导航栈一致。
+    if (sameView && currentView === "memory" && $("#memory").classList.contains("is-editing")) {
+      closeEditor();
+      return;
+    }
     // 再次轻点当前标签：回到顶部（iOS 行为）
-    if (button.dataset.view === currentView && window.scrollY > 0) {
+    if (sameView && window.scrollY > 0) {
       window.scrollTo({top: 0, behavior: "smooth"});
       return;
     }

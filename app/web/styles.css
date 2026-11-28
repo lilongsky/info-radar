@@ -1081,24 +1081,6 @@ body.is-scrolled .report-filters.is-stuck { box-shadow: 0 0.5px 0 var(--separato
   border-radius: 12px;
 }
 .video-cover img { height: 100%; }
-.play-badge {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: 48px;
-  height: 48px;
-  margin: -24px 0 0 -24px;
-  display: grid;
-  place-items: center;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.28);
-  -webkit-backdrop-filter: blur(14px) saturate(160%);
-  backdrop-filter: blur(14px) saturate(160%);
-  color: #fff;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
-}
-.play-badge .icon { width: 22px; height: 22px; margin-left: 3px; }
-
 /* 卡片底部 */
 .event-footer {
   display: flex;
@@ -1496,6 +1478,14 @@ button.list-row:active:not(:disabled),
   width: 88px;
   display: flex;
   background: var(--red);
+  /* 未左滑时彻底隐藏（不可聚焦、不可点击），收起动画结束后再隐藏 */
+  visibility: hidden;
+  transition: visibility 0s linear 0.3s;
+}
+.watermark-swipe-item.is-swiping .watermark-swipe-actions,
+.watermark-swipe-item.is-swiped .watermark-swipe-actions {
+  visibility: visible;
+  transition-delay: 0s;
 }
 .watermark-swipe-btn {
   flex: 1;
