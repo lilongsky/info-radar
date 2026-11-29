@@ -432,7 +432,14 @@ def test_chat_map_rejects_unsupported_claims_from_uncited_items(online, item, fi
     mapped = map_chat_batches(Analyzer(online, Mock(), send), build_map_batches(rows, online), "")
 
     assert mapped.reviewed_ids == {"1-release", "2-other"}
-    assert mapped.topics == []
+    if field == "summary":
+        assert mapped.topics == []
+    elif field == "key_points":
+        assert len(mapped.topics) == 1
+        assert mapped.topics[0].analysis.key_points == ()
+    else:
+        assert len(mapped.topics) == 1
+        assert mapped.topics[0].analysis.entities == ("新版固件",)
 
 
 @pytest.mark.parametrize("field", ["summary", "title"])

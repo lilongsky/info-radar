@@ -10,6 +10,17 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from app import security
 from app.main import create_app
+from app.pipeline.sanitize import redact
+
+
+@pytest.mark.parametrize(("text", "redacted"), [
+    ("QQ 12345678", "QQ [号码]"),
+    ("群号: 987654321", "群号: [号码]"),
+    ("电话 +86 138 0013 8000", "电话 [手机号]"),
+    ("邮箱 qq12345678@example.test", "邮箱 [邮箱]"),
+])
+def test_contact_redaction_preserves_the_cue(text, redacted):
+    assert redact(text) == redacted
 
 
 @pytest.mark.parametrize("method,path", [

@@ -114,6 +114,11 @@ CREATE TABLE IF NOT EXISTS reports (
     memory_id TEXT PRIMARY KEY, day TEXT NOT NULL, edition TEXT NOT NULL,
     created_at TEXT NOT NULL, content TEXT NOT NULL, UNIQUE(day, edition)
 );
+CREATE TABLE IF NOT EXISTS report_events (
+    report_id TEXT NOT NULL, event_id TEXT NOT NULL, delivered_at TEXT NOT NULL,
+    PRIMARY KEY (report_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS report_events_by_event ON report_events(event_id);
 CREATE TABLE IF NOT EXISTS memory_notes (
     memory_id TEXT PRIMARY KEY, type TEXT NOT NULL, title TEXT NOT NULL,
     description TEXT NOT NULL, relative_path TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -361,6 +366,21 @@ class Database:
                 WHERE expected_interval_hours IS NOT NULL AND channel_id != ?
                   AND (source IN ('qq_group', 'wechat_group') OR (source='wechat_mp' AND channel_id != ?))
                 """, (OFFLINE_SYNC_CHANNEL_ID, WECHAT_MP_ACTIVE_FEED_ID))
+            self._backfill_report_events(db)
+
+    @staticmethod
+    def _backfill_report_events(db: sqlite3.Connection) -> None:
+        # Digest writes each report and all of its event links in one transaction.
+        for report in db.execute("""
+            SELECT memory_id,created_at,content FROM reports r
+            WHERE NOT EXISTS (SELECT 1 FROM report_events re WHERE re.report_id=r.memory_id)
+            """):
+            content = json_value(report["content"], {})
+            events = json_value(content.get("events"), [])
+            db.executemany("INSERT OR IGNORE INTO report_events VALUES (?,?,?)", (
+                (report["memory_id"], event["memory_id"], report["created_at"])
+                for event in events if isinstance(event, dict) and isinstance(event.get("memory_id"), str)
+            ))
 
     def rows(self, sql: str, args: tuple = ()) -> list[dict]:
         with self.connect() as db:

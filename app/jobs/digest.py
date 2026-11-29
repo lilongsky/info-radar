@@ -18,7 +18,8 @@ from ..db import Database, deep_merge_meta, event_sources, now, source_channels,
 from ..memory.dedup import conflicting_wechat_mp_keys, groups, normalized_title, wechat_mp_article_key
 from ..memory.entities import update_entities
 from ..memory.markdown_store import MarkdownStore, atomic_text
-from ..memory.reflect import LOCAL_ZONE, constitution, weekly_reflection
+from ..memory.reflect import LOCAL_ZONE, constitution
+from ..memory.reflect import weekly_reflection as weekly_reflection
 from ..memory.retriever import MemoryRetriever
 from ..pipeline.analyze import Analyzer, _local_analyze
 from ..pipeline.chat_distill import (build_map_batches, map_chat_batches, reduce_chat_topics,
@@ -865,6 +866,9 @@ def run(settings: Settings, edition: str | None = None, reanalyze_recent: bool =
 
 def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
             reanalyze_recent: bool = False) -> dict:
+    date = str(moment.date())
+    headline = "早报" if edition == "am" else "晚报"
+    report_id = stable_id("report", date, edition)
     moment_utc = moment.astimezone(timezone.utc)
     notes = MarkdownStore(settings.memory, db)
     analyzer = Analyzer(settings, MemoryRetriever(settings, db, notes))
@@ -874,7 +878,8 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
     )
 
     cutoff = (moment_utc - timedelta(hours=15)).isoformat(timespec="seconds")
-    window = (cutoff, now(), json.dumps(updated_ids))
+    until, updated_json = now(), json.dumps(updated_ids)
+    window = (cutoff, until, updated_json)
     if settings.flag("CONSOLIDATE_ENABLED", True):
         window_events = db.rows("""
             SELECT e.* FROM events e WHERE e.status='active' AND (
@@ -895,7 +900,9 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
                 WHERE ei.event_id=e.memory_id AND r.status='active' AND r.highlighted=1
             ) AS is_highlighted
             FROM events e WHERE e.status='active' AND (
-                e.created_at BETWEEN ? AND ? OR e.memory_id IN (SELECT value FROM json_each(?))
+                (e.created_at BETWEEN ? AND ? AND (? OR NOT EXISTS (
+                    SELECT 1 FROM report_events re WHERE re.event_id=e.memory_id AND re.report_id != ?
+                ))) OR e.memory_id IN (SELECT value FROM json_each(?))
             ) AND coalesce(
                 json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.category'),
                 ''
@@ -908,7 +915,7 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
         SELECT * FROM ranked WHERE is_highlighted=1 OR source_rank<=CASE
             WHEN primary_source IN ('qq_group','wechat_group','wechat_mp','tg_group','email') THEN 15 ELSE 12 END
         ORDER BY is_highlighted DESC,score DESC,created_at DESC,memory_id
-        """, window)
+        """, (cutoff, until, reanalyze_recent, report_id, updated_json))
     items = db.event_items([event["memory_id"] for event in candidates], full=False)
     hydrated = [hydrate_report_event(event, items.get(event["memory_id"], [])) for event in candidates]
     highlighted_events = [event for event in hydrated if event["highlighted"]]
@@ -940,9 +947,6 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
         overview["chat_digest_note"] = chat_note
     if email_note:
         overview["email_digest_note"] = email_note
-    date = str(moment.date())
-    headline = "早报" if edition == "am" else "晚报"
-    report_id = stable_id("report", date, edition)
     contents = {"headline": headline, "llm_enabled": bool(settings.get("MAGPIE_API_KEY")),
                 "overview": overview, "events": reports}
     exists = bool(db.rows("SELECT 1 FROM reports WHERE memory_id=?", (report_id,)))
@@ -952,6 +956,9 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
             INSERT INTO reports VALUES (?,?,?,?,?) ON CONFLICT(day,edition) DO UPDATE SET
             created_at=excluded.created_at,content=excluded.content
             """, (report_id, date, edition, stamp, json.dumps(contents, ensure_ascii=False)))
+        conn.execute("DELETE FROM report_events WHERE report_id=?", (report_id,))
+        conn.executemany("INSERT INTO report_events VALUES (?,?,?)",
+                         ((report_id, event["memory_id"], stamp) for event in reports))
     atomic_text(settings.data / "reports" / f"{date}_{edition}.md",
                 _report_markdown(date, headline, overview, grouped_events))
     if email_action_rows:
@@ -971,8 +978,6 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
                 notify(settings, db, "信息雷达 · 事务邮件", f"发现 {new_email_actions} 封需关注的事务邮件。")
         except Exception as error:
             log.warning("Report notification failed (%s)", type(error).__name__)
-    if edition == "pm":
-        weekly_reflection(settings, db, notes, moment)
     if settings.flag("MEMORY_VECTOR_ENABLED", True):
         try:
             vectors = VectorStore(settings)

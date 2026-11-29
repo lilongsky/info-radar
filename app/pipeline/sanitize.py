@@ -16,7 +16,10 @@ LABELS = {
     "wechat_mp": "公众号", "email": "邮件", "xiaohongshu": "小红书", "manual": "我的投喂",
 }
 PHONE = re.compile(r"(?<!\d)(?:\+?86[ -]?)?1[3-9]\d(?:[ -]?\d){8}(?!\d)")
-QQ = re.compile(r"(?<!\d)[1-9]\d{5,11}(?!\d)")
+QQ = re.compile(
+    r"(?i)(?P<prefix>(?:(?<![a-z0-9_])qq|扣扣|企鹅|群号?|加群|联系(?:群|方式)?)[\s:：#\-]{0,6})"
+    r"[1-9]\d{5,11}(?!\d)"
+)
 # Avoid retrying the match inside a long uninterrupted run of non-email text.
 EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
 SOURCE_PREFIX = re.compile(r"(?m)^\s*\[[^\[\]\n]+[·・][^\[\]\n]+\s+\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}\][ \t]*")
@@ -134,7 +137,9 @@ _MEDIA_PLAYER_CARD_ECHOES = {"转载", ",", "，"}
 
 
 def redact(text: str) -> str:
-    return EMAIL.sub("[邮箱]", QQ.sub("[号码]", PHONE.sub("[手机号]", text)))
+    text = EMAIL.sub("[邮箱]", text)
+    text = PHONE.sub("[手机号]", text)
+    return QQ.sub(r"\g<prefix>[号码]", text)
 
 
 def clean_lines(text: str) -> str:

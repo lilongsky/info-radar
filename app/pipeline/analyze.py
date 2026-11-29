@@ -348,7 +348,8 @@ class Analyzer:
             response.raise_for_status()
             return response.json()["choices"][0]
 
-    def _completion(self, system: str, payload: dict, *, thinking: bool | None = None) -> dict:
+    def _completion(self, system: str, payload: dict, *, thinking: bool | None = None,
+                    max_tokens: int | None = None) -> dict:
         if thinking is None:
             thinking = self.settings.flag("LLM_THINKING_ENABLED", True)
         return self.send({
@@ -356,12 +357,13 @@ class Analyzer:
             "messages": [{"role": "system", "content": system}, {
                 "role": "user", "content": json.dumps(payload, ensure_ascii=False),
             }],
-            "max_tokens": self.settings.integer("LLM_MAX_TOKENS", 12288),
+            "max_tokens": self.settings.integer("LLM_MAX_TOKENS", 12288) if max_tokens is None else max_tokens,
             "thinking": {"type": "enabled" if thinking else "disabled"},
         })
 
-    def structured_completion(self, system: str, payload: dict, *, thinking: bool | None = None) -> dict:
-        return _structured_answer(self._completion(system, payload, thinking=thinking))
+    def structured_completion(self, system: str, payload: dict, *, thinking: bool | None = None,
+                              max_tokens: int | None = None) -> dict:
+        return _structured_answer(self._completion(system, payload, thinking=thinking, max_tokens=max_tokens))
 
     def _request(self, text: str, preferences: str, depth: int = 0, *, system: str) -> list[dict]:
         choice = self._completion(system, {"items": text, "preferences": preferences})

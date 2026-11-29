@@ -6,7 +6,7 @@ import json
 import threading
 import time
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -225,7 +225,78 @@ def test_markdown_store_handles_bracket_title_crlf_and_null_source_ids(settings,
     assert loaded.text == "正文保留"
 
 
-def test_digest_syncs_changed_memory_vectors_after_entities_and_reflection(settings, db, item, monkeypatch):
+@pytest.fixture
+def digest_event(settings, db, item, monkeypatch):
+    morning = datetime(2026, 11, 25, 8, tzinfo=digest_job.LOCAL_ZONE)
+    stamp = morning.astimezone(timezone.utc).isoformat()
+    db.ingest([(IngestItem.model_validate({**item, "timestamp": stamp}), "")])
+    event_id = db.add_event("Mac mini 本地部署", "本地部署信息雷达", 0.9, db.rows("SELECT * FROM raw_items"))
+    db.execute("UPDATE events SET created_at=? WHERE memory_id=?", (stamp, event_id))
+
+    def build(moment, edition, *, reanalyze_recent=False):
+        monkeypatch.setattr(digest_job, "now", lambda: moment.astimezone(timezone.utc).isoformat())
+        return digest_job._digest(settings, db, moment, edition, reanalyze_recent=reanalyze_recent)
+
+    return morning, event_id, build
+
+
+def test_digest_does_not_repeat_the_morning_event_in_the_evening(db, digest_event):
+    morning, event_id, build = digest_event
+    am = build(morning, "am")
+    pm = build(morning + timedelta(hours=14, minutes=30), "pm")
+
+    assert (am["events"], pm["events"]) == (1, 0)
+    assert db.rows("SELECT report_id,event_id FROM report_events") == [{
+        "report_id": am["report_id"], "event_id": event_id,
+    }]
+
+
+def test_digest_rerun_keeps_its_own_event_and_replaces_delivery(db, digest_event):
+    morning, event_id, build = digest_event
+    first = build(morning, "am")
+    later = morning + timedelta(minutes=1)
+    assert build(later, "am") == first
+    assert first["events"] == 1
+    assert db.rows("SELECT * FROM report_events") == [{
+        "report_id": first["report_id"], "event_id": event_id,
+        "delivered_at": later.astimezone(timezone.utc).isoformat(),
+    }]
+    assert db.rows("SELECT memory_id FROM reports") == [{"memory_id": first["report_id"]}]
+    assert build(morning + timedelta(hours=15, minutes=1), "am")["events"] == 0
+    assert db.rows("SELECT * FROM report_events") == []
+
+
+@pytest.mark.parametrize("reanalyze_recent", [False, True], ids=["updated", "reanalyzed"])
+def test_digest_reincludes_delivered_events_after_analysis(db, digest_event, monkeypatch, reanalyze_recent):
+    morning, event_id, build = digest_event
+    assert build(morning, "am")["events"] == 1
+    updated_ids = [] if reanalyze_recent else [event_id]
+    monkeypatch.setattr(digest_job, "_analyze_pending", lambda *_: (updated_ids, "", ""))
+    pm = build(morning + timedelta(hours=14, minutes=30), "pm", reanalyze_recent=reanalyze_recent)
+
+    assert pm["events"] == 1
+    assert db.rows("SELECT event_id FROM report_events WHERE report_id=?", (pm["report_id"],)) == [
+        {"event_id": event_id},
+    ]
+
+
+def test_initialize_backfills_legacy_report_events(db, digest_event):
+    morning, event_id, build = digest_event
+    day = str(morning.date())
+    report_id = stable_id("report", day, "am")
+    stamp = morning.astimezone(timezone.utc).isoformat()
+    content = json.dumps({"events": [{"memory_id": event_id}]})
+    db.execute("INSERT INTO reports VALUES (?,?,?,?,?)", (report_id, day, "am", stamp, content))
+
+    db.initialize()
+    db.initialize()
+    assert db.rows("SELECT * FROM report_events") == [{
+        "report_id": report_id, "event_id": event_id, "delivered_at": stamp,
+    }]
+    assert build(morning + timedelta(hours=14, minutes=30), "pm")["events"] == 0
+
+
+def test_digest_syncs_changed_memory_vectors_after_entities(settings, db, item, monkeypatch):
     ingest([IngestItem.model_validate({**item, "timestamp": datetime.now(timezone.utc).isoformat()})], settings, db)
     enabled = replace(settings, values={**settings.values, "MEMORY_VECTOR_ENABLED": "true"})
     calls = []

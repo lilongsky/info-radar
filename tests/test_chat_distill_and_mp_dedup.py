@@ -13,7 +13,7 @@ from app.jobs import digest
 from app.memory.dedup import groups, wechat_mp_article_key
 from app.memory.retriever import MemoryHit, MemoryRetriever
 from app.pipeline.analyze import CHAT_GROUP_SYSTEM, REPORT_SYSTEM, SYSTEM
-from app.pipeline.chat_distill import CHAT_MAP_SYSTEM, CHAT_REDUCE_SYSTEM, MP_SCREEN_SYSTEM, build_map_batches
+from app.pipeline.chat_distill import CHAT_MAP_SYSTEM, CHAT_REDUCE_SYSTEM, MP_SCREEN_SYSTEM, _map_topics, build_map_batches
 from app.pipeline.sanitize import llm_text
 from app.schemas import CollectedItem
 from app.vector_store import VectorStore
@@ -107,6 +107,29 @@ def test_map_batches_follow_current_volume_and_split_in_time_order(settings, mom
     more_active = {**quiet, "content": "乙" * 8100}
     next_batches = build_map_batches([more_active, items[2]], settings)
     assert set(map(tuple, members(next_batches))) == {("quiet",), ("small",)}
+
+
+@pytest.mark.parametrize(("field", "value", "kept"), [
+    ("key_points", ["Rust compiler builds the project", "Venus orbital station is operational"], True),
+    ("entities", ["Rust", "Venus"], True),
+    ("title", "Venus orbital station", False),
+    ("summary", "Rust compiler runs the build pipeline. A Venus orbital station is operational.", False),
+], ids=["point", "entity", "title", "summary"])
+def test_map_grounding_strips_unsupported_details_and_rejects_unsupported_claims(settings, moment, field, value, kept):
+    row = _raw("qq_group", "compiler", "message", moment, "Rust compiler builds the project.", memory_id="item")
+    [batch] = build_map_batches([row], settings)
+    topic = _topic("qq_group", "compiler", "Build pipeline", 0.9, next(iter(batch.refs)),
+                   summary="Rust compiler runs the build pipeline.",
+                   key_points=["Rust compiler builds the project"], entities=["Rust"])
+
+    topics = _map_topics(batch, {"topics": [{**topic, field: value}]})
+    if kept:
+        [result] = topics
+        assert result.analysis.title == "Build pipeline"
+        assert result.analysis.key_points == ("Rust compiler builds the project",)
+        assert result.analysis.entities == ("Rust",)
+    else:
+        assert topics == []
 
 
 @pytest.mark.parametrize("failure", ["timeout", "malformed"])

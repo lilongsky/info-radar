@@ -270,12 +270,12 @@ def _map_topics(batch: MapBatch, result: dict) -> list[ChatTopic]:
 
         evidence = "\n".join(llm_content(row) for row in members.values())
         issue, points = check_grounding(evidence, _clean(raw.get("title")), [_clean(raw.get("summary"))],
-                                        analysis.key_points)
-        if (issue or len(points) != len(analysis.key_points)
-                or grounded_entities(analysis.entities, evidence) != analysis.entities):
-            log.warning("Chat Map topic failed grounding (%s). Discarding topic.",
-                        issue or "unsupported points or entities")
+                                        analysis.key_points, allow_summary_title=True)
+        if issue is not None:
+            log.warning("Chat Map topic failed grounding (%s). Discarding topic.", issue)
             continue
+        grounded_ents = grounded_entities(analysis.entities, evidence)
+        analysis = replace(analysis, key_points=tuple(points), entities=grounded_ents)
 
         item_ids = tuple(dict.fromkeys(row["memory_id"] for row in members.values()))
         need_image_ids = ()
