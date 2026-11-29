@@ -67,6 +67,7 @@ let handlingUnauthorized = false;
 function handleSessionExpired() {
   if (handlingUnauthorized) return;
   handlingUnauthorized = true;
+  sessionEpoch += 1;
   closeChannelMenus();
   clearReports();
   stashEditorDraft(); // 保住编辑框里的最新文字，重新登录后可继续编辑
@@ -1441,6 +1442,9 @@ let memoryNotesExpanded = false;
 let editorTarget = null;
 let saveSeq = 0;
 let saveQueue = Promise.resolve();
+// 会话代次：主动退出或登录过期时递增。队列里尚未发出的保存若属于旧会话，就不再自动发送，
+// 避免重新登录后用旧内容覆盖在别处保存的新稿；登录过期时这些正文转为草稿，由用户决定是否再存。
+let sessionEpoch = 0;
 let memoryListScroll = 0;
 const docs = new Map();
 const CONSTITUTION = {kind: "constitution"};
@@ -1515,13 +1519,47 @@ function docTitle(target) {
   return docState(target).meta?.title || (target.kind === "constitution" ? "个人兴趣宪法" : "记忆");
 }
 
+/* 草稿提醒与草稿绑定：草稿被取回编辑器、保存或放弃后，提醒随之更新或收起。 */
+let draftToast = null; // {message, kind: "single" | "stored", target}
+
+function showDraftToast(message, kind, target) {
+  status(message, {persist: true, actionLabel: "返回编辑", onAction: () => reopenDocument(target)});
+  draftToast = {message, kind, target};
+}
+
+function draftsInStore() {
+  return [...docs.values()].filter(doc => doc.draft != null);
+}
+
+function refreshDraftToast() {
+  if (!draftToast) return;
+  if ($("#status .status-text")?.textContent !== draftToast.message) {
+    draftToast = null; // 已被别的提示替换
+    return;
+  }
+  if (draftToast.kind === "single") {
+    if (hasDraft(draftToast.target)) return;
+    draftToast = null;
+    status("");
+    return;
+  }
+  const remaining = draftsInStore();
+  if (!remaining.length) {
+    draftToast = null;
+    status("");
+  } else if (!hasDraft(draftToast.target) || draftToast.message !== storedDraftsMessage(remaining)) {
+    announceStoredDrafts();
+  }
+}
+
 /* 告知某份文档留有草稿；登录状态下附带「返回编辑」，登录页上只说明登录后可继续。 */
 function announceDraft(target, message) {
   if (!signedIn()) {
+    draftToast = null;
     status(`${message}，重新登录后可在「记忆」中继续编辑`, {persist: true});
     return;
   }
-  status(message, {persist: true, actionLabel: "返回编辑", onAction: () => reopenDocument(target)});
+  showDraftToast(message, "single", target);
 }
 
 /* 宪法入口是否可用只由文档状态决定：读到过正文或有本地草稿即可打开，与哪次加载成功无关。 */
@@ -1656,6 +1694,7 @@ function updateDraftIndicators() {
   for (const row of document.querySelectorAll("#notes .memory-note-btn")) {
     row.dataset.draft = String(hasDraft({kind: "note", id: row.dataset.memoryId}));
   }
+  refreshDraftToast();
 }
 
 function selectConstitution(options = {}) {
@@ -1848,37 +1887,55 @@ async function memory() {
 }
 
 function saveDocument(target, text) {
+  const key = docKey(target);
   const doc = docState(target);
   const seq = ++saveSeq;
+  const epoch = sessionEpoch;
   doc.pending = {text, seq};
   doc.failed = false;
   doc.revision += 1;
-  const title = () => doc.meta?.title || "记忆";
   const isLatest = () => doc.pending?.seq === seq;
+  const attached = () => docs.get(key) === doc; // 主动退出会清空文档状态
   // 串行执行，保证服务端按提交顺序收到、页面按提交顺序处理响应。
   saveQueue = saveQueue.then(async () => {
+    if (epoch !== sessionEpoch) {
+      // 会话在发送前就结束了：不再发送。登录过期时把正文留作草稿；主动退出时本地状态已清空。
+      if (attached() && isLatest()) {
+        doc.pending = null;
+        if (doc.draft == null) doc.draft = text;
+        // 队列到此收尾：草稿若与服务端已确认的正文相同，就没有什么需要再保存的了。
+        if (doc.draft === doc.confirmed) doc.draft = null;
+        else doc.failed = true;
+        updateDraftIndicators();
+        if (isEditing(target)) syncEditorState();
+      }
+      return;
+    }
     try {
       if (target.kind === "constitution") {
         await api("/api/constitution", "PUT", {text});
       } else {
         await api("/api/memory/notes/" + encodeURIComponent(target.id), "PUT", {text});
       }
+      if (!attached()) return;
       doc.confirmed = text;
       doc.revision += 1;
       if (!isLatest()) return; // 之后还有更新的版本在排队，由它来收尾；较早的应答不碰草稿
       doc.pending = null;
-      if (doc.draft === text) {
-        doc.draft = null;
-        updateDraftIndicators();
-      }
+      if (doc.draft === text) doc.draft = null;
+      updateDraftIndicators();
+      if (isEditing(target)) syncEditorState("已保存");
+      if (!signedIn()) return; // 在登录页上：数据照常记录，但不弹提示
       if (doc.draft != null) {
         // 保存的是较早的版本，最新修改仍是草稿：如实告知，不说「已保存」。
         announceDraft(target, `「${docTitle(target)}」已保存较早的版本，最新修改仍是草稿`);
+      } else if (isEditing(target) && editorIsDirty()) {
+        status(`「${docTitle(target)}」已保存较早的版本，编辑框里的最新修改尚未保存`);
       } else {
         status(target.kind === "constitution" ? "兴趣宪法已保存" : "记忆已保存");
       }
-      if (isEditing(target)) syncEditorState("已保存");
     } catch (error) {
+      if (!attached()) return;
       doc.revision += 1;
       if (!isLatest()) return;
       doc.pending = null;
@@ -1886,14 +1943,14 @@ function saveDocument(target, text) {
         // 正文仍在编辑框里，显示为未保存即可重试。
         doc.failed = true;
         syncEditorState();
-        status(`保存失败：${error.message}`, {persist: true});
+        if (signedIn()) status(`保存失败：${error.message}`, {persist: true});
       } else {
         // 已离开该文档：保留失败的正文，直到重试成功或用户主动放弃。
         // 若离开时已转存了更新的草稿（例如登录过期时编辑框里的最新文字），以那份为准。
         if (doc.draft == null) doc.draft = text;
         doc.failed = true;
         updateDraftIndicators();
-        announceDraft(target, `「${title()}」保存失败，草稿已保留`);
+        announceDraft(target, `「${docTitle(target)}」保存失败，草稿已保留`);
       }
     }
   });
@@ -2775,14 +2832,17 @@ function showLogin() {
   document.body.classList.remove("is-scrolled", "memory-editing");
 }
 
-function announceStoredDrafts() {
-  const withDraft = [...docs.values()].filter(doc => doc.draft != null);
-  if (!withDraft.length) return;
-  const first = withDraft[0].target;
-  const message = withDraft.length === 1
-    ? `「${docTitle(first)}」有未保存的草稿`
+function storedDraftsMessage(withDraft) {
+  return withDraft.length === 1
+    ? `「${docTitle(withDraft[0].target)}」有未保存的草稿`
     : `有 ${withDraft.length} 份记忆草稿尚未保存`;
-  status(message, {persist: true, actionLabel: "返回编辑", onAction: () => reopenDocument(first)});
+}
+
+function announceStoredDrafts() {
+  const withDraft = draftsInStore();
+  if (!withDraft.length) return false;
+  showDraftToast(storedDraftsMessage(withDraft), "stored", withDraft[0].target);
+  return true;
 }
 
 async function load() {
@@ -2804,11 +2864,43 @@ async function load() {
     if (error.status === 401) {
       showLogin();
       $("#token").focus({preventScroll: true});
-    } else {
-      $("#login").hidden = true;
-      $("#content").hidden = true;
+      status("");
+      return;
     }
-    status(error.status === 401 ? "" : error.message, {persist: true});
+    // 不是鉴权问题（网络中断、服务暂时出错）：保留主界面，日报处给出重试，
+    // 草稿仍可从「记忆」或提示里的「返回编辑」找回，不必刷新页面。
+    $("#login").hidden = true;
+    $("#content").hidden = false;
+    $("#logout-group").hidden = tailnetAuth;
+    renderReportsError(error);
+    updateScrollState();
+    if (!announceStoredDrafts()) {
+      status(`日报加载失败：${error.message}`, {persist: true, actionLabel: "重试", onAction: retryReports});
+    }
+  }
+}
+
+function renderReportsError(error) {
+  const head = element("div", null, "large-title-block");
+  head.append(element("h2", "日报", "large-title"), element("p", "暂时无法加载日报。", "large-subtitle"));
+  const card = element("div", null, "report-overview report-error");
+  const retry = createButton("重试", "btn-tinted");
+  retry.addEventListener("click", retryReports);
+  card.append(element("p", error.message || "加载失败，请检查网络连接。", "report-note"), retry);
+  $("#reports").replaceChildren(head, card);
+  $("#sidebar-reports").replaceChildren();
+}
+
+async function retryReports() {
+  try {
+    await reports();
+    if (!announceStoredDrafts()) status("");
+  } catch (error) {
+    if (error.status === 401 || !signedIn()) return; // 交给登录流程
+    renderReportsError(error);
+    if (!announceStoredDrafts()) {
+      status(`日报加载失败：${error.message}`, {persist: true, actionLabel: "重试", onAction: retryReports});
+    }
   }
 }
 
@@ -2840,6 +2932,7 @@ $("#logout").addEventListener("click", async () => {
   }
   clearReports();
   resetMemoryEditor();
+  sessionEpoch += 1; // 作废旧会话里尚未发出的保存
   docs.clear();
   await load();
 });
