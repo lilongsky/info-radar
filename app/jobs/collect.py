@@ -11,7 +11,7 @@ from subprocess import DEVNULL, SubprocessError, run as run_command
 import httpx
 import yaml
 
-from ..collectors import dropzone, email_imap, icloud_inbox, rss
+from ..collectors import apple_mail, dropzone, email_imap, icloud_inbox, rss
 from ..config import Settings
 from ..db import Database
 from ..memory.markdown_store import MarkdownStore
@@ -91,6 +91,11 @@ def _collect(settings: Settings, db: Database, rebuild_vectors: bool, *, allow_v
     for spec in _source_entries(mail, "accounts", "mail account", "id"):
         sources[spec["id"]] = lambda spec=spec: email_imap.collect_account(
             settings, db, spec, mail.get("filters", {}), allow_vision=allow_vision,
+        )
+    apple_mail_cfg = mail.get("apple_mail") if isinstance(mail.get("apple_mail"), dict) else None
+    if apple_mail.is_enabled(settings, apple_mail_cfg):
+        sources["apple_mail"] = lambda: apple_mail.collect(
+            settings, db, apple_mail_cfg, mail.get("filters", {}), allow_vision=allow_vision,
         )
     for name, action in sources.items():
         try:
@@ -174,6 +179,7 @@ def main() -> None:
         print(json.dumps({"dry_run": True,
                           "rss": [spec["id"] for spec in _source_entries(channels, "rss_sources", "RSS source", "source", "id", "name")],
                           "mailboxes": sum(1 for _ in _source_entries(mail, "accounts", "mail account", "id")),
+                          "apple_mail": apple_mail.is_enabled(settings, mail.get("apple_mail") if isinstance(mail.get("apple_mail"), dict) else None),
                           "allow_vision": allow_vision,
                           "vector_enabled": settings.flag("MEMORY_VECTOR_ENABLED", True)}))
         return

@@ -68,6 +68,10 @@ class MarkdownEdit(BaseModel):
     text: str = Field(max_length=40_000)
 
 
+class EmailActionResolveInput(BaseModel):
+    resolved: bool = True
+
+
 class ChannelBlacklistInput(BaseModel):
     source: Source
     channel_id: str = Field(min_length=1, max_length=250)
@@ -91,6 +95,8 @@ def _report_overview(value: object, events: list[dict]) -> dict:
         overview["highlights"] = highlights
     if isinstance(note := saved.get("chat_digest_note"), str) and note.strip():
         overview["chat_digest_note"] = note
+    if isinstance(email_note := saved.get("email_digest_note"), str) and email_note.strip():
+        overview["email_digest_note"] = email_note
     saved_sources = {entry["source"]: entry for entry in json_value(saved.get("by_source"), [])
                      if isinstance(entry, dict) and isinstance(entry.get("source"), str)}
     for source in overview["by_source"]:
@@ -269,6 +275,68 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not rows:
             raise HTTPException(404, "Report does not exist")
         return format_reports(rows, actor)[0]
+
+    @app.get("/api/email/actions")
+    def email_actions(
+        include_resolved: bool = False,
+        limit: int = Query(default=50, ge=1, le=200),
+        actor=Depends(user),
+    ):
+        counts = db.rows("""
+            SELECT
+                coalesce(sum(CASE WHEN coalesce(json_extract(
+                    CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END, '$.email.resolved'
+                ), 0) = 1 THEN 0 ELSE 1 END), 0) AS pending_count,
+                coalesce(sum(CASE WHEN coalesce(json_extract(
+                    CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END, '$.email.resolved'
+                ), 0) = 1 THEN 1 ELSE 0 END), 0) AS resolved_count
+            FROM events
+            WHERE status='active'
+              AND json_extract(CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END, '$.email.category') = 'A'
+            """)[0]
+        rows = db.rows("""
+            SELECT e.*, f.vote, f.note FROM events e
+            LEFT JOIN feedbacks f ON f.event_id=e.memory_id AND f.actor=? AND f.status='active'
+            WHERE e.status='active'
+              AND json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.category') = 'A'
+              AND (? OR coalesce(json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.resolved'), 0) != 1)
+            ORDER BY
+                coalesce(json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.resolved'), 0) ASC,
+                CASE json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.urgency')
+                    WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END ASC,
+                coalesce(json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.action_required'), 0) DESC,
+                e.score DESC, e.created_at DESC, e.memory_id
+            LIMIT ?
+            """, (actor, include_resolved, limit))
+        items_map = db.event_items([row["memory_id"] for row in rows], full=False)
+        hydrated = [hydrate_report_event(row, items_map.get(row["memory_id"], [])) for row in rows]
+        return {
+            "items": hydrated,
+            "pending_count": int(counts["pending_count"]),
+            "resolved_count": int(counts["resolved_count"]),
+        }
+
+    @app.post("/api/email/actions/{event_id}/resolve")
+    def resolve_email_action(event_id: str, body: EmailActionResolveInput, _actor=Depends(user)):
+        with db.connect() as conn:
+            row = conn.execute(
+                "SELECT memory_id, meta_json FROM events WHERE memory_id=? AND status='active'",
+                (event_id,),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, "Email action event does not exist")
+            meta = json_value(row["meta_json"], {})
+            email_meta = json_value(meta.get("email"), {})
+            if email_meta.get("category") != "A":
+                raise HTTPException(404, "Email action event does not exist")
+            updated = deep_merge_meta(meta, {
+                "email": {"resolved": body.resolved, "resolved_at": now() if body.resolved else ""},
+            })
+            conn.execute(
+                "UPDATE events SET meta_json=? WHERE memory_id=?",
+                (json.dumps(updated, ensure_ascii=False), event_id),
+            )
+        return {"ok": True, "event_id": event_id, "resolved": body.resolved}
 
     @app.get("/api/events")
     def events(actor=Depends(user)):

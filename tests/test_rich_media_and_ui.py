@@ -242,6 +242,61 @@ def test_pwa_asset_security_headers(settings, path):
             assert f".{name}" in response.text
 
 
+def test_reader_displays_fallback_for_empty_email_items():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to execute the PWA rendering functions")
+    app = Path(__file__).resolve().parents[1] / "app" / "web" / "app.js"
+    script = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+class Element {
+  constructor(tag, text, className) {
+    this.tag = tag;
+    this.textContent = text || "";
+    this.className = className || "";
+    this.children = [];
+  }
+  get childElementCount() { return this.children.length; }
+  append(...elements) {
+    this.children.push(...elements.flatMap(element => element.fragment ? element.children : [element]));
+  }
+}
+const document = {createDocumentFragment: () => Object.assign(new Element(), {fragment: true})};
+const element = (tag, text, className) => new Element(tag, text, className);
+const renderProse = (text, title) => text && text.trim() !== (title || "").trim() ? element("p", text) : null;
+const renderMeta = () => element("div", "metadata");
+const proxyImages = images => images || [];
+const imageButton = () => element("button");
+const renderVideoDetails = () => element("div", "video");
+const detailSection = (_title, content) => content;
+const render = vm.runInNewContext(source.slice(source.indexOf("function renderEventDetail("),
+  source.indexOf("async function openReader(")) + "renderEventDetail;",
+  {document, element, renderProse, renderMeta, proxyImages, imageButton, renderVideoDetails, detailSection});
+const empty = {source: "email", content: "Subject", images: [], extra: {}};
+const status = render({items: [empty]}, "Subject").children[0].children[0];
+assert.equal(status.className, "detail-status");
+assert.equal(status.textContent, "此邮件无纯文本正文（可能仅含未缓存图片），请前往原邮件客户端查看完整内容。");
+const multiple = render({items: [empty, {...empty, content: ""}]}, "Subject");
+assert.equal(multiple.children[0].children[1].className, "detail-status");
+assert.equal(multiple.children[1].children[1].className, "detail-status");
+assert.equal(render({items: [{...empty, source: "manual"}]}, "Subject").children[0].children[0].textContent,
+  "暂无全文。");
+for (const populated of [
+  {...empty, content: "Body"},
+  {...empty, images: [{caption: "", role: "inline"}]},
+  {...empty, ocr_text: "Recognized text"},
+  {...empty, extra: {bvid: "video"}},
+]) {
+  assert.ok(render({items: [populated]}, "Subject").children[0].children.every(child => child.className !== "detail-status"));
+}
+"""
+    result = subprocess.run([node, "-e", script, str(app)], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+
+
 def test_pwa_source_coverage_and_channel_links_toggle():
     node = shutil.which("node")
     if node is None:

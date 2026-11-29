@@ -78,6 +78,7 @@ function handleSessionExpired() {
   $("#content").hidden = true;
   $("#desktop-nav").hidden = true;
   $("#logout").hidden = true;
+  updateEmailActionsBadge(0);
   status("登录状态已过期，请重新输入访问口令。", {persist: true});
 }
 
@@ -241,6 +242,16 @@ function renderMeta(entry, video) {
   bar.append(badge, renderSourceCoverage(entry, badgeSource));
   if (entry.shared_app) {
     bar.append(element("span", `来自 ${entry.shared_app}`, "shared-app-badge"));
+  }
+  const emailMeta = entry.email_meta || entry.meta?.email;
+  if (emailMeta?.category === "A") {
+    const urgent = Boolean(emailMeta.action_required || emailMeta.urgency === "urgent");
+    bar.append(element("span", urgent ? "⚡ 需处理" : "📌 事务邮件", `email-badge ${urgent ? "action" : "notice"}`));
+    if (emailMeta.deadline) {
+      bar.append(element("span", `截止 ${emailMeta.deadline}`, "email-badge deadline"));
+    }
+  } else if (emailMeta?.category === "B") {
+    bar.append(element("span", "📰 订阅资讯", "email-badge newsletter"));
   }
   const bucket = entry.discovery_bucket || entry.extra?.discovery_bucket;
   if (bucket === "serendipity") {
@@ -581,6 +592,7 @@ function renderEventDetail(detail, eventTitle) {
     if (items.length > 1) {
       section.append(renderMeta(item, video));
     }
+    const contentStart = section.childElementCount;
     const prose = renderProse(item.content, index === 0 ? eventTitle : "");
     if (prose) section.append(prose);
 
@@ -622,6 +634,12 @@ function renderEventDetail(detail, eventTitle) {
     } else if (item.ocr_text && item.ocr_text !== item.content) {
       const ocr = item.ocr_text.split("\n").filter(line => !imageTextLines.has(line.trim())).join("\n").trim();
       if (ocr) section.append(detailSection("图片文字", renderProse(ocr) || element("p", ocr, "full-text")));
+    }
+    if (section.childElementCount === contentStart) {
+      const message = item.source === "email"
+        ? "此邮件无纯文本正文（可能仅含未缓存图片），请前往原邮件客户端查看完整内容。"
+        : "暂无全文。";
+      section.append(element("p", message, "detail-status"));
     }
     content.append(section);
   }
@@ -880,6 +898,10 @@ function renderEvent(event, images, mediaOptions) {
   if (event.user_note) {
     copy.append(element("p", `批注：${event.user_note}`, "user-note"));
   }
+  const emailMeta = event.email_meta || event.meta?.email;
+  if (emailMeta?.action_hint) {
+    copy.append(element("p", `建议动作：${emailMeta.action_hint}`, "email-action-hint"));
+  }
   if (event.discovery_reason) {
     copy.append(element("p", `推荐依据：${event.discovery_reason}`, "discovery-reason"));
   }
@@ -927,6 +949,9 @@ function renderOverview(row, content, groups, jumpToSource) {
 
   const highlights = textList(content.overview?.highlights, "overview-highlights");
   overview.append(highlights.childElementCount ? highlights : element("p", "暂无要点摘要。", "report-note"));
+  if (content.overview?.email_digest_note) {
+    overview.append(element("p", content.overview.email_digest_note, "report-note"));
+  }
 
   if (groups.size) {
     const drawer = element("details", null, "overview-drawer");
@@ -2194,6 +2219,87 @@ async function loadSources() {
   ]);
 }
 
+let emailActionsShowResolved = false;
+let emailActionsLoadVersion = 0;
+
+function updateEmailActionsBadge(count) {
+  const badge = $("#mail-actions-nav-badge");
+  if (!badge) return;
+  const total = Number.isFinite(count) ? Math.max(0, count) : 0;
+  badge.textContent = total > 99 ? "99+" : String(total);
+  badge.hidden = total === 0;
+}
+
+async function refreshEmailActionsBadge() {
+  const data = await api("/api/email/actions?limit=1");
+  updateEmailActionsBadge(data.pending_count);
+}
+
+async function loadEmailActions() {
+  const loadVersion = ++emailActionsLoadVersion;
+  const container = $("#mail-actions");
+  const data = await api(`/api/email/actions?include_resolved=${emailActionsShowResolved ? "true" : "false"}`);
+  if (loadVersion !== emailActionsLoadVersion || currentView !== "mail-actions") return;
+  updateEmailActionsBadge(data.pending_count);
+
+  const intro = element("div", null, "section-intro mail-actions-header");
+  const titleWrap = element("div");
+  const headingRow = element("div", null, "title-with-pill");
+  headingRow.append(
+    element("h2", "事务邮件"),
+    element("span", `待处理 ${numberFormat.format(data.pending_count || 0)} 封`, "count-chip"),
+  );
+  titleWrap.append(
+    headingRow,
+    element("p", "A 类事务、账单、安全与真人来信独立汇总于此，不与每日资讯混排。", "panel-subtitle"),
+  );
+  intro.append(titleWrap);
+  if ((data.resolved_count || 0) > 0 || emailActionsShowResolved) {
+    const toggleBtn = createButton(
+      emailActionsShowResolved ? "仅看未处理" : `显示已处理 (${numberFormat.format(data.resolved_count || 0)})`,
+      "ghost-pill",
+    );
+    toggleBtn.addEventListener("click", () => {
+      emailActionsShowResolved = !emailActionsShowResolved;
+      loadEmailActions().catch(error => status(error.message));
+    });
+    intro.append(toggleBtn);
+  }
+
+  const items = data.items || [];
+  if (!items.length) {
+    const empty = element("div", null, "panel");
+    empty.append(element("p", emailActionsShowResolved ? "暂无 A 类事务邮件记录。" : "暂无待处理的 A 类事务邮件。", "report-empty"));
+    container.replaceChildren(intro, empty);
+    return;
+  }
+
+  const list = element("div", null, "mail-actions-list");
+  for (const item of items) {
+    const ev = reportEvent(item);
+    const card = renderEvent(ev, proxyImages(ev.images), {});
+    const isResolved = Boolean(ev.email_meta?.resolved);
+    if (isResolved) card.classList.add("is-resolved");
+    const resolveBtn = createButton(isResolved ? "恢复待处理" : "✓ 标记已处理", "mail-action-resolve-btn");
+    resolveBtn.addEventListener("click", async () => {
+      resolveBtn.disabled = true;
+      try {
+        await api(`/api/email/actions/${encodeURIComponent(ev.memory_id)}/resolve`, "POST", {resolved: !isResolved});
+        status(isResolved ? "已恢复为待处理。" : "已标记为已处理。");
+        await loadEmailActions();
+      } catch (error) {
+        status(error.message);
+        resolveBtn.disabled = false;
+      }
+    });
+    const actionsRow = card.querySelector(".event-actions");
+    if (actionsRow) actionsRow.append(resolveBtn);
+    else card.append(resolveBtn);
+    list.append(card);
+  }
+  container.replaceChildren(intro, list);
+}
+
 let currentView = "reports";
 async function show(view) {
   currentView = view;
@@ -2204,11 +2310,11 @@ async function show(view) {
     const active = tab.dataset.view === view;
     tab.setAttribute("aria-pressed", String(active));
   }
-  for (const panelId of ["reports", "memory", "sources"]) {
+  for (const panelId of ["reports", "mail-actions", "memory", "sources"]) {
     $("#" + panelId).hidden = panelId !== view;
   }
   $("#active-edition-badge").hidden = view !== "reports" || !latestReports.length;
-  await {reports, memory, sources: loadSources}[view]();
+  await {reports, "mail-actions": loadEmailActions, memory, sources: loadSources}[view]();
 }
 
 async function load() {
@@ -2219,6 +2325,7 @@ async function load() {
     $("#desktop-nav").hidden = false;
     $("#logout").hidden = tailnetAuth;
     status("");
+    refreshEmailActionsBadge().catch(() => {});
   } catch (error) {
     clearReports();
     selectedNote = undefined;

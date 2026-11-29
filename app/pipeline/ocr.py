@@ -172,7 +172,7 @@ class OCR:
         return _combined_text(ocr_text, vision_text)
 
     def analyze_image(self, content: bytes, *, sticker: bool = False, supplied: str = "",
-                      allow_vision: bool = True) -> tuple[str, str, float]:
+                      allow_vision: bool = True, minimum_dimension: int = 150) -> tuple[str, str, float]:
         if sticker:
             return "", "", 0.0
         can_describe = allow_vision and self.vision_available
@@ -184,7 +184,7 @@ class OCR:
             return ocr_text, vision_text, confidence
         try:
             with Image.open(io.BytesIO(content)) as source:
-                if (source.format == "GIF" or min(source.size) < 150
+                if (source.format == "GIF" or min(source.size) < minimum_dimension
                         or getattr(source, "is_animated", False)):
                     return "", "", 0.0
                 if source.width * source.height > 48_000_000:

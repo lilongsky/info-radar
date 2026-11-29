@@ -56,7 +56,8 @@ class SyncHeartbeat(BaseModel):
 class ImageRef(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    ref: str = Field(min_length=1, max_length=20_000_000)
+    # Allow 20 MB of base64 plus the longest supported data-URL prefix.
+    ref: str = Field(min_length=1, max_length=20_000_023)
     is_sticker: bool = False
     ocr_text: str = Field(default="", max_length=30_000)
 

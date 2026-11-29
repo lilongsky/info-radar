@@ -23,6 +23,7 @@
       </div>
       <nav class="primary-nav desktop-nav" id="desktop-nav" aria-label="主导航" hidden>
         <button type="button" data-view="reports" aria-pressed="true">日报</button>
+        <button type="button" data-view="mail-actions" aria-pressed="false">事务邮件 <span id="mail-actions-nav-badge" class="nav-count-badge" hidden></span></button>
         <button type="button" data-view="memory" aria-pressed="false">记忆</button>
         <button type="button" data-view="sources" aria-pressed="false">采集与设置</button>
       </nav>
@@ -55,6 +56,7 @@
 
     <div id="content" hidden>
       <section id="reports" aria-label="日报"></section>
+      <section id="mail-actions" hidden aria-label="事务邮件"></section>
 
       <section id="memory" hidden>
         <div class="section-intro">
@@ -198,6 +200,10 @@
         <button type="button" data-view="reports" aria-pressed="true">
           <span class="tab-glyph" aria-hidden="true">◎</span>
           <span>日报</span>
+        </button>
+        <button type="button" data-view="mail-actions" aria-pressed="false">
+          <span class="tab-glyph" aria-hidden="true">✉</span>
+          <span>事务邮件</span>
         </button>
         <button type="button" data-view="memory" aria-pressed="false">
           <span class="tab-glyph" aria-hidden="true">✦</span>

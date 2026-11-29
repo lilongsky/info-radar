@@ -617,6 +617,8 @@ def consolidate_events(
         for candidate in candidates
     ]
 
+    is_email_a = [json_value(cand.meta.get("email"), {}).get("category") == "A" for cand in candidates]
+
     def conflicting_mp_push(left_keys: set[str], right_keys: set[str]) -> bool:
         pushes: dict[tuple[str, str], set[str]] = defaultdict(set)
         for key in left_keys | right_keys:
@@ -627,6 +629,8 @@ def consolidate_events(
         return any(len(indexes) > 1 for indexes in pushes.values())
 
     def compatible(left: int, right: int) -> bool:
+        if is_email_a[left] or is_email_a[right]:
+            return False
         if not item_sets[left].isdisjoint(item_sets[right]):
             return False
         left_keys, right_keys = mp_keys[left], mp_keys[right]

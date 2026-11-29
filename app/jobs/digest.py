@@ -24,6 +24,7 @@ from ..pipeline.analyze import Analyzer, _local_analyze
 from ..pipeline.chat_distill import (build_map_batches, map_chat_batches, reduce_chat_topics,
                                      screen_wechat_mp_groups, select_vision_rows)
 from ..pipeline.consolidate import consolidate_events
+from ..pipeline.email_triage import triage_and_evaluate_emails
 from ..pipeline.image_reader import image_budget_for_item, inline_image_refs
 from ..pipeline.ocr import COVER_VISION_PROMPT, OCR, OCRUnavailable, VISION_PROMPT, describe_image_vision
 from ..pipeline.sanitize import (CHAT_GROUP_SOURCES, SHORTCUT_UNAVAILABLE, STAT_KEYS, clean_lines,
@@ -38,6 +39,7 @@ from ..vector_store import VectorStore
 log = logging.getLogger(__name__)
 SOURCE_FIELDS = ("source", "channel_id", "channel_name", "author", "timestamp")
 CHAT_RETRY_STATE = "digest_chat_retry_ids"
+EMAIL_RETRY_STATE = "digest_email_retry_ids"
 UNBLOCKED = """NOT EXISTS (
     SELECT 1 FROM channel_blacklist b WHERE b.source=r.source AND b.channel_id=r.channel_id
 )"""
@@ -221,6 +223,7 @@ def hydrate_report_event(event: dict, items: list[dict], *, has_full_content: bo
         "vote": event.get("vote"),
         "note": event.get("note"),
         "meta": meta,
+        "email_meta": json_value(meta.get("email"), {}) or None,
         "source_summary": _source_summary(event, sources, source, meta),
         "classification": meta.get("classification", event.get("classification")),
     }
@@ -240,6 +243,8 @@ def _report_markdown(date: str, headline: str, overview: dict, grouped_events: d
     parts.extend([f"- {point}" for point in overview["highlights"]] or ["暂无新条目。"])
     if note := overview.get("chat_digest_note"):
         parts.extend(["", note])
+    if email_note := overview.get("email_digest_note"):
+        parts.extend(["", email_note])
     parts.extend(["", "## 分来源摘要", ""])
     for source in overview["by_source"]:
         parts.extend([f"### {source['label']}（{source['count']} 条）", "", source["summary"], ""])
@@ -257,6 +262,28 @@ def _report_markdown(date: str, headline: str, overview: dict, grouped_events: d
             if event["key_points"]:
                 parts.extend(f"- {point}" for point in event["key_points"])
                 parts.append("")
+    return "\n".join(parts)
+
+
+def _email_actions_markdown(date: str, headline: str, events: list[dict]) -> str:
+    parts = [f"# {date} {headline} · 事务邮件清单", "", f"共 {len(events)} 封 A 类事务邮件。", ""]
+    for event in events:
+        email_meta = event.get("email_meta") or json_value(event.get("meta"), {}).get("email") or {}
+        urgency = email_meta.get("urgency") or "normal"
+        tag = "需处理" if email_meta.get("action_required") or urgency == "urgent" else "事务通知"
+        parts.extend([f"## [{tag}] {event['title']}", ""])
+        meta_bits = [part for part in (event.get("channel_name"), event.get("author"), event.get("timestamp")) if part]
+        if meta_bits:
+            parts.extend([f"- 来源：{' · '.join(meta_bits)}", ""])
+        deadline = email_meta.get("deadline") or ""
+        hint = email_meta.get("action_hint") or ""
+        if deadline or hint:
+            prefix = f"事务提示（截止：{deadline}）" if deadline else "事务提示"
+            parts.extend([f"> {prefix}：{hint}" if hint else f"> {prefix}", ""])
+        parts.extend([event["summary"], ""])
+        if event["key_points"]:
+            parts.extend(f"- {point}" for point in event["key_points"])
+            parts.append("")
     return "\n".join(parts)
 
 
@@ -389,6 +416,7 @@ def backfill_pending_vision(settings: Settings, db: Database, pending: list[dict
     except ValueError:
         limit = 32
     candidates: dict[str, bool] = {}
+    email_media: set[str] = set()
     selected = []
     for row in pending:
         extra = json_value(row.get("extra_json"), {})
@@ -402,6 +430,8 @@ def backfill_pending_vision(settings: Settings, db: Database, pending: list[dict
         budget = image_budget_for_item(settings, item, _text(extra.get("title")))
         if inline := dict(islice(inline_image_refs(media).items(), budget)):
             selected.append((row, "", inline))
+            if row["source"] == "email":
+                email_media.update(inline)
             for media_id in inline:
                 candidates.setdefault(media_id, False)
 
@@ -426,7 +456,8 @@ def backfill_pending_vision(settings: Settings, db: Database, pending: list[dict
         except (OSError, ValueError):
             continue
         try:
-            text, cached_vision, confidence = ocr.analyze_image(data, allow_vision=False)
+            ocr_options = {"minimum_dimension": 40} if media_id in email_media else {}
+            text, cached_vision, confidence = ocr.analyze_image(data, allow_vision=False, **ocr_options)
         except (OCRUnavailable, ValueError):
             if not is_cover and media_id not in required:
                 continue
@@ -530,6 +561,13 @@ def _remember_chat_retries(db: Database, item_ids: list[str], sources: list[str]
             )
         )
         """, (CHAT_RETRY_STATE, json.dumps(item_ids), json.dumps(sources)))
+
+
+def _remember_email_retries(db: Database, item_ids: list[str]) -> None:
+    db.execute("""
+        INSERT INTO job_state(name,value) VALUES (?,?)
+        ON CONFLICT(name) DO UPDATE SET value=excluded.value
+        """, (EMAIL_RETRY_STATE, json.dumps(list(dict.fromkeys(item_ids)))))
 
 
 def backfill_shortcut_urls(settings: Settings, db: Database, selected: list[dict]) -> None:
@@ -655,16 +693,17 @@ def _prepare_wechat_mp(db: Database, pending: list[dict], since: str) -> tuple[l
 
 
 def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, reference: str,
-                     moment: datetime, reanalyze_recent: bool) -> tuple[list[str], str]:
+                     moment: datetime, reanalyze_recent: bool) -> tuple[list[str], str, str]:
     cutoff = (moment - timedelta(hours=36)).isoformat(timespec="seconds")
     until = moment.isoformat(timespec="seconds")
     mp_full = not reanalyze_recent and bool(settings.get("MAGPIE_API_KEY").strip())
+    email_full = mp_full and settings.flag("EMAIL_TRIAGE_ENABLED", True)
     chat_enabled = mp_full and settings.flag("CHAT_DISTILL_ENABLED", True)
     tg_enabled = mp_full and settings.flag("TG_DISTILL_ENABLED", True)
     chat_sources = sorted(CHAT_GROUP_SOURCES) if chat_enabled else []
     if tg_enabled:
         chat_sources.append("tg_group")
-    excluded = (["wechat_mp"] if mp_full else []) + chat_sources
+    excluded = (["wechat_mp"] if mp_full else []) + (["email"] if email_full else []) + chat_sources
     sampled = _sampled_pending(db, cutoff, until, reanalyze_recent, excluded)
     highlighted = _highlighted_pending(db, cutoff, until, reanalyze_recent)
     highlighted_ids = {row["memory_id"] for row in highlighted}
@@ -675,7 +714,7 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
         selected = list({row["memory_id"]: row for row in chain(highlighted, sampled)}.values())
         backfill_pending_vision(settings, db, selected)
         recent = list(_recent_analysis_groups(db, selected))
-        return _reanalyze_groups(db, analyzer, reference, recent), ""
+        return _reanalyze_groups(db, analyzer, reference, recent), "", ""
 
     mp_pending = [
         row for row in (
@@ -703,12 +742,23 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
     mapped = map_chat_batches(analyzer, build_map_batches(chat_pending, settings), reference) if chat_pending else None
     chat_vision = select_vision_rows(chat_pending, mapped.topics) if mapped else []
 
+    email_pending = []
+    if email_full:
+        previous_email = db.rows("SELECT value FROM job_state WHERE name=?", (EMAIL_RETRY_STATE,))
+        email_retry_ids = previous_email[0]["value"] if previous_email else "[]"
+        email_pending = [
+            row for row in _full_pending(db, cutoff, until, ["email"], retry_ids=email_retry_ids)
+            if row["memory_id"] not in highlighted_ids
+        ]
+        if email_pending or previous_email:
+            _remember_email_retries(db, [row["memory_id"] for row in email_pending])
+
     regular = list({
         row["memory_id"]: row
         for row in chain(highlighted, (row for row in sampled if row["source"] != "wechat_mp"))
     }.values())
     vision = {row["memory_id"]: row for row in chain(
-        chat_vision, regular,
+        chat_vision, regular, email_pending,
         chain.from_iterable(mp_groups), chain.from_iterable(upgrade.evidence for upgrade in upgrades)
     )}
     backfill_pending_vision(settings, db, list(vision.values()))
@@ -743,8 +793,27 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
             update_entities(db, result.entities, result.summary, event_id=upgrade.event_id)
         updated_ids.append(upgrade.event_id)
 
+    email_note = ""
+    if email_pending:
+        email_result = triage_and_evaluate_emails(settings, analyzer, email_pending, reference, db=db)
+        email_note = email_result.digest_note
+        by_disposition: dict[str, list[str]] = {}
+        with db.transaction():
+            for judgment in email_result.judgments:
+                if judgment.keep and judgment.analysis is not None:
+                    result = judgment.analysis
+                    event_id = db.add_event(
+                        result.title, result.summary, result.score, [judgment.row],
+                        key_points=result.key_points, meta={"email": judgment.meta},
+                    )
+                    update_entities(db, result.entities, result.summary, event_id=event_id)
+                by_disposition.setdefault(judgment.disposition, []).append(judgment.row["memory_id"])
+            for disposition, item_ids in by_disposition.items():
+                db.mark_reviewed(item_ids, disposition)
+            _remember_email_retries(db, email_result.retry_ids)
+
     if mapped is None:
-        return updated_ids, ""
+        return updated_ids, "", email_note
     events, chat_note = reduce_chat_topics(analyzer, mapped.topics, reference,
                                            scanned_channels=len(mapped.scanned_channels),
                                            telegram_channels=sum(source == "tg_group" for source, _ in mapped.scanned_channels),
@@ -778,7 +847,7 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
         db.mark_reviewed(event_item_ids, "event")
         db.mark_reviewed(mapped.reviewed_ids - event_item_ids, "filtered")
         _remember_chat_retries(db, [item_id for item_id in chat_by_id if item_id not in mapped.reviewed_ids], chat_sources)
-    return updated_ids, chat_note
+    return updated_ids, chat_note, email_note
 
 
 def run(settings: Settings, edition: str | None = None, reanalyze_recent: bool = False) -> dict:
@@ -800,7 +869,9 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
     notes = MarkdownStore(settings.memory, db)
     analyzer = Analyzer(settings, MemoryRetriever(settings, db, notes))
     reference = constitution(settings)
-    updated_ids, chat_note = _analyze_pending(settings, db, analyzer, reference, moment_utc, reanalyze_recent)
+    updated_ids, chat_note, email_note = _analyze_pending(
+        settings, db, analyzer, reference, moment_utc, reanalyze_recent,
+    )
 
     cutoff = (moment_utc - timedelta(hours=15)).isoformat(timespec="seconds")
     window = (cutoff, now(), json.dumps(updated_ids))
@@ -825,14 +896,17 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
             ) AS is_highlighted
             FROM events e WHERE e.status='active' AND (
                 e.created_at BETWEEN ? AND ? OR e.memory_id IN (SELECT value FROM json_each(?))
-            )
+            ) AND coalesce(
+                json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.category'),
+                ''
+            ) != 'A'
         ), ranked AS (
             SELECT *, row_number() OVER (
                 PARTITION BY primary_source ORDER BY is_highlighted DESC,score DESC,created_at DESC,memory_id
             ) AS source_rank FROM candidates
         )
         SELECT * FROM ranked WHERE is_highlighted=1 OR source_rank<=CASE
-            WHEN primary_source IN ('qq_group','wechat_group','wechat_mp','tg_group') THEN 15 ELSE 12 END
+            WHEN primary_source IN ('qq_group','wechat_group','wechat_mp','tg_group','email') THEN 15 ELSE 12 END
         ORDER BY is_highlighted DESC,score DESC,created_at DESC,memory_id
         """, window)
     items = db.event_items([event["memory_id"] for event in candidates], full=False)
@@ -847,10 +921,25 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
     selected_regular = sorted(regular_events, key=lambda event: ranks[event["memory_id"]])[:max_events]
     selected_ids = {event["memory_id"] for event in selected_regular}
     reports = highlighted_events + [event for event in regular_events if event["memory_id"] in selected_ids]
+
+    email_action_rows = db.rows("""
+        SELECT e.* FROM events e WHERE e.status='active' AND (
+            e.created_at BETWEEN ? AND ? OR e.memory_id IN (SELECT value FROM json_each(?))
+        ) AND json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.category') = 'A'
+        ORDER BY
+            CASE json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.urgency')
+                WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END ASC,
+            coalesce(json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.action_required'), 0) DESC,
+            e.score DESC, e.created_at DESC, e.memory_id
+        """, window)
+    new_email_actions = len(email_action_rows)
+
     grouped_events = group_report_events(reports)
     overview = analyzer.summarize_report(grouped_events, reference)
     if chat_note:
         overview["chat_digest_note"] = chat_note
+    if email_note:
+        overview["email_digest_note"] = email_note
     date = str(moment.date())
     headline = "早报" if edition == "am" else "晚报"
     report_id = stable_id("report", date, edition)
@@ -865,9 +954,21 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
             """, (report_id, date, edition, stamp, json.dumps(contents, ensure_ascii=False)))
     atomic_text(settings.data / "reports" / f"{date}_{edition}.md",
                 _report_markdown(date, headline, overview, grouped_events))
-    if not exists and reports:
+    if email_action_rows:
+        action_items = db.event_items([event["memory_id"] for event in email_action_rows], full=False)
+        hydrated_actions = [hydrate_report_event(event, action_items.get(event["memory_id"], []))
+                            for event in email_action_rows]
+        atomic_text(settings.data / "reports" / f"{date}_{edition}_email_actions.md",
+                    _email_actions_markdown(date, headline, hydrated_actions))
+    if not exists and (reports or new_email_actions):
         try:
-            notify(settings, db, f"信息雷达{headline}", f"已整理 {len(reports)} 条信息。")
+            if reports and new_email_actions:
+                notify(settings, db, f"信息雷达{headline}",
+                       f"已整理 {len(reports)} 条日报资讯，另有 {new_email_actions} 封事务邮件待查看。")
+            elif reports:
+                notify(settings, db, f"信息雷达{headline}", f"已整理 {len(reports)} 条信息。")
+            else:
+                notify(settings, db, "信息雷达 · 事务邮件", f"发现 {new_email_actions} 封需关注的事务邮件。")
         except Exception as error:
             log.warning("Report notification failed (%s)", type(error).__name__)
     if edition == "pm":
@@ -890,7 +991,10 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
             vectors.index_changed_memory(db, notes)
         except Exception as error:
             log.warning("Event vector indexing deferred (%s)", type(error).__name__)
-    return {"report_id": report_id, "events": len(reports)}
+    result = {"report_id": report_id, "events": len(reports)}
+    if new_email_actions:
+        result["email_actions"] = new_email_actions
+    return result
 
 
 def main() -> None:
