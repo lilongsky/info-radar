@@ -1453,7 +1453,6 @@ let allMemoryNotes = [];
 let memoryNotesExpanded = false;
 let editorTarget = null;
 let saveSeq = 0;
-let saveQueue = Promise.resolve();
 // 会话代次：主动退出或登录过期时递增。队列里尚未发出的保存若属于旧会话，就不再自动发送，
 // 避免重新登录后用旧内容覆盖在别处保存的新稿；登录过期时这些正文转为草稿，由用户决定是否再存。
 let sessionEpoch = 0;
@@ -1477,11 +1476,21 @@ const constitutionRow = $("#constitution-row");
 
 const docKey = target => (target.kind === "constitution" ? "constitution" : `note:${target.id}`);
 
+/* 服务端保存笔记时会去掉正文首尾空白（宪法原样保存）；判断是否有未保存修改时按同样规则比较，
+   避免末尾换行之类的差异被当成「未保存」。 */
+function sameText(target, a, b) {
+  if (a == null || b == null) return a === b;
+  return target.kind === "note" ? a.trim() === b.trim() : a === b;
+}
+
 function docState(target) {
   const key = docKey(target);
   if (!docs.has(key)) {
     docs.set(key, {
       target, confirmed: null, revision: 0, readSeq: 0, appliedRead: 0, appliedMeta: 0,
+      // 每份文档各自一条串行保存队列：同一文档按提交顺序写入，不同文档互不阻塞；
+      // 主动退出会整体替换文档状态，旧会话卡住的应答也就挡不住新会话。
+      queue: Promise.resolve(),
       pending: null, draft: null, failed: false,
       meta: target.kind === "constitution" ? constitutionMeta : null,
     });
@@ -1503,7 +1512,7 @@ function editorBaseline() {
 }
 
 function editorIsDirty() {
-  return Boolean(editorTarget) && noteText.value !== editorBaseline();
+  return Boolean(editorTarget) && !sameText(editorTarget, noteText.value, editorBaseline());
 }
 
 function hasUnsavedMemory() {
@@ -1647,7 +1656,7 @@ async function readDocument(target) {
     const editorWasClean = isEditing(target) && !editorIsDirty();
     doc.confirmed = typeof data.text === "string" ? data.text : "";
     doc.appliedRead = readId;
-    if (editorWasClean && noteText.value !== doc.confirmed) {
+    if (editorWasClean && !sameText(target, noteText.value, doc.confirmed)) {
       noteText.value = doc.confirmed;
       syncEditorState();
     }
@@ -1661,7 +1670,7 @@ function refreshEditorFrom(target) {
   if (!isEditing(target) || editorIsDirty()) return;
   const doc = docState(target);
   if (doc.pending || doc.confirmed === null) return;
-  if (noteText.value !== doc.confirmed) noteText.value = doc.confirmed;
+  if (!sameText(target, noteText.value, doc.confirmed)) noteText.value = doc.confirmed;
   syncEditorState();
 }
 
@@ -1910,8 +1919,8 @@ function saveDocument(target, text) {
   doc.revision += 1;
   const isLatest = () => doc.pending?.seq === seq;
   const attached = () => docs.get(key) === doc; // 主动退出会清空文档状态
-  // 串行执行，保证服务端按提交顺序收到、页面按提交顺序处理响应。
-  saveQueue = saveQueue.then(async () => {
+  // 同一文档串行执行，保证服务端按提交顺序收到、页面按提交顺序处理响应。
+  doc.queue = doc.queue.then(async () => {
     if (epoch !== sessionEpoch) {
       // 会话在发送前就结束了：不再发送。登录过期时把正文留作草稿；主动退出时本地状态已清空。
       if (attached() && isLatest()) {
@@ -1924,7 +1933,7 @@ function saveDocument(target, text) {
           // 不在编辑器里：保留这份未发出的正文，直到用户保存了更新的版本或明确放弃。
           // （用户若之后提交了更新的版本，这里就不是最新一次，不会走到这里。）
           if (doc.draft == null) doc.draft = text;
-          if (doc.draft === doc.confirmed) {
+          if (sameText(target, doc.draft, doc.confirmed)) {
             doc.draft = null; // 与服务端已确认的正文相同，没有需要再保存的内容
           } else {
             doc.failed = true;
@@ -1936,17 +1945,19 @@ function saveDocument(target, text) {
       return;
     }
     try {
+      let saved = text;
       if (target.kind === "constitution") {
         await api("/api/constitution", "PUT", {text});
       } else {
-        await api("/api/memory/notes/" + encodeURIComponent(target.id), "PUT", {text});
+        const result = await api("/api/memory/notes/" + encodeURIComponent(target.id), "PUT", {text});
+        if (typeof result?.text === "string") saved = result.text; // 以服务端实际保存的正文为准
       }
       if (!attached()) return;
-      doc.confirmed = text;
+      doc.confirmed = saved;
       doc.revision += 1;
       if (!isLatest()) return; // 之后还有更新的版本在排队，由它来收尾；较早的应答不碰草稿
       doc.pending = null;
-      if (doc.draft === text) doc.draft = null;
+      if (doc.draft != null && sameText(target, doc.draft, saved)) doc.draft = null;
       updateDraftIndicators();
       if (isEditing(target)) syncEditorState("已保存");
       if (!signedIn()) return; // 在登录页上：数据照常记录，但不弹提示

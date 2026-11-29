@@ -132,3 +132,43 @@ def test_save_status_is_honest_about_newer_edits(constitution, radar, newer):
         assert app.toast.text_content() != "兴趣宪法已保存"  # transient toast: check now, not eventually
         if newer == "still_in_editor":
             app.assert_document(editor="第一句。第二句。", state="未保存")
+
+
+# ---------------------------------------------------------------- PR #1 round 9
+
+@pytest.mark.parametrize("when", ["same_session", "after_relogin"])
+def test_a_stuck_save_of_one_document_does_not_block_another(app, radar, when):
+    app.open_memory()
+    app.open_constitution()
+    stuck = app.hold("/api/constitution", "PUT", served=True)
+    app.editor.fill("宪法新稿")
+    app.save()
+    stuck.wait(1)  # written on the server, reply never arrives
+    if when == "after_relogin":
+        app.nav("sources")
+        app.page.locator("#logout").click()
+        expect(app.page.locator("#token")).to_be_visible()
+        app.login()
+        app.open_memory()
+    note_puts = []
+    app.page.on("request", lambda r: note_puts.append(r) if r.method == "PUT" and "/api/memory/notes/" in r.url else None)
+    app.open_note(seed.NOTE_A)
+    app.append("+另一篇")
+    app.save()
+    app.assert_document(state="已保存",
+                        backend=(lambda: radar.note(seed.NOTE_A), seed.NOTE_TEXT[seed.NOTE_A] + "+另一篇"))
+    assert len(note_puts) == 1
+    assert radar.constitution() == "宪法新稿"
+
+
+def test_whitespace_the_server_trims_is_not_an_unsaved_change(app, radar):
+    app.open_memory()
+    app.open_note(seed.NOTE_A)
+    app.editor.fill("末尾有换行\n")
+    app.save()
+    app.assert_document(state="已保存", backend=(lambda: radar.note(seed.NOTE_A), "末尾有换行"))
+    app.page.keyboard.press("Control+End")
+    app.page.keyboard.press("Backspace")  # now identical to the backend
+    app.assert_document(editor="末尾有换行", state="")  # clean: no unsaved change
+    app.open_note(seed.NOTE_B)
+    assert not app.dialogs, "nothing differs from the backend, so leaving must not ask to discard"
