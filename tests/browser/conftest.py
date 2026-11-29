@@ -129,16 +129,17 @@ class Gate:
 
     served=False: the request waits *before* reaching the server.
     served=True:  the server handles it immediately, only the response is delayed.
+    limit:        hold only the first ``limit`` matching requests; later ones pass through.
     """
 
-    def __init__(self, page: Page, pattern: str, method: str, served: bool):
-        self.page, self.pattern, self.method, self.served = page, pattern, method, served
+    def __init__(self, page: Page, pattern: str, method: str, served: bool, limit: int | None = None):
+        self.page, self.pattern, self.method, self.served, self.limit = page, pattern, method, served, limit
         self.held: list[Held] = []
         self.seen = 0
         page.route(pattern, self._handle)
 
     def _handle(self, route: Route):
-        if route.request.method != self.method:
+        if route.request.method != self.method or (self.limit is not None and self.seen >= self.limit):
             route.fallback()
             return
         response = route.fetch() if self.served else None
@@ -266,8 +267,8 @@ class App:
     def expire_session(self):
         self.context.clear_cookies()
 
-    def hold(self, path: str, method: str, *, served: bool = False) -> Gate:
-        return Gate(self.page, f"**{path}", method, served)
+    def hold(self, path: str, method: str, *, served: bool = False, limit: int | None = None) -> Gate:
+        return Gate(self.page, f"**{path}", method, served, limit)
 
     def settle(self, ms: int = 400):
         """Give the page time to do something it must NOT do (negative assertions only)."""

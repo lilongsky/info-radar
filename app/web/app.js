@@ -1390,13 +1390,24 @@ function renderActiveReport(focusTarget) {
   updateScrollState();
 }
 
-let reportsRequestVersion = 0;
+let reportsRequestVersion = 0; // clearReports 也会递增，用于丢弃进行中的成功结果
+let reportsCallSeq = 0; // 只在发起新的日报请求时递增，用于判断失败是否已被更新的请求取代
 async function reports() {
   const version = ++reportsRequestVersion;
-  const data = await api("/api/reports/latest");
+  const call = ++reportsCallSeq;
+  let data;
+  try {
+    data = await api("/api/reports/latest");
+  } catch (error) {
+    // 已有更新的日报请求时，较早的失败不再生效；登录失效等其他情况照常抛出。
+    if (call !== reportsCallSeq) return;
+    throw error;
+  }
   if (version !== reportsRequestVersion) return;
   latestReports = data;
   renderActiveReport();
+  // 4. 日报成功渲染后，之前的加载失败提示已不再成立。
+  if ($("#status .status-text")?.textContent?.startsWith("日报加载失败")) status("");
 }
 
 function clearReports() {
@@ -1469,7 +1480,7 @@ function docState(target) {
   const key = docKey(target);
   if (!docs.has(key)) {
     docs.set(key, {
-      target, confirmed: null, revision: 0, readSeq: 0, appliedRead: 0, appliedMeta: 0,
+      target, confirmed: null, revision: 0, readSeq: 0, appliedRead: 0, appliedMeta: 0, openedEpoch: -1,
       pending: null, draft: null, failed: false,
       meta: target.kind === "constitution" ? constitutionMeta : null,
     });
@@ -1620,6 +1631,8 @@ async function readDocument(target) {
   const data = target.kind === "constitution"
     ? await api("/api/constitution")
     : await api("/api/memory/notes/" + encodeURIComponent(target.id));
+  // 主动退出会替换全部文档状态：退出前发出的读取不属于当前文档实例，结果一律丢弃。
+  if (docs.get(docKey(target)) !== doc) return docState(target);
   // 笔记信息只取最新发起的那次读取（我们不写它，所以只需按读取顺序判断）；
   // 正文还要额外让位于读取发起后的写入，见下方 fresh。
   if (target.kind === "note" && readId > doc.appliedMeta) {
@@ -1655,6 +1668,7 @@ function openEditor(target, {auto = false} = {}) {
   if (!signedIn()) return false; // 登录页上不打开，草稿留在文档状态里
   const doc = docState(target);
   editorTarget = target;
+  doc.openedEpoch = sessionEpoch; // 用户已在本会话里接手这份文档
   renderEditorHeader();
   // 保存失败留下的草稿优先，其次是进行中的保存，最后是已确认正文。
   noteText.value = doc.draft ?? (doc.pending ? doc.pending.text : (doc.confirmed ?? ""));
@@ -1902,7 +1916,9 @@ function saveDocument(target, text) {
       // 会话在发送前就结束了：不再发送。登录过期时把正文留作草稿；主动退出时本地状态已清空。
       if (attached() && isLatest()) {
         doc.pending = null;
-        if (doc.draft == null) doc.draft = text;
+        // 用户若已在新会话里打开过这份文档（取回草稿继续写、或主动放弃），以他的操作为准，
+        // 旧队列不再替他生成草稿。
+        if (doc.draft == null && doc.openedEpoch !== sessionEpoch) doc.draft = text;
         // 队列到此收尾：草稿若与服务端已确认的正文相同，就没有什么需要再保存的了。
         if (doc.draft === doc.confirmed) doc.draft = null;
         else doc.failed = true;

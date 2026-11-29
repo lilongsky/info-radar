@@ -175,3 +175,54 @@ def test_login_page_leaves_drafts_alone(app, radar, trigger):
     else:
         app.open_memory()
     app.assert_document(editor=expected, backend=(radar.constitution, seed.CONSTITUTION_TEXT))
+
+
+# ---------------------------------------------------------------- PR #1 round 7
+
+def test_an_old_queue_does_not_revive_a_version_the_user_moved_past(app, radar):
+    """v1 saving (reply late), v2 queued, user writes v3; the session expires. After re-login the
+    user takes the v3 draft back and saves it. The old queue winding down must not resurrect v2."""
+    app.open_memory()
+    app.open_constitution()
+    puts = app.hold("/api/constitution", "PUT", served=True, limit=1)
+    app.editor.fill("第一版")
+    app.save()
+    puts.wait(1)
+    app.editor.fill("第二版")
+    app.save()  # queued
+    app.editor.fill("第三版")
+    expire_via_refresh(app)
+    app.login()
+    expect(app.toast_action).to_have_text("返回编辑")
+    app.toast_action.click()
+    app.assert_document(editor="第三版", state="未保存")
+    puts.release(0)  # v1's reply arrives; v2 is dropped
+    app.settle()
+    app.save()
+    app.assert_document(editor="第三版", state="已保存", backend=(radar.constitution, "第三版"))
+    app.nav("reports")
+    app.open_memory()
+    expect(app.page.locator("#constitution-row")).to_have_attribute("data-draft", "false")
+    app.assert_document(editor="第三版", state="", backend=(radar.constitution, "第三版"))
+
+
+def test_a_read_sent_before_logout_never_touches_the_new_session(app, radar):
+    app.open_memory()
+    app.open_constitution()
+    reads = app.hold("/api/constitution", "GET", served=True, limit=1)
+    app.refresh_memory()
+    reads.wait(1)  # holds the pre-logout text
+    app.nav("sources")
+    app.page.locator("#logout").click()
+    expect(app.page.locator("#token")).to_be_visible()
+    app.login()
+    app.open_memory()
+    app.editor.fill("新稿")
+    app.save()
+    app.assert_document(state="已保存", backend=(radar.constitution, "新稿"))
+    reads.release(0)  # the pre-logout read finally lands
+    app.settle()
+    app.assert_document(editor="新稿", state="已保存")
+    app.append("+续写")
+    app.save()
+    app.assert_document(state="已保存", backend=(radar.constitution, "新稿+续写"))

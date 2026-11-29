@@ -88,3 +88,37 @@ def test_phone_swipe_reveals_then_hides_the_block_button(open_app):
     app.page.mouse.click(20, 400)
     expect(item).not_to_have_class("watermark-swipe-item is-swiped")
     expect(button).to_have_attribute("tabindex", "-1")
+
+
+def failing_first_load(app):
+    reports = app.hold("/api/reports/latest", "GET")
+    app.page.reload()
+    reports.fail(0, status=503)
+    expect(app.page.locator(".report-error")).to_be_visible()
+    return reports
+
+
+def test_an_older_failed_retry_does_not_replace_loaded_reports(app):
+    reports = failing_first_load(app)
+    retry = app.page.locator(".report-error button")
+    retry.click()
+    reports.wait(2)
+    retry.click()
+    reports.wait(3)
+    reports.release(2)  # the second retry succeeds first
+    expect(app.page.locator(".event-card").first).to_be_visible()
+    reports.fail(1, status=503)  # then the first retry fails
+    app.settle()
+    expect(app.page.locator(".report-error")).to_have_count(0)
+    expect(app.page.locator(".event-card").first).to_be_visible()
+
+
+def test_reports_recovered_via_the_tab_clear_the_failure_notice(app):
+    reports = failing_first_load(app)
+    expect(app.toast).to_contain_text("日报加载失败")
+    reports.close()
+    app.nav("memory")
+    app.nav("reports")
+    expect(app.page.locator(".event-card").first).to_be_visible()
+    expect(app.toast).not_to_contain_text("日报加载失败")
+    expect(app.page.locator(".report-error")).to_have_count(0)
