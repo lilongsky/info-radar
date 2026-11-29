@@ -6,7 +6,7 @@ const isDesktop = () => desktopQuery?.matches ?? window.innerWidth >= 900;
 
 /* Toast / HUD */
 let statusTimer;
-function status(text, {persist = false, duration = 3200, actionLabel, onAction} = {}) {
+function status(text, {persist = false, duration = 3200, actionLabel, onAction, keepOnAction = false} = {}) {
   clearTimeout(statusTimer);
   const node = $("#status");
   node.replaceChildren();
@@ -16,7 +16,8 @@ function status(text, {persist = false, duration = 3200, actionLabel, onAction} 
     const action = createButton(actionLabel, "status-action");
     action.addEventListener("click", event => {
       event.stopPropagation();
-      status("");
+      // keepOnAction：操作可能被用户取消（例如放弃确认），由操作成功后自行收起提示。
+      if (!keepOnAction) status("");
       Promise.resolve(onAction()).catch(error => status(error.message));
     });
     node.append(action);
@@ -804,6 +805,9 @@ readerDialog.addEventListener("close", () => {
 
 /* Event Card Actions & Feedback */
 const feedbackState = new Map();
+// 每次提交反馈的序号：应答只在对应该条内容最新一次提交时生效。退出登录会清空 feedbackState，
+// 旧会话迟到的应答因此不会改写新会话里已保存的批注。
+let feedbackSeq = 0;
 // 每条内容当前渲染出的卡片都会登记一个刷新函数；日报重新渲染后，进行中的反馈完成时也能更新新卡片。
 const feedbackViews = new Map();
 
@@ -926,21 +930,26 @@ function renderEventFooter(event, video) {
       note: existing ? existing.note : (event.note || ""),
       pending: false,
     };
+    const seq = ++feedbackSeq;
+    const isLatest = () => feedbackState.get(event.memory_id)?.seq === seq;
     // 提交期间批注按已提交的正文显示；这期间重新渲染出的卡片因此也带着这段批注。
-    feedbackState.set(event.memory_id, {...previous, note: submittedNote, pending: true});
+    feedbackState.set(event.memory_id, {...previous, note: submittedNote, pending: true, seq});
     notifyFeedback(event.memory_id);
     try {
       await api("/api/feedback", "POST", {event_id: event.memory_id, vote: voteValue, note: submittedNote});
+      if (!isLatest()) return; // 已被更新的提交或新会话取代：不改状态、不提示
       event.vote = voteValue;
       event.note = submittedNote;
-      feedbackState.set(event.memory_id, {vote: voteValue, note: submittedNote, pending: false});
+      feedbackState.set(event.memory_id, {vote: voteValue, note: submittedNote, pending: false, seq});
       if (noteInput.value === submittedNote) noteEdited = false;
       const hasNote = Boolean(submittedNote.trim());
-      status(hasNote ? "反馈与批注已保存" : (voteValue === 1 ? "将多推荐此类内容" : "将减少此类内容"));
+      // 普通确认：不挤掉仍有效的草稿提醒。
+      notify(hasNote ? "反馈与批注已保存" : (voteValue === 1 ? "将多推荐此类内容" : "将减少此类内容"));
+      notifyFeedback(event.memory_id);
     } catch (error) {
-      feedbackState.set(event.memory_id, previous);
+      if (!isLatest()) return;
+      feedbackState.set(event.memory_id, {...previous, seq});
       status(error.message);
-    } finally {
       notifyFeedback(event.memory_id);
     }
   }
@@ -1548,7 +1557,8 @@ function docTitle(target) {
 let draftToast = null; // {message, kind: "single" | "stored", target}
 
 function showDraftToast(message, kind, target) {
-  status(message, {persist: true, actionLabel: "返回编辑", onAction: () => reopenDocument(target)});
+  // 草稿被取回编辑器后提醒会自动收起；若用户在放弃确认中取消，提醒和「返回编辑」保持不变。
+  status(message, {persist: true, keepOnAction: true, actionLabel: "返回编辑", onAction: () => reopenDocument(target)});
   draftToast = {message, kind, target};
 }
 
