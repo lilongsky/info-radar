@@ -129,6 +129,6 @@ def test_save_status_is_honest_about_newer_edits(constitution, radar, newer):
         app.assert_document(state="已保存")
     else:
         expect(app.toast).to_contain_text("已保存较早的版本")
-        expect(app.toast).not_to_have_text("兴趣宪法已保存")
+        assert app.toast.text_content() != "兴趣宪法已保存"  # transient toast: check now, not eventually
         if newer == "still_in_editor":
             app.assert_document(editor="第一句。第二句。", state="未保存")

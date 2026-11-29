@@ -135,13 +135,15 @@ class Gate:
     def __init__(self, page: Page, pattern: str, method: str, served: bool, limit: int | None = None):
         self.page, self.pattern, self.method, self.served, self.limit = page, pattern, method, served, limit
         self.held: list[Held] = []
-        self.seen = 0
+        self.claimed = 0  # requests this gate took on (slot reserved on arrival)
+        self.seen = 0     # requests actually held (and served by the server, if served=True)
         page.route(pattern, self._handle)
 
     def _handle(self, route: Route):
-        if route.request.method != self.method or (self.limit is not None and self.seen >= self.limit):
+        if route.request.method != self.method or (self.limit is not None and self.claimed >= self.limit):
             route.fallback()
             return
+        self.claimed += 1  # reserve before route.fetch(): concurrent requests must not both slip in
         response = route.fetch() if self.served else None
         self.held.append(Held(route, response))
         self.seen += 1  # counted only once the request is actually held (and served, if requested)

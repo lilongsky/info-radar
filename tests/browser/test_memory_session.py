@@ -9,6 +9,8 @@ pytestmark = pytest.mark.browser
 
 def expire_via_refresh(app):
     app.expire_session()
+    if app.is_phone and "is-editing" in (app.page.locator("#memory").get_attribute("class") or ""):
+        app.nav("memory")  # on iPhone the first re-tap pops back to the list
     app.refresh_memory()  # the refresh is answered with 401
     expect(app.page.locator("#token")).to_be_visible()
 
@@ -226,3 +228,34 @@ def test_a_read_sent_before_logout_never_touches_the_new_session(app, radar):
     app.append("+续写")
     app.save()
     app.assert_document(state="已保存", backend=(radar.constitution, "新稿+续写"))
+
+
+# ---------------------------------------------------------------- PR #1 round 8
+
+@pytest.mark.parametrize("device", ["desktop", "phone"])
+def test_viewing_a_queued_version_after_relogin_then_leaving_keeps_it(open_app, radar, device):
+    """v1 is written (reply late), v2 is queued; the session expires. After re-login the user
+    looks at v2 ("正在保存"), switches to reports, then v1's reply arrives: v2 must survive."""
+    app = open_app(device)
+    app.open_memory()
+    app.open_constitution()
+    puts = app.hold("/api/constitution", "PUT", served=True, limit=1)
+    app.editor.fill("第一版")
+    app.save()
+    puts.wait(1)
+    app.editor.fill("第二版")
+    app.save()  # queued behind 第一版
+    app.editor.blur()
+    expire_via_refresh(app)
+    app.login()
+    app.open_memory()
+    app.open_constitution()
+    app.assert_document(editor="第二版", state="正在保存")
+    app.nav("reports")  # nothing unsaved in the editor: leaves without asking
+    puts.release(0)
+    expect(app.toast).to_contain_text("草稿已保留")
+    assert not app.dialogs
+    app.toast_action.click()
+    app.assert_document(editor="第二版", state="未保存", backend=(radar.constitution, "第一版"))
+    app.save()
+    app.assert_document(state="已保存", backend=(radar.constitution, "第二版"))

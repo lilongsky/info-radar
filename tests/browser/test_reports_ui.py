@@ -122,3 +122,18 @@ def test_reports_recovered_via_the_tab_clear_the_failure_notice(app):
     expect(app.page.locator(".event-card").first).to_be_visible()
     expect(app.toast).not_to_contain_text("日报加载失败")
     expect(app.page.locator(".report-error")).to_have_count(0)
+
+
+def test_a_superseded_refresh_does_not_claim_success(app):
+    reports = failing_first_load(app)
+    app.page.locator("#reload-reports").click()  # toolbar refresh
+    reports.wait(2)
+    app.page.locator(".report-error button").click()  # then 重试
+    reports.wait(3)
+    reports.fail(2, status=503)  # the retry fails first
+    reports.fail(1, status=503)  # then the superseded refresh fails
+    app.settle()
+    # Toasts disappear on their own, so a retrying negative expectation would pass eventually: check now.
+    assert "日报已是最新" not in (app.toast.text_content() or "")
+    expect(app.page.locator(".event-card")).to_have_count(0)
+    expect(app.page.locator(".report-error")).to_be_visible()
