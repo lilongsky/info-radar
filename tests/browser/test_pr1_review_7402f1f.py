@@ -40,16 +40,24 @@ def test_old_feedback_reply_cannot_replace_the_new_sessions_saved_annotation(app
     app.login()
     expect(note).to_have_value(old_text)
     note.fill(new_text)
-    with page.expect_response(lambda res: res.url.endswith(FEEDBACK) and res.request.method == "POST") as second:
-        note.press("Enter")
-    assert second.value.ok
-    expect(card.locator(".vote-btn").first).to_be_enabled()
-    assert stored() == (1, new_text)
+    new_responses = []
+    page.on("response", lambda res: new_responses.append(res) if res.url.endswith(FEEDBACK)
+            and res.request.method == "POST" and res.request.post_data_json.get("note") == new_text else None)
+    note.press("Enter")
+    # 同一条反馈跨会话排队（8c097d5 审查要求）时，新提交要等旧请求结束才会发出；
+    # 并发实现则会先完成新提交。两种顺序都检查同样的最终结果。
+    if app.eventually(lambda: bool(new_responses), True, timeout=1.5):
+        assert new_responses[0].ok
+        assert stored() == (1, new_text)
 
     # 旧请求已完成真实服务端写入，仅延迟它的浏览器应答。
     with page.expect_request_finished(lambda req: req.method == "POST" and req.url.endswith(FEEDBACK)
                                       and req.post_data_json["note"] == old_text):
         old.release()
+    assert app.eventually(lambda: bool(new_responses), True)
+    assert new_responses[0].ok
+    expect(card.locator(".vote-btn").first).to_be_enabled()
+    assert stored() == (1, new_text)
     page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
     after_reply = note.input_value()
     with page.expect_response(lambda res: res.url.endswith(FEEDBACK) and res.request.method == "POST") as voted:

@@ -805,9 +805,13 @@ readerDialog.addEventListener("close", () => {
 
 /* Event Card Actions & Feedback */
 const feedbackState = new Map();
-// 每次提交反馈的序号：应答只在对应该条内容最新一次提交时生效。退出登录会清空 feedbackState，
-// 旧会话迟到的应答因此不会改写新会话里已保存的批注。
+// 每次提交反馈的序号（全局递增，退出登录不重置）。成功应答在没有更新的提交时生效：
+// 新会话若已提交过更新的反馈，旧应答被丢弃；若还没有，旧应答就是服务端现状的最新消息，照常采用，
+// 否则下一次只改投票会把空批注写回去。
 let feedbackSeq = 0;
+// 每条内容一条串行反馈队列，按条目存放、退出登录不清空：同一条内容跨会话也按提交顺序写入，
+// 较早的请求不会在服务端覆盖之后的批注。
+const feedbackQueues = new Map();
 // 每条内容当前渲染出的卡片都会登记一个刷新函数；日报重新渲染后，进行中的反馈完成时也能更新新卡片。
 const feedbackViews = new Map();
 
@@ -931,26 +935,32 @@ function renderEventFooter(event, video) {
       pending: false,
     };
     const seq = ++feedbackSeq;
-    const isLatest = () => feedbackState.get(event.memory_id)?.seq === seq;
+    const id = event.memory_id;
+    const noNewer = () => { const state = feedbackState.get(id); return !state || state.seq <= seq; };
+    const isOwn = () => feedbackState.get(id)?.seq === seq;
     // 提交期间批注按已提交的正文显示；这期间重新渲染出的卡片因此也带着这段批注。
-    feedbackState.set(event.memory_id, {...previous, note: submittedNote, pending: true, seq});
-    notifyFeedback(event.memory_id);
+    feedbackState.set(id, {...previous, note: submittedNote, pending: true, seq});
+    notifyFeedback(id);
+    const request = (feedbackQueues.get(id) || Promise.resolve())
+      .then(() => api("/api/feedback", "POST", {event_id: id, vote: voteValue, note: submittedNote}));
+    feedbackQueues.set(id, request.catch(() => {}));
     try {
-      await api("/api/feedback", "POST", {event_id: event.memory_id, vote: voteValue, note: submittedNote});
-      if (!isLatest()) return; // 已被更新的提交或新会话取代：不改状态、不提示
+      await request;
+      if (!noNewer()) return; // 已有更新的提交：以它为准，不改状态、不提示
       event.vote = voteValue;
       event.note = submittedNote;
       feedbackState.set(event.memory_id, {vote: voteValue, note: submittedNote, pending: false, seq});
       if (noteInput.value === submittedNote) noteEdited = false;
       const hasNote = Boolean(submittedNote.trim());
-      // 普通确认：不挤掉仍有效的草稿提醒。
-      notify(hasNote ? "反馈与批注已保存" : (voteValue === 1 ? "将多推荐此类内容" : "将减少此类内容"));
-      notifyFeedback(event.memory_id);
+      // 普通确认：不挤掉仍有效的草稿提醒；登录页上不提示。
+      if (signedIn()) notify(hasNote ? "反馈与批注已保存" : (voteValue === 1 ? "将多推荐此类内容" : "将减少此类内容"));
+      notifyFeedback(id);
     } catch (error) {
-      if (!isLatest()) return;
-      feedbackState.set(event.memory_id, {...previous, seq});
+      // 失败只回退本会话里这次提交留下的状态；退出登录后，新会话已从服务端读到现状，不必再动。
+      if (!isOwn()) return;
+      feedbackState.set(id, {...previous, seq});
       status(error.message);
-      notifyFeedback(event.memory_id);
+      notifyFeedback(id);
     }
   }
 
@@ -1575,7 +1585,8 @@ function refreshDraftToast() {
   if (draftToast.kind === "single") {
     if (hasDraft(draftToast.target)) return;
     draftToast = null;
-    status("");
+    // 这一篇已解决；其他文档若仍有草稿，换成汇总提醒，保留「返回编辑」入口。
+    if (!announceStoredDrafts()) status("");
     return;
   }
   const remaining = draftsInStore();
