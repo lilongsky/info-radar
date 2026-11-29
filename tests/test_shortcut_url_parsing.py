@@ -442,7 +442,7 @@ def test_shortcut_generator_exports_url_coercion_and_link_detector(tmp_path):
     actions = [(action["WFWorkflowActionIdentifier"], action["WFWorkflowActionParameters"])
                for action in plist["WFWorkflowActions"]]
     [coercion] = [value for aid, action in actions if aid == "is.workflow.actions.gettext"
-                  for value in action["WFTextActionText"]["Value"]["attachmentsByRange"].values()
+                  for value in action["WFTextActionText"]["Value"].get("attachmentsByRange", {}).values()
                   if "Aggrandizements" in value]
     assert coercion["VariableName"] == "Repeat Item"
     assert coercion["Aggrandizements"] == [{"Type": "WFCoercionVariableAggrandizement", "WFCoercionItemClass": "WFURLContentItem"}]
@@ -453,6 +453,24 @@ def test_shortcut_generator_exports_url_coercion_and_link_detector(tmp_path):
     assert {"is.workflow.actions.detect.link", "is.workflow.actions.getitemname", "is.workflow.actions.notification"} <= {
         aid for aid, _ in actions
     }
+    stack = []
+    ask_depths = []
+    for index, (aid, action) in enumerate(actions):
+        if aid in {"is.workflow.actions.conditional", "is.workflow.actions.repeat.each"}:
+            mode = action["WFControlFlowMode"]
+            if mode == 0:
+                stack.append(action["GroupingIdentifier"])
+            elif mode == 2:
+                assert stack.pop() == action["GroupingIdentifier"]
+        if aid == "is.workflow.actions.ask":
+            ask_depths.append(len(stack))
+        if aid == "is.workflow.actions.text.combine":
+            prev_aid, prev_action = actions[index - 1]
+            assert prev_aid == "is.workflow.actions.conditional"
+            assert prev_action["WFControlFlowMode"] == 0 and prev_action["WFCondition"] == 100
+            list_name = action["text"]["Value"]["VariableName"]
+            assert prev_action["WFInput"]["Variable"]["Value"]["VariableName"] == list_name
+    assert stack == [] and ask_depths == [0]
 
 
 @pytest.mark.parametrize("closed", [True, False])

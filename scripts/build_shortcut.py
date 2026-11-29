@@ -51,12 +51,6 @@ def workflow(url: str, token: str) -> dict:
     def append(name: str, reference: dict) -> None:
         add("appendvariable", WFVariableName=name, WFInput=attachment(reference))
 
-    def combine(name: str, separator: str = "") -> dict:
-        options = {"WFTextSeparator": "Custom", "WFTextCustomSeparator": separator} if separator else {
-            "WFTextSeparator": "New Lines",
-        }
-        return add("text.combine", "Combined Text", text=attachment(variable(name)), **options)
-
     empty = add("list", "List", WFItems=[])
     for name in ("ImagesList", "URLsList", "TextsList", "TitlesList"):
         add("setvariable", WFVariableName=name, WFInput=attachment(empty))
@@ -81,15 +75,35 @@ def workflow(url: str, token: str) -> dict:
     shared_text = add("gettext", "Text", WFTextActionText=token_text(item))
     append("TextsList", shared_text)
     detected = add("detect.link", "URLs", WFInput=attachment(shared_text))
-    add("repeat.each", GroupingIdentifier=links, WFControlFlowMode=0, WFInput=attachment(detected))
-    append("URLsList", add("gettext", "Text", WFTextActionText=token_text(item)))
-    add("repeat.each", GroupingIdentifier=links, WFControlFlowMode=2)
+    add("conditional", GroupingIdentifier=links, WFControlFlowMode=0, WFCondition=100,
+        WFInput={"Type": "Variable", "Variable": attachment(detected)})
+    append("URLsList", detected)
+    add("conditional", GroupingIdentifier=links, WFControlFlowMode=2)
     append("TitlesList", add("getitemname", "Name", WFInput=attachment(item)))
     add("conditional", GroupingIdentifier=image, WFControlFlowMode=2)
     add("repeat.each", GroupingIdentifier=share, WFControlFlowMode=2)
 
-    payload = {"urls": combine("URLsList"), "text": combine("TextsList"), "title": combine("TitlesList"),
-               "images_b64": combine("ImagesList", "<<<IMG>>>")}
+    blank = add("gettext", "Text", WFTextActionText=token_text(""))
+
+    def combine(name: str, target: str, separator: str = "") -> dict:
+        group = str(uuid4()).upper()
+        options = {"WFTextSeparator": "Custom", "WFTextCustomSeparator": separator} if separator else {
+            "WFTextSeparator": "New Lines",
+        }
+        add("setvariable", WFVariableName=target, WFInput=attachment(blank))
+        add("conditional", GroupingIdentifier=group, WFControlFlowMode=0, WFCondition=100,
+            WFInput={"Type": "Variable", "Variable": attachment(variable(name))})
+        combined = add("text.combine", "Combined Text", text=attachment(variable(name)), **options)
+        add("setvariable", WFVariableName=target, WFInput=attachment(combined))
+        add("conditional", GroupingIdentifier=group, WFControlFlowMode=2)
+        return variable(target)
+
+    payload = {
+        "urls": combine("URLsList", "URLsText"),
+        "text": combine("TextsList", "TextsText"),
+        "title": combine("TitlesList", "TitlesText"),
+        "images_b64": combine("ImagesList", "ImagesText", "<<<IMG>>>"),
+    }
     payload["user_note"] = add("ask", "Provided Input", WFInputType="Text", WFAskActionDefaultAnswer="",
                                WFAskActionPrompt="可选批注（留空直接投喂）")
     response = add("downloadurl", "Contents of URL", WFURL=token_text(url), WFHTTPMethod="POST", WFHTTPBodyType="JSON",
