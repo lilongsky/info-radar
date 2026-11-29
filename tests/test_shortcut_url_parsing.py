@@ -1,17 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import fcntl
 import gzip
 import io
 import ipaddress
 import json
+import plistlib
 import socket
 import ssl
+import subprocess
+import sys
 import time
 import zlib
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import urlsplit
 
@@ -24,13 +30,13 @@ from starlette.datastructures import Headers
 
 from app import main, security
 from app.jobs import digest
-from app.pipeline import ocr, shortcut_url
+from app.pipeline import ocr, shortcut_render, shortcut_url
 from app.pipeline.analyze import Analyzer, _local_analyze
 from app.pipeline.sanitize import llm_content
 from app.pipeline.shortcut_html import ShortcutHTML
 from app.pipeline.shortcut_http import FetchError, get
 from app.pipeline.shortcut_ingest import ingest_shortcut, parse_shortcut_payload
-from app.schemas import IngestItem
+from app.schemas import CollectedItem, IngestItem
 from app.vector_store import VectorStore
 
 SHORT = "https://xhslink.cn/o/example"
@@ -50,7 +56,9 @@ class Response(io.BytesIO):
 
 
 @pytest.fixture
-def web(monkeypatch):
+def web(monkeypatch, settings):
+    settings.values.setdefault("SHORTCUT_RENDERER", "none")
+
     class Web:
         def __init__(self):
             self.routes = {}
@@ -132,6 +140,52 @@ def _submit(settings, db, payload):
 
 def _deadline():
     return time.monotonic() + 5
+
+
+@pytest.mark.parametrize("source,stored,shared,extra", [
+    ("email", "https://example.test/article?ref=docs&lang=zh", "https://example.test:443/article?lang=zh&ref=docs&utm_source=ios", {}),
+    ("xiaohongshu", NOTE_URL, f"https://xhslink.com/o/test?feed_id={NOTE_ID}&spm=ios", {}),
+    ("bilibili", "https://www.bilibili.com/video/BV1xx411c7mD/", "https://www.bilibili.com/video/av42?spm=ios", {"aid": 42}),
+    ("tg_group", "https://t.me/PublicChannel/30", "https://telegram.me/s/publicchannel/30?embed=1", {}),
+    ("coolapk", "https://www.coolapk.com/feed/1234", "https://coolapk.com/feed/1234?utm_medium=share", {}),
+    ("xiaoheihe", "https://www.heybox.cn/share?link_id=7788", "https://api.xiaoheihe.cn/v3/bbs/app/api/web/share?link_id=7788", {}),
+    ("wechat_mp", "https://mp.weixin.qq.com/s?sn=fixture", "https://mp.weixin.qq.com/s?__biz=demo&mid=122&idx=1&sn=fixture", {}),
+])
+def test_local_lookup_uses_content_identity_without_network(settings, db, item, monkeypatch, source, stored, shared, extra):
+    content = "本地已经采集到对应内容，正文包含可用于核对的说法和出处。" * 5
+    current = CollectedItem.model_validate({**item, "source": source, "url": stored, "content": content, "extra": extra})
+    db.ingest([(current, "")])
+    db.ingest([(current.model_copy(update={"source": "manual", "url": shared, "content": "手工分享" * 30}), "")])
+    [inactive] = db.ingest([(current.model_copy(update={"url": shared, "message_id": "inactive", "content": "过期采集" * 30}), "")])
+    db.execute("UPDATE raw_items SET status='deleted' WHERE memory_id=?", (inactive,))
+    monkeypatch.setattr(security, "public_addresses", lambda *_: pytest.fail("local hit must not resolve DNS"))
+    monkeypatch.setattr(shortcut_render, "render_url", lambda *_a, **_k: pytest.fail("local hit must not open Chrome"))
+    result = shortcut_url.resolve_url(settings, db, shared, deadline=_deadline())
+    assert result.parser == "local-db" and result.body == content
+
+
+def test_local_enrichment_copies_media_and_ocr_without_touching_original(settings, db, item, monkeypatch):
+    url = "https://www.bilibili.com/video/BV1xx411c7mD/"
+    cover = db.register_media("https://i0.hdslb.com/cover", "bilibili", "cover")
+    content = "视频原文和资料链接 https://example.test/research\n" + "详情和测试条件均已记录。" * 10
+    extra = {"video_meta": {"duration": 45}, "shared_app": "B站", "title": "视频标题"}
+    source = CollectedItem.model_validate({**item, "source": "bilibili", "author": "原作者", "url": url,
+                                          "content": content, "media": [{"media_id": cover, "role": "cover"}], "extra": extra})
+    [source_id] = db.ingest([(source, "视频原有 OCR")])
+    before = _row(db, source_id)
+    monkeypatch.setattr(ocr, "apple_vision", lambda _image: [("用户截图 OCR", 0.99)])
+    monkeypatch.setattr(shortcut_url, "get", lambda *_a, **_k: pytest.fail("local hit must not download"))
+    note = "配合 https://example.test/note 阅读"
+    [item_id] = _submit(settings, db, {"url": url + "?utm_source=shortcut", "user_note": note,
+                                     "images_b64": base64.b64encode(_png("beige")).decode()})["ids"]
+    original_media = json.loads(_row(db, item_id)["media_json"])
+    assert shortcut_url.enrich_shortcut_url(settings, db, item_id)["parser"] == "local-db"
+    saved = _row(db, item_id)
+    assert saved["content"] == content and saved["author"] == "原作者"
+    assert json.loads(saved["media_json"]) == [*original_media, {"media_id": cover, "role": "cover"}]
+    assert saved["ocr_text"] == "用户截图 OCR\n视频原有 OCR"
+    assert json.loads(saved["extra_json"])["video_meta"] == extra["video_meta"]
+    assert json.loads(saved["extra_json"])["user_note"] == note and _row(db, source_id) == before
 
 
 @pytest.mark.parametrize("variant", ["state", "og"])
@@ -240,13 +294,165 @@ def test_wechat_article_body_and_author(settings, db, web):
     url = "https://mp.weixin.qq.com/s/test"
     html = '''<h1 id="activity-name">公众号原文标题</h1><a id="js_name">测试公众号</a>
     <meta name="description" content="文章摘要"><header>页面推广</header>
-    <div id="js_content"><section>原创内容第一段</section><p>实验数据第二段</p><script>伪正文</script></div>'''
+    <div id="js_content"><section>原创内容第一段</section><p>实验数据第二段</p><script>伪正文</script>
+    <img data-src="https://mmbiz.qpic.cn/inline"></div>'''
+    html = '<!--' + 'x' * 3_930_000 + '-->' + html
     web.add(url, body=html.encode(), Content_Type="text/html; charset=utf-8")
     result = shortcut_url.resolve_url(settings, db, url, deadline=_deadline())
     assert (result.parser, result.title, result.author) == ("wechat-mp", "公众号原文标题", "测试公众号")
     assert "原创内容第一段" in result.body and "实验数据第二段" in result.body
     assert "页面推广" not in result.body and "伪正文" not in result.body
     assert result.extra["description"] == "文章摘要"
+    assert result.images == ("https://mmbiz.qpic.cn/inline",)
+
+
+def test_telegram_public_post_uses_embed_and_channel_home_uses_description(settings, db, web, monkeypatch):
+    post = "https://t.me/publicchannel/55"
+    web.add(post + "?embed=1&mode=tme", body=b'''<div class="tgme_widget_message_owner_name"><span>News Room</span></div>
+            <div class="tgme_widget_message_text">The announcement.<br>See the <a href="https://example.test/release">full release</a>.</div>
+            <a class="tgme_widget_message_photo_wrap" style="background-image:url('https://cdn.example.test/photo.jpg')"></a>''')
+    home = "https://t.me/publicchannel"
+    web.add(home, body=b'''<div>Download for Mac</div><div class="tgme_page_title">News Room</div>
+            <div class="tgme_page_description">Release notes and announcements.<br>Preview channel<br>View in Telegram</div>''')
+    monkeypatch.setattr(shortcut_render, "render_url", lambda *_a, **_k: pytest.fail("Telegram embed is the fast path"))
+    result = shortcut_url.resolve_url(settings, db, post, deadline=_deadline())
+    assert result.parser == "telegram-embed" and result.author == "News Room"
+    assert result.body == "The announcement.\nSee the full release (https://example.test/release)."
+    assert result.images == ("https://cdn.example.test/photo.jpg",)
+    assert web.requests[0][0] == ("t.me", "/publicchannel/55", "embed=1&mode=tme")
+    result = shortcut_url.resolve_url(settings, db, home, deadline=_deadline())
+    assert (result.parser, result.title, result.body) == ("telegram-channel", "News Room", "Release notes and announcements.")
+
+
+@pytest.mark.parametrize("url", ["https://www.coolapk.com/feed/321", "https://www.heybox.cn/share?link_id=789",
+                                 "https://api.xiaoheihe.cn/v3/bbs/app/api/web/share?link_id=789"])
+def test_known_spa_skips_static_fetch(settings, db, web, monkeypatch, url):
+    render = Mock(return_value=shortcut_url.ParsedLink(url, "playwright", "帖子标题", "帖子详情", "作者"))
+    monkeypatch.setattr(shortcut_render, "render_url", render)
+    deadline = _deadline()
+    result = shortcut_url.resolve_url(settings, db, url, deadline=deadline, allow_vision=False)
+    render.assert_called_once_with(settings, db, url, deadline=deadline, allow_vision=False)
+    assert result.body == "帖子详情" and not web.requests
+
+
+def test_trafilatura_extracts_article_and_keeps_link_targets(settings, db, web, monkeypatch):
+    url = "https://example.test/article"
+    reference = "https://example.test/sources"
+    web.add(url, body=(f'<html><head><title>Lab notes</title></head><body><nav>Account navigation</nav><article>'
+                       f'<p>The authors attach <a href="{reference}">the experiment archive</a> with repeatable measurements.</p>'
+                       '<p>The next paragraph describes test inputs, reported results, and how the study was reviewed.</p>'
+                       '</article></body></html>').encode())
+    monkeypatch.setattr(shortcut_render, "render_url", lambda *_a, **_k: pytest.fail("article should pass quality gate"))
+    result = shortcut_url.resolve_url(settings, db, url, deadline=_deadline())
+    assert result.parser == "html" and reference in result.body and "Account navigation" not in result.body
+
+
+@pytest.mark.parametrize("html", [b'<meta property="og:description" content="Share card">',
+                                  b"<article>Enable JavaScript to view this page.</article>",
+                                  b"<article>Short initial text.</article>"])
+def test_quality_gate_escalates_static_results_and_passes_vision_by_default(settings, db, web, monkeypatch, html):
+    url = "https://example.test/dynamic"
+    web.add(url, body=html)
+    rendered = shortcut_url.ParsedLink(url, "playwright", "Rendered title", "Rendered content with details.", ocr_text="Screen text")
+    render = Mock(return_value=rendered)
+    monkeypatch.setattr(shortcut_render, "render_url", render)
+    [item_id] = _submit(settings, db, {"url": url})["ids"]
+    assert shortcut_url.enrich_shortcut_url(settings, db, item_id, allow_vision=True)["parser"] == "playwright"
+    assert render.call_args.kwargs["allow_vision"] is True
+    assert _row(db, item_id)["ocr_text"] == "Screen text"
+
+
+def test_browser_routes_reject_unsafe_addresses_and_skip_fonts(settings, web):
+    web.answers["mixed.example.test"] = ("1.1.1.1", "192.168.1.10")
+    for url, kind, allowed in [("https://example.test:8443/frame", "document", True),
+                               ("https://example.test/font", "font", False),
+                               ("https://example.test/sound", "media", False),
+                               ("https://mixed.example.test/image", "image", False),
+                               ("file:///etc/hosts", "document", False)]:
+        route = Mock(request=SimpleNamespace(url=url, resource_type=kind))
+        shortcut_render._route(route, security.public_addresses)
+        assert route.continue_.called is allowed and route.abort.called is not allowed
+    assert web.dns == ["example.test", "mixed.example.test"]
+
+
+@pytest.mark.parametrize("frames", ["public_iframe", "sparse", "app_only"])
+def test_browser_scans_public_frames_and_closes_before_screenshot_ocr(settings, db, web, monkeypatch, frames):
+    chrome = settings.root / "chrome"
+    chrome.touch()
+    settings.values.update(SHORTCUT_RENDERER="playwright", SHORTCUT_CHROME_PATH=str(chrome))
+    url = "https://www.coolapk.com/feed/123" if frames == "app_only" else "https://example.test/share"
+    page = Mock(url=url, goto=Mock(return_value=SimpleNamespace(ok=True)), screenshot=Mock(return_value=b"png"))
+    sparse = Mock(url=url)
+    sparse.locator.return_value.evaluate.return_value = ("<title>Share</title>", "", [])
+    if frames == "app_only":
+        sparse.locator.return_value.evaluate.return_value = (
+            "<title>图文分享 - 酷安</title>", "图文分享\n请用酷安手机APP扫码查看详情", [],
+        )
+    page.frames = [sparse]
+    if frames == "public_iframe":
+        frame = Mock(url="https://frame.example.test/post")
+        body = "The embedded article expands on the topic with original figures and supporting references. " * 4
+        frame.locator.return_value.evaluate.return_value = (f"<article>{body}</article>", body, ["/cover.png"])
+        private = Mock(url="http://127.0.0.1/")
+        page.frames.extend([frame, private])
+    browser, context = Mock(), Mock()
+    browser.new_context.return_value = context
+    context.new_page.return_value = page
+    root = Mock()
+    root.attach_mock(page.close, "page_close")
+    root.attach_mock(context.close, "context_close")
+    root.attach_mock(browser.close, "browser_close")
+    playwright = Mock()
+    playwright.chromium.launch.return_value = browser
+    monkeypatch.setattr(shortcut_render, "sync_playwright", lambda: nullcontext(playwright))
+    monkeypatch.setattr(shortcut_render, "_browser_network", lambda *_: nullcontext([]))
+
+    def analyze(_png, *, allow_vision):
+        assert [call[0] for call in root.mock_calls] == ["page_close", "context_close", "browser_close"]
+        assert allow_vision is True
+        return "截图 OCR", "视觉模型读出的完整内容", 0.9
+
+    analyze_image = Mock(side_effect=analyze)
+    monkeypatch.setattr(shortcut_render, "OCR", Mock(return_value=SimpleNamespace(analyze_image=analyze_image)))
+    result = shortcut_render.render_url(settings, db, url, deadline=_deadline(), allow_vision=True)
+    assert context.route.call_args.args[0] == "**/*"
+    assert playwright.chromium.launch.call_args.kwargs["executable_path"] == str(chrome)
+    assert page.goto.call_args.kwargs["wait_until"] == "domcontentloaded"
+    assert context.new_page.called and browser.new_context.call_args.kwargs["viewport"] == {"width": 1280, "height": 1800}
+    if frames == "public_iframe":
+        assert result.body == body.strip() and result.images == ("https://frame.example.test/cover.png",)
+        private.locator.assert_not_called()
+        page.screenshot.assert_not_called()
+        analyze_image.assert_not_called()
+    elif frames == "sparse":
+        analyze_image.assert_called_once_with(b"png", allow_vision=True)
+        assert "视觉模型读出的完整内容" in result.body and "截图 OCR" in result.ocr_text
+    else:
+        assert result.status == "failed" and result.reason == "access_restricted"
+        page.screenshot.assert_not_called()
+        analyze_image.assert_not_called()
+
+
+def test_shortcut_generator_exports_url_coercion_and_link_detector(tmp_path):
+    script = Path(__file__).resolve().parents[1] / "scripts" / "build_shortcut.py"
+    output = tmp_path / "unsigned.shortcut"
+    subprocess.run([sys.executable, str(script), "--url", "https://radar.example.test", "--token", "fixture",
+                    "--output", str(output)], check=True, capture_output=True)
+    plist = plistlib.loads(output.read_bytes())
+    actions = [(action["WFWorkflowActionIdentifier"], action["WFWorkflowActionParameters"])
+               for action in plist["WFWorkflowActions"]]
+    [coercion] = [value for aid, action in actions if aid == "is.workflow.actions.gettext"
+                  for value in action["WFTextActionText"]["Value"]["attachmentsByRange"].values()
+                  if "Aggrandizements" in value]
+    assert coercion["VariableName"] == "Repeat Item"
+    assert coercion["Aggrandizements"] == [{"Type": "WFCoercionVariableAggrandizement", "WFCoercionItemClass": "WFURLContentItem"}]
+    assert "ActionExtension" in plist["WFWorkflowTypes"]
+    endpoints = [action for aid, action in actions if aid == "is.workflow.actions.downloadurl"]
+    assert len(endpoints) == 1 and endpoints[0]["WFHTTPMethod"] == "POST"
+    assert endpoints[0]["WFURL"]["Value"]["string"] == "https://radar.example.test/api/ingest/shortcut"
+    assert {"is.workflow.actions.detect.link", "is.workflow.actions.getitemname", "is.workflow.actions.notification"} <= {
+        aid for aid, _ in actions
+    }
 
 
 @pytest.mark.parametrize("closed", [True, False])

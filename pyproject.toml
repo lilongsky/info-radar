@@ -22,6 +22,9 @@ dependencies = [
     "pyyaml",
     "requests",
     "uvicorn[standard]",
+    "trafilatura>=2.4.0",
+    "playwright>=1.65.2",
+    "python-socks>=3.2.2",
 ]
 
 [dependency-groups]
