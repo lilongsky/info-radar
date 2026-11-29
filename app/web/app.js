@@ -1431,7 +1431,7 @@ reloadButton.addEventListener("click", async () => {
   try {
     eventDetailCache.clear();
     // 被后续请求取代时结果并未生效，不显示成功提示。
-    if (await reports()) status("日报已是最新");
+    if (await reports()) notify("日报已是最新");
   } catch (error) {
     status(error.message);
   } finally {
@@ -1453,6 +1453,9 @@ let allMemoryNotes = [];
 let memoryNotesExpanded = false;
 let editorTarget = null;
 let saveSeq = 0;
+// 每份文档一条串行保存队列，按文档键存放、退出登录也不清空：同一文档跨会话仍按提交顺序写入
+// （旧会话已发出的写入完成前，新会话对同一文档的保存会等它），不同文档互不阻塞。
+const saveQueues = new Map();
 // 会话代次：主动退出或登录过期时递增。队列里尚未发出的保存若属于旧会话，就不再自动发送，
 // 避免重新登录后用旧内容覆盖在别处保存的新稿；登录过期时这些正文转为草稿，由用户决定是否再存。
 let sessionEpoch = 0;
@@ -1478,9 +1481,13 @@ const docKey = target => (target.kind === "constitution" ? "constitution" : `not
 
 /* 服务端保存笔记时会去掉正文首尾空白（宪法原样保存）；判断是否有未保存修改时按同样规则比较，
    避免末尾换行之类的差异被当成「未保存」。 */
+const PY_WHITESPACE = "\t\n\x0b\x0c\r\x1c-\x1f \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000";
+const PY_STRIP = new RegExp(`^[${PY_WHITESPACE}]+|[${PY_WHITESPACE}]+$`, "g");
+const pyStrip = text => text.replace(PY_STRIP, ""); // 与 Python str.strip() 相同；JS trim() 还会去掉 BOM
+
 function sameText(target, a, b) {
   if (a == null || b == null) return a === b;
-  return target.kind === "note" ? a.trim() === b.trim() : a === b;
+  return target.kind === "note" ? pyStrip(a) === pyStrip(b) : a === b;
 }
 
 function docState(target) {
@@ -1488,9 +1495,6 @@ function docState(target) {
   if (!docs.has(key)) {
     docs.set(key, {
       target, confirmed: null, revision: 0, readSeq: 0, appliedRead: 0, appliedMeta: 0,
-      // 每份文档各自一条串行保存队列：同一文档按提交顺序写入，不同文档互不阻塞；
-      // 主动退出会整体替换文档状态，旧会话卡住的应答也就挡不住新会话。
-      queue: Promise.resolve(),
       pending: null, draft: null, failed: false,
       meta: target.kind === "constitution" ? constitutionMeta : null,
     });
@@ -1571,6 +1575,12 @@ function refreshDraftToast() {
   } else if (!hasDraft(draftToast.target) || draftToast.message !== storedDraftsMessage(remaining)) {
     announceStoredDrafts();
   }
+}
+
+/* 普通确认（「已保存」等）不挤掉仍有效、需要用户处理的草稿提醒。 */
+function notify(message) {
+  if (draftToast && $("#status .status-text")?.textContent === draftToast.message) return;
+  status(message);
 }
 
 /* 告知某份文档留有草稿；登录状态下附带「返回编辑」，登录页上只说明登录后可继续。 */
@@ -1920,7 +1930,7 @@ function saveDocument(target, text) {
   const isLatest = () => doc.pending?.seq === seq;
   const attached = () => docs.get(key) === doc; // 主动退出会清空文档状态
   // 同一文档串行执行，保证服务端按提交顺序收到、页面按提交顺序处理响应。
-  doc.queue = doc.queue.then(async () => {
+  const queued = (saveQueues.get(key) || Promise.resolve()).then(async () => {
     if (epoch !== sessionEpoch) {
       // 会话在发送前就结束了：不再发送。登录过期时把正文留作草稿；主动退出时本地状态已清空。
       if (attached() && isLatest()) {
@@ -1965,9 +1975,9 @@ function saveDocument(target, text) {
         // 保存的是较早的版本，最新修改仍是草稿：如实告知，不说「已保存」。
         announceDraft(target, `「${docTitle(target)}」已保存较早的版本，最新修改仍是草稿`);
       } else if (isEditing(target) && editorIsDirty()) {
-        status(`「${docTitle(target)}」已保存较早的版本，编辑框里的最新修改尚未保存`);
+        notify(`「${docTitle(target)}」已保存较早的版本，编辑框里的最新修改尚未保存`);
       } else {
-        status(target.kind === "constitution" ? "兴趣宪法已保存" : "记忆已保存");
+        notify(target.kind === "constitution" ? "兴趣宪法已保存" : "记忆已保存");
       }
     } catch (error) {
       if (!attached()) return;
@@ -1989,6 +1999,7 @@ function saveDocument(target, text) {
       }
     }
   });
+  saveQueues.set(key, queued);
 }
 
 async function reopenDocument(target) {
