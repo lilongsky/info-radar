@@ -74,20 +74,20 @@ def test_digest_consolidates_eight_tg_channels_before_ranking_and_fills_slots(se
     unique = [
         make_event(title=f"城市交通调度项目第 {index} 次评审", summary=f"本次评审记录了第 {index} 次运行状态。",
                    score=0.75 - index * 0.01, points=())[0]
-        for index in range(15)
+        for index in range(19)
     ]
     moment = datetime.now(timezone.utc)
     before = digest._digest(_config(settings, CONSOLIDATE_ENABLED="false"), db, moment, "am")
-    assert before["events"] == 15
+    assert before["events"] == 12
     [saved] = db.rows("SELECT content FROM reports")
-    assert [row["memory_id"] for row in json.loads(saved["content"])["events"]] == copies + unique[:7]
+    assert [row["memory_id"] for row in json.loads(saved["content"])["events"]] == copies + unique[:4]
 
     after = digest._digest(settings, db, moment, "am")
 
     assert after == before
     [saved] = db.rows("SELECT content FROM reports")
     events = json.loads(saved["content"])["events"]
-    assert [row["memory_id"] for row in events] == [copies[0], *unique[:14]]
+    assert [row["memory_id"] for row in events] == [copies[0], *unique[:11]]
     assert events[0]["source_summary"] == {
         "channel_count": 8, "platform_count": 1, "platforms": ["tg_group"], "merged_count": 7,
         "corroboration_bonus": 0.06, "spectrum": None,

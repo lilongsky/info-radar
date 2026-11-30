@@ -6,14 +6,16 @@ from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from threading import Barrier
+from unittest.mock import Mock
 
 import pytest
 
 from app.jobs import digest
 from app.memory.dedup import groups, wechat_mp_article_key
 from app.memory.retriever import MemoryHit, MemoryRetriever
-from app.pipeline.analyze import CHAT_GROUP_SYSTEM, REPORT_SYSTEM, SYSTEM
-from app.pipeline.chat_distill import CHAT_MAP_SYSTEM, CHAT_REDUCE_SYSTEM, MP_SCREEN_SYSTEM, _map_topics, build_map_batches
+from app.pipeline.analyze import CHAT_GROUP_SYSTEM, REPORT_SYSTEM, SYSTEM, Analyzer
+from app.pipeline.chat_distill import (CHAT_MAP_SYSTEM, CHAT_REDUCE_SYSTEM, MP_SCREEN_SYSTEM, _map_topics,
+                                       build_map_batches, map_chat_batches)
 from app.pipeline.sanitize import llm_text
 from app.schemas import CollectedItem
 from app.vector_store import VectorStore
@@ -86,48 +88,152 @@ def test_map_batches_follow_current_volume_and_split_in_time_order(settings, mom
 
     quiet = row("qq_group", "随便取的群", "quiet", 100, 2)
     items = [
-        row("qq_group", "极活跃群", "huge-last", 35000, 1),
+        row("qq_group", "极活跃群", "huge-last", 5500, 1),
         quiet, row("wechat_group", "另一个群", "small", 450, 3),
-        row("qq_group", "极活跃群", "huge-first", 35000, 3),
+        row("qq_group", "极活跃群", "huge-first", 5500, 3),
         row("wechat_group", "独占群", "large", 8100, 2),
-        row("qq_group", "极活跃群", "huge-second", 35000, 2),
+        row("qq_group", "极活跃群", "huge-second", 5500, 2),
     ]
 
     def members(batches):
         return [[member["memory_id"] for member in batch.refs.values()] for batch in batches]
 
     batches = build_map_batches(items, settings)
-    assert {tuple(ids) for ids in members(batches)} == {
-        ("huge-first", "huge-second"), ("huge-last",), ("small", "quiet"), ("large",),
-    }
-    assert all(len(batch.text) <= 90000 for batch in batches)
+    assert members(batches) == [["huge-first", "huge-second"], ["small", "quiet"], ["large"], ["huge-last"]]
+    assert all(len(batch.text) <= 12000 for batch in batches)
     combined = next(batch for batch in batches if len({row["channel_id"] for row in batch.refs.values()}) == 2)
-    assert "=== [wechat_group] 群名-另一个群 (channel_id=另一个群) ===" in combined.text
-    assert "=== [qq_group] 群名-随便取的群 (channel_id=随便取的群) ===" in combined.text
+    assert "=== [wechat_group] 群名-另一个群 (channel_id=另一个群) [普通群聊] ===" in combined.text
+    assert "=== [qq_group] 群名-随便取的群 (channel_id=随便取的群) [普通群聊] ===" in combined.text
+    overridden = build_map_batches(items, _configure(settings, CHAT_MAP_SOLO_MAX_CHARS="10000"))
+    assert [ids for ids in members(overridden) if ids[0].startswith("huge-")] == [
+        ["huge-first"], ["huge-second"], ["huge-last"],
+    ]
     more_active = {**quiet, "content": "乙" * 8100}
     next_batches = build_map_batches([more_active, items[2]], settings)
     assert set(map(tuple, members(next_batches))) == {("quiet",), ("small",)}
+
+
+def test_map_prioritizes_mixed_batches_with_high_channels_and_keeps_normal_channels(settings, moment):
+    items = [
+        _raw("qq_group", "old", "old", moment - timedelta(minutes=1), "甲" * 8100, memory_id="old"),
+        _raw("wechat_group", "preferred", "preferred", moment, "乙" * 600, memory_id="preferred"),
+        _raw("qq_group", "neighbor", "neighbor", moment, "丙" * 100, memory_id="neighbor"),
+    ]
+    capped = _configure(settings, CHAT_MAP_MAX_BATCHES="1")
+    tiers = {("wechat_group", "preferred"): "high"}
+    [first] = build_map_batches(items, capped)
+    assert [row["memory_id"] for row in first.refs.values()] == ["old"]
+    [preferred] = build_map_batches(items, capped, channel_tiers=tiers)
+    assert [row["memory_id"] for row in preferred.refs.values()] == ["preferred", "neighbor"]
+    assert "(channel_id=preferred) [高价值群聊] ===" in preferred.text
+    assert "(channel_id=neighbor) [普通群聊] ===" in preferred.text
+    assert len(build_map_batches(items, settings, channel_tiers=tiers)) == 2
+
+
+def test_chat_map_default_batch_cap_is_40(settings, moment):
+    rows = [_raw("qq_group", str(index), str(index), moment + timedelta(seconds=index), "普通内容", memory_id=str(index))
+            for index in range(41)]
+    batches = build_map_batches(rows, _configure(settings, CHAT_MAP_BIN_MAX_CHANNELS="1"))
+    assert [batch.refs["I1"]["memory_id"] for batch in batches] == list(map(str, range(40)))
+
+
+@pytest.mark.parametrize("failure", ["json", "length", "empty", "missing-topics"])
+def test_map_bisects_invalid_answers_and_keeps_successful_items(online, moment, failure):
+    evidence = {
+        "firmware": ("qq_group", "study", "新版固件修复待机耗电"),
+        "bad": ("qq_group", "study", "这条素材始终解析失败"),
+        "graphics": ("qq_group", "study", "新版显卡驱动修复掉帧"),
+        "backup": ("wechat_group", "backup", "增量备份通过恢复演练"),
+    }
+    rows = [_raw(source, channel, name, moment + timedelta(seconds=index), body, memory_id=name)
+            for index, (name, (source, channel, body)) in enumerate(evidence.items())]
+    tiers = {("wechat_group", "backup"): "high"}
+    [batch] = build_map_batches(rows, online, channel_tiers=tiers)
+    calls = []
+
+    def send(request):
+        text = json.loads(request["messages"][1]["content"])["chat"]
+        calls.append(text)
+        assert re.findall(r"^\[(I\d+)\]", text, re.M) == [f"I{i}" for i in range(1, text.count("\n[I") + 1)]
+        if evidence["bad"][2] in text:
+            reason, content = {
+                "json": ("stop", '{"topics":['),
+                "length": ("length", '{"topics":[]}'),
+                "empty": ("stop", " "),
+                "missing-topics": ("stop", '{}'),
+            }[failure]
+            return {"finish_reason": reason, "message": {"content": content}}
+        topics = []
+        for source, channel, body in evidence.values():
+            if body in text:
+                assert f"=== [{source}]" in text
+                assert f"(channel_id={channel}) [{('高价值群聊' if channel == 'backup' else '普通群聊')}] ===" in text
+                topics.append(_topic(source, channel, body, 0.85, _ref(text, body), summary=body + "。"))
+        return {"finish_reason": "stop", "message": {"content": json.dumps({"topics": topics})}}
+
+    mapped = map_chat_batches(Analyzer(online, Mock(), send), [batch], "")
+
+    assert len(calls) == 5
+    assert mapped.reviewed_ids == {"firmware", "graphics", "backup"}
+    assert mapped.failed_ids == {"bad"}
+    assert mapped.scanned_channels == {("qq_group", "study"), ("wechat_group", "backup")}
+    assert [topic.item_ids for topic in mapped.topics] == [("firmware",), ("graphics",), ("backup",)]
+
+
+def test_map_bisection_stops_after_four_levels(online, moment):
+    rows = [_raw("wechat_group", "chat", str(index), moment, "待扫描内容", memory_id=str(index)) for index in range(32)]
+    send = Mock(return_value={"finish_reason": "stop", "message": {"content": '{"topics":['}})
+    mapped = map_chat_batches(Analyzer(online, Mock(), send), build_map_batches(rows, online), "")
+
+    assert send.call_count == 31
+    assert not mapped.reviewed_ids and not mapped.topics
+    assert mapped.failed_ids == {row["memory_id"] for row in rows}
 
 
 @pytest.mark.parametrize(("field", "value", "kept"), [
     ("key_points", ["Rust compiler builds the project", "Venus orbital station is operational"], True),
     ("entities", ["Rust", "Venus"], True),
     ("title", "Venus orbital station", False),
-    ("summary", "Rust compiler runs the build pipeline. A Venus orbital station is operational.", False),
-], ids=["point", "entity", "title", "summary"])
+], ids=["point", "entity", "title"])
 def test_map_grounding_strips_unsupported_details_and_rejects_unsupported_claims(settings, moment, field, value, kept):
     row = _raw("qq_group", "compiler", "message", moment, "Rust compiler builds the project.", memory_id="item")
     [batch] = build_map_batches([row], settings)
     topic = _topic("qq_group", "compiler", "Build pipeline", 0.9, next(iter(batch.refs)),
-                   summary="Rust compiler runs the build pipeline.",
+                   summary="Rust compiler runs the build pipeline. A Venus orbital station is operational.",
                    key_points=["Rust compiler builds the project"], entities=["Rust"])
 
     topics = _map_topics(batch, {"topics": [{**topic, field: value}]})
     if kept:
         [result] = topics
         assert result.analysis.title == "Build pipeline"
+        assert result.analysis.summary == "Rust compiler runs the build pipeline."
         assert result.analysis.key_points == ("Rust compiler builds the project",)
         assert result.analysis.entities == ("Rust",)
+    else:
+        assert topics == []
+
+
+@pytest.mark.parametrize(("tail", "kept"), [
+    ("目前尚无官方定论。", True),
+    ("群内评价两极分化。大家担心后续算力吃紧变笨。", True),
+    ("门票仅需200刀。", False),
+    ("群内评价两极分化。" * 20 + "预计于11月12日发布。", False),
+    ("详情请查阅字幕。", False),
+    ("详情请查看 BV1aa411A7Bz。", False),
+], ids=["paraphrase", "two-unmatched", "price", "date-beyond-summary-limit", "video-feature", "video-id"])
+def test_map_trims_summary_tail_only_for_missing_overlap(settings, moment, tail, kept):
+    summary = "新版固件修复了待机耗电。"
+    row = _raw("wechat_group", "firmware", "release", moment, summary, memory_id="release")
+    [batch] = build_map_batches([row], settings)
+    topic = _topic("wechat_group", "firmware", "新版固件修复待机耗电", 0.8, next(iter(batch.refs)),
+                   summary=summary + tail)
+
+    topics = _map_topics(batch, {"topics": [topic]})
+
+    if kept:
+        [result] = topics
+        assert result.item_ids == ("release",)
+        assert result.analysis.summary == summary
     else:
         assert topics == []
 
@@ -186,6 +292,51 @@ def test_message_review_and_failed_batches_retry_by_id(online, db, moment, monke
     assert db.rows("SELECT title FROM events") == [{"title": "固件实测数据"}]
 
 
+@pytest.mark.parametrize("max_retries", [None, 1], ids=["default-three", "override"])
+def test_legacy_chat_retry_queue_records_rounds_and_retires_failed_or_expired_items(
+    online, db, moment, monkeypatch, caplog, max_retries,
+):
+    poisoned, expired, good = _ingest(db,
+        _raw("qq_group", "test", "poisoned", moment - timedelta(hours=41), "一直返回无效格式"),
+        _raw("qq_group", "test", "expired", moment - timedelta(hours=73), "已超出重试窗口"),
+        _raw("qq_group", "test", "good", moment, "增量备份通过恢复测试"),
+    )
+    db.execute("INSERT INTO job_state VALUES (?,?)", (digest.CHAT_RETRY_STATE, json.dumps([poisoned, expired])))
+    setting = online if max_retries is None else _configure(online, CHAT_MAP_MAX_RETRIES=str(max_retries))
+    limit = 3 if max_retries is None else max_retries
+    maps = []
+
+    def respond(system, payload, _thinking):
+        if system == CHAT_REDUCE_SYSTEM:
+            return {"events": []}
+        assert system == CHAT_MAP_SYSTEM
+        chat = payload["chat"]
+        maps.append(chat)
+        assert "已超出重试窗口" not in chat
+        if "一直返回无效格式" in chat:
+            return '{"topics":['
+        title = "增量备份通过恢复测试"
+        return {"topics": [_topic("qq_group", "test", title, 0.8, _ref(chat, title), summary=title + "。") ]}
+
+    _install_magpie(monkeypatch, respond)
+    for round_no in range(1, limit + 1):
+        digest._digest(setting, db, moment + timedelta(hours=round_no - 1), "am")
+        state = {row["name"]: json.loads(row["value"]) for row in db.rows("SELECT * FROM job_state")}
+        assert state[digest.CHAT_RETRY_STATE] == [poisoned]
+        assert state[digest.CHAT_RETRY_COUNTS] == {poisoned: round_no}
+        assert _reviewed(db) == {"expired": "filtered", "good": "event"}
+    digest._digest(setting, db, moment + timedelta(hours=limit), "am")
+    assert _reviewed(db) == {"expired": "filtered", "good": "event", "poisoned": "filtered"}
+    assert db.rows("SELECT item_id FROM event_items") == [{"item_id": good}]
+    state = {row["name"]: json.loads(row["value"]) for row in db.rows("SELECT * FROM job_state")}
+    assert state[digest.CHAT_RETRY_STATE] == [] and state[digest.CHAT_RETRY_COUNTS] == {}
+    assert f"retry expired for item {expired}" in caplog.text
+    assert f"retry limit reached for item {poisoned}" in caplog.text
+
+    digest._digest(setting, db, moment + timedelta(hours=limit + 1), "am")
+    assert len(maps) == limit + 3  # The first round bisects one malformed batch.
+
+
 def test_map_batch_cap_defers_a_channel_until_the_next_edition(online, db, moment, monkeypatch):
     config = _configure(online, CHAT_MAP_MAX_BATCHES="1", CHAT_MAP_BIN_MAX_CHANNELS="1")
     _ingest(db, _raw("qq_group", "first", "old", moment - timedelta(hours=34), "最早待处理"),
@@ -200,6 +351,7 @@ def test_map_batch_cap_defers_a_channel_until_the_next_edition(online, db, momen
     _install_magpie(monkeypatch, respond)
     digest._digest(config, db, moment, "am")
     assert _reviewed(db) == {"old": "filtered"}
+    assert db.rows("SELECT value FROM job_state WHERE name=?", (digest.CHAT_RETRY_COUNTS,)) == [{"value": "{}"}]
     assert len(maps) == 1 and "最早待处理" in maps[0]
     digest._digest(config, db, moment + timedelta(hours=8), "am")
     assert _reviewed(db) == {"old": "filtered", "deferred": "filtered"}
@@ -246,9 +398,9 @@ def test_telegram_distillation_covers_163_sources_and_stays_within_36_hours(onli
     assert _report(db)["overview"]["chat_digest_note"] == "已扫描 1 个群聊及 163 个 Telegram 来源、提炼 0 项高价值话题"
 
 
-def test_telegram_map_retries_still_recent_rows_and_preserves_disabled_chat_state(online, db, moment, monkeypatch):
+def test_telegram_map_retries_failed_rows_past_normal_window_and_preserves_disabled_state(online, db, moment, monkeypatch):
     config = _configure(online, CHAT_DISTILL_ENABLED="false", TG_MAP_MAX_BATCHES="1", CHAT_MAP_BIN_MAX_CHANNELS="1")
-    expired, still_recent, parked = _ingest(
+    failed, still_recent, parked = _ingest(
         db, _raw("tg_group", "older", "tg-expiring", moment - timedelta(hours=35), "将过期的 Telegram"),
         _raw("tg_group", "newer", "tg-recent", moment - timedelta(hours=33), "仍在窗口内的 Telegram"),
         _raw("qq_group", "past", "qq-parked", moment - timedelta(hours=40), "保留群聊重试状态"),
@@ -267,10 +419,13 @@ def test_telegram_map_retries_still_recent_rows_and_preserves_disabled_chat_stat
     digest._digest(config, db, moment, "am")
     assert _reviewed(db) == {}
     query = "SELECT value FROM job_state WHERE name=?"
-    assert set(json.loads(db.rows(query, (digest.CHAT_RETRY_STATE,))[0]["value"])) == {expired, still_recent, parked}
+    assert set(json.loads(db.rows(query, (digest.CHAT_RETRY_STATE,))[0]["value"])) == {failed, still_recent, parked}
     digest._digest(config, db, moment + timedelta(hours=2), "am")
-    assert _reviewed(db) == {"tg-recent": "filtered"}
-    assert len(maps) == 2 and "将过期的 Telegram" in maps[0] and "仍在窗口内的 Telegram" in maps[1]
+    assert _reviewed(db) == {"tg-expiring": "filtered"}
+    assert "将过期的 Telegram" in maps[0] and "将过期的 Telegram" in maps[1]
+    digest._digest(config, db, moment + timedelta(hours=2, minutes=30), "am")
+    assert _reviewed(db) == {"tg-expiring": "filtered", "tg-recent": "filtered"}
+    assert len(maps) == 3 and "仍在窗口内的 Telegram" in maps[2]
     assert json.loads(db.rows(query, (digest.CHAT_RETRY_STATE,))[0]["value"]) == [parked]
 
 
@@ -289,7 +444,7 @@ def test_telegram_retains_sampled_path_without_full_distillation(settings, onlin
         return _analysis("Telegram 报道")
 
     _install_magpie(monkeypatch, respond)
-    assert digest._digest(config, db, moment, "am", reanalyze_recent=fallback == "reanalyze")["events"] == 15
+    assert digest._digest(config, db, moment, "am", reanalyze_recent=fallback == "reanalyze")["events"] == 12
     assert len(seen) == (0 if fallback == "no_key" else 15)
     assert _reviewed(db) == {}
     assert db.rows("SELECT count(*) AS total FROM event_items") == [{"total": 15}]
@@ -641,18 +796,20 @@ def test_chat_sample_fallback_without_magpie_or_with_distill_disabled(settings, 
     assert db.rows("SELECT count(*) AS total FROM event_items") == [{"total": 15}]
 
 
-def test_report_caps_chat_and_mp_at_15_and_all_sources_at_50(settings, db, moment):
+def test_report_caps_telegram_at_12_qq_and_wechat_at_18_mp_at_15_and_total_at_60(settings, db, moment):
     sources = ("qq_group", "wechat_group", "wechat_mp", "tg_group", "coolapk")
     _ingest(db, *[_raw(source, source, str(index), moment, f"独立报道 {source} {index}")
-                  for source in sources for index in range(16)])
+                  for source in sources for index in range(20)])
     for row in db.rows("SELECT * FROM raw_items"):
-        db.add_event(row["content"], "报道内容", 0.9, [row])
+        score = 0.92 if row["source"] == "tg_group" else 0.9
+        db.add_event(row["content"], "报道内容", score, [row])
 
-    assert digest._digest(settings, db, moment, "am")["events"] == 50
-    config = _configure(settings, DIGEST_MAX_EVENTS="80")
-    assert digest._digest(config, db, moment, "am")["events"] == 72
+    assert digest._digest(settings, db, moment, "am")["events"] == 60
+    assert sum(event["source"] == "tg_group" for event in _report(db)["events"]) == 12
+    config = _configure(settings, DIGEST_MAX_EVENTS="90")
+    assert digest._digest(config, db, moment, "am")["events"] == 75
     assert Counter(event["source"] for event in _report(db)["events"]) == {
-        "qq_group": 15, "wechat_group": 15, "wechat_mp": 15, "tg_group": 15, "coolapk": 12,
+        "qq_group": 18, "wechat_group": 18, "wechat_mp": 15, "tg_group": 12, "coolapk": 12,
     }
 
 

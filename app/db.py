@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .pipeline.sanitize import (clean_lines, json_value, merge_image_entries, merge_ocr_text, redact,
                                 strip_media_player_noise, strip_source_prefix)
-from .schemas import (OFFLINE_SYNC_CHANNEL_ID, OFFLINE_SYNC_LABELS, WECHAT_MP_ACTIVE_FEED_ID,
+from .schemas import (CHANNEL_TIER_SOURCES, OFFLINE_SYNC_CHANNEL_ID, OFFLINE_SYNC_LABELS, WECHAT_MP_ACTIVE_FEED_ID,
                       CollectedItem, IngestItem, SyncHeartbeat, is_offline_channel_watermark)
 
 _RAW_FTS = (
@@ -137,6 +137,14 @@ CREATE TABLE IF NOT EXISTS channel_blacklist (
     channel_name TEXT NOT NULL DEFAULT '',
     reason TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
+    PRIMARY KEY (source, channel_id)
+);
+CREATE TABLE IF NOT EXISTS channel_tiers (
+    source TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    channel_name TEXT NOT NULL DEFAULT '',
+    tier TEXT NOT NULL DEFAULT 'normal' CHECK(tier IN ('high', 'normal')),
+    updated_at TEXT NOT NULL,
     PRIMARY KEY (source, channel_id)
 );
 CREATE TABLE IF NOT EXISTS source_profiles (
@@ -541,6 +549,58 @@ class Database:
         rows = self.rows("SELECT cursor FROM channel_watermarks WHERE source=? AND channel_id=?",
                          (source, channel_id))
         return rows[0]["cursor"] if rows else None
+
+    def list_channel_tiers(self, source: str | None = None) -> list[dict]:
+        if source is not None:
+            return self.rows("SELECT * FROM channel_tiers WHERE source=? ORDER BY channel_name, channel_id", (source,))
+        return self.rows("SELECT * FROM channel_tiers ORDER BY source, channel_name, channel_id")
+
+    def channel_tier_map(self, sources: Iterable[str] | None = None) -> dict[tuple[str, str], str]:
+        selected = None if sources is None else set(sources)
+        return {(row["source"], row["channel_id"]): row["tier"] for row in self.list_channel_tiers()
+                if selected is None or row["source"] in selected}
+
+    def set_channel_tier(self, source: str, channel_id: str, tier: str, channel_name: str = "") -> dict:
+        if source not in CHANNEL_TIER_SOURCES or tier not in ("high", "normal"):
+            raise ValueError("无效的群聊来源或价值等级。")
+        channel_id = channel_id.strip()
+        if not channel_id or channel_id == OFFLINE_SYNC_CHANNEL_ID:
+            raise ValueError("需要有效的群聊 ID。")
+        return self.rows("""
+            INSERT INTO channel_tiers(source, channel_id, channel_name, tier, updated_at)
+            VALUES (?1, ?2, coalesce(nullif(?3,''),
+                (SELECT nullif(channel_name,'') FROM channel_tiers WHERE source=?1 AND channel_id=?2),
+                (SELECT nullif(channel_name,'') FROM channel_watermarks WHERE source=?1 AND channel_id=?2), ?2), ?4, ?5)
+            ON CONFLICT(source,channel_id) DO UPDATE SET
+                channel_name=excluded.channel_name, tier=excluded.tier, updated_at=excluded.updated_at
+            RETURNING *
+            """, (source, channel_id, channel_name.strip(), tier, now()))[0]
+
+    def recent_channel_activity(self, since: str, until: str) -> list[dict]:
+        return self.rows("""
+            WITH recent_items AS (
+                SELECT r.source, r.channel_id, r.channel_name, r.timestamp AS last_active_at,
+                    count(*) OVER (PARTITION BY r.source, r.channel_id) AS recent_7d_count,
+                    row_number() OVER (PARTITION BY r.source, r.channel_id
+                        ORDER BY r.timestamp DESC, r.memory_id) AS recency
+                FROM raw_items r WHERE r.status='active' AND r.timestamp BETWEEN ?1 AND ?2
+                    AND r.source IN (SELECT value FROM json_each(?3)) AND r.channel_id != ?4
+                    AND NOT EXISTS (SELECT 1 FROM channel_blacklist b
+                                    WHERE b.source=r.source AND b.channel_id=r.channel_id)
+            ), topic_counts AS (
+                SELECT r.source, r.channel_id, count(DISTINCT e.memory_id) AS recent_7d_topic_count
+                FROM events e JOIN event_items ei ON ei.event_id=e.memory_id
+                JOIN raw_items r ON r.memory_id=ei.item_id
+                WHERE e.status='active' AND e.created_at BETWEEN ?1 AND ?2 AND r.status='active'
+                    AND r.source IN (SELECT value FROM json_each(?3))
+                GROUP BY r.source, r.channel_id
+            )
+            SELECT a.source, a.channel_id, a.channel_name, a.last_active_at, a.recent_7d_count,
+                coalesce(t.recent_7d_topic_count,0) AS recent_7d_topic_count
+            FROM recent_items a LEFT JOIN topic_counts t USING (source, channel_id)
+            WHERE a.recency=1
+            ORDER BY a.source, recent_7d_topic_count DESC, a.recent_7d_count DESC, a.channel_name, a.channel_id
+            """, (since, until, json.dumps(CHANNEL_TIER_SOURCES), OFFLINE_SYNC_CHANNEL_ID))
 
     def blacklisted_channels(self) -> set[tuple[str, str]]:
         return {(row["source"], row["channel_id"])

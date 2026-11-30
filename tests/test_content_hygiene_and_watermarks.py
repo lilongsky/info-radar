@@ -285,6 +285,7 @@ def test_watermarks_preserves_fields_and_counts_recent_receipts_by_channel(setti
         active_feed = key == ("wechat_mp", "wechat_mp_all")
         existing.pop("cursor")
         assert row == {**existing, "overdue": active_feed, "source_label": label, "recent_24h_count": count,
+                       "tier": "normal",
                        "is_sync_heartbeat": key == ("qq_group", "__offline_sync__"),
                        "is_passive_channel": key in {("wechat_mp", "shared"), ("wechat_mp", "other")},
                        "is_active_feed": active_feed}

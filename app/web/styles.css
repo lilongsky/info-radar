@@ -1222,6 +1222,43 @@ html[data-theme="dark"] .discovery-badge.longtail {
   gap: 6px;
 }
 
+.channel-tier-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--ink-muted);
+  font-size: 0.76rem;
+  font-weight: 650;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.channel-tier-badge[data-tier="high"] {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.channel-tier-badge[data-tier="breakout"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.channel-tier-button {
+  min-height: 36px;
+  max-width: 100%;
+  padding: 5px 11px;
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.channel-tier-button[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: wait;
+}
+
 .expand-button {
   min-height: 38px;
   padding: 6px 13px;
@@ -1979,6 +2016,85 @@ a.source-link:hover,
   color: var(--ink-muted);
   text-align: center;
   padding: 36px 20px;
+}
+
+.channel-tier-toolbar,
+#channel-tier-sources,
+.channel-tier-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.channel-tier-toolbar {
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+#channel-tier-search {
+  flex: 0 1 260px;
+  min-width: min(100%, 180px);
+  min-height: 38px;
+  padding: 6px 10px;
+  font-size: 0.88rem;
+}
+
+.channel-tier-list {
+  max-height: min(55dvh, 480px);
+  overflow-y: auto;
+  padding: 0 4px;
+  scrollbar-gutter: stable;
+}
+
+.channel-tier-list:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.channel-tier-group h4 {
+  margin: 8px 0 4px;
+  font-size: 0.9rem;
+}
+
+.channel-tier-group ul {
+  padding: 0;
+  margin: 0 0 10px;
+  list-style: none;
+}
+
+.channel-tier-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 8px 2px;
+  border-top: 1px solid var(--line);
+}
+
+.channel-tier-info {
+  display: grid;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 0.88rem;
+}
+
+.channel-tier-info span {
+  color: var(--ink-muted);
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 767px) {
+  #channel-tier-search {
+    flex-basis: 100%;
+  }
+
+  .channel-tier-button,
+  #channel-tier-sources .filter-pill {
+    min-height: 44px;
+  }
 }
 
 /* View 3: Sources & Operations */
@@ -3327,6 +3443,13 @@ html[data-theme="dark"] .xhs-tag-remove:hover:not(:disabled) {
   flex: 1 1 220px;
   min-height: 36px;
   padding: 6px 11px;
+  font-size: 0.86rem;
+}
+
+.watermark-status-filter {
+  width: auto;
+  min-height: 36px;
+  padding: 6px 10px;
   font-size: 0.86rem;
 }
 

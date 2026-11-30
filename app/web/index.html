@@ -82,6 +82,26 @@
           </form>
         </section>
 
+        <section class="panel channel-tier-review" aria-labelledby="channel-tier-heading">
+          <div class="panel-header">
+            <div>
+              <h3 id="channel-tier-heading">群聊价值分级（周度复盘）</h3>
+              <p class="panel-subtitle">高价值群优先提炼。普通群仍会扫描，高分或高度契合兴趣宪法的话题可进入日报。</p>
+            </div>
+          </div>
+          <div class="channel-tier-toolbar">
+            <div id="channel-tier-sources" role="group" aria-label="按群聊来源筛选">
+              <button type="button" class="filter-pill" data-tier-source="" aria-pressed="true">全部</button>
+              <button type="button" class="filter-pill" data-tier-source="wechat_group" aria-pressed="false">微信群</button>
+              <button type="button" class="filter-pill" data-tier-source="qq_group" aria-pressed="false">QQ 群</button>
+              <button type="button" class="filter-pill" data-tier-source="tg_group" aria-pressed="false">TG 群／频道</button>
+            </div>
+            <input id="channel-tier-search" type="search" placeholder="搜索群名或 ID…" aria-label="搜索群名或 ID">
+          </div>
+          <p id="channel-tier-status" class="panel-subtitle" role="status" hidden></p>
+          <div id="channel-tier-list" class="channel-tier-list" role="region" aria-label="群聊分级列表" tabindex="0" hidden></div>
+        </section>
+
         <section class="memory-library" aria-labelledby="notes-heading">
           <div class="section-subhead">
             <h3 id="notes-heading">长期记忆库</h3>
@@ -266,6 +286,7 @@
       <span>放入黑名单（不再采集）</span>
       <small>仅保存在 Mac mini 本地，不同步 MacBook</small>
     </button>
+    <button type="button" id="ctx-menu-tier" class="context-menu-item" role="menuitem">设为高价值群聊</button>
     <button type="button" id="ctx-menu-copy" class="context-menu-item" role="menuitem">
       <span>复制群 ID</span>
     </button>
@@ -283,6 +304,7 @@
     <p class="action-sheet-note">加入黑名单后仅在 Mac mini 本地忽略该群，不会同步或影响 MacBook 本地采集。</p>
     <div class="action-sheet-actions">
       <button type="button" id="action-sheet-blacklist" class="danger-btn">放入黑名单（不再采集）</button>
+      <button type="button" id="action-sheet-tier">设为高价值群聊</button>
       <button type="button" id="action-sheet-copy">复制群 ID</button>
       <button type="button" id="action-sheet-cancel" class="ghost-btn">取消</button>
     </div>

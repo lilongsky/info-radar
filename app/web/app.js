@@ -135,6 +135,9 @@ const sourceLabels = new Map([
 const sourceIcons = new Map([
   ["bilibili", "📺"], ["coolapk", "📱"], ["xiaoheihe", "🎮"], ["wechat_mp", "📰"], ["manual", "📌"],
 ]);
+const chatChannelLabels = new Map([
+  ["wechat_group", "微信群"], ["qq_group", "QQ 群"], ["tg_group", "TG 群／频道"],
+]);
 const memoryTypeLabels = new Map([
   ["feedbacks", "反馈偏好"], ["entities", "实体记忆"], ["preferences", "偏好规则"], ["notes", "长期笔记"],
 ]);
@@ -233,6 +236,12 @@ function renderSourceCoverage(event, displayedSource = null) {
   return coverage;
 }
 
+function syncReportTierBadge(badge, event) {
+  const high = event.channel_tier === "high";
+  badge.textContent = high ? "★ 高价值群" : event.normal_breakout ? "破格精选" : "普通群";
+  badge.dataset.tier = high ? "high" : event.normal_breakout ? "breakout" : "normal";
+}
+
 function renderMeta(entry, video) {
   const bar = element("div", null, "event-meta");
   const badgeSource = entry.highlighted ? "manual" : entry.source;
@@ -240,6 +249,11 @@ function renderMeta(entry, video) {
   const badge = element("span", badgeText, "source-badge");
   if (badgeSource) badge.dataset.source = badgeSource;
   bar.append(badge, renderSourceCoverage(entry, badgeSource));
+  if (entry.channel_tier) {
+    const tierBadge = element("span", null, "channel-tier-badge report-tier-badge");
+    syncReportTierBadge(tierBadge, entry);
+    bar.append(tierBadge);
+  }
   if (entry.shared_app) {
     bar.append(element("span", `来自 ${entry.shared_app}`, "shared-app-badge"));
   }
@@ -712,6 +726,61 @@ readerDialog.addEventListener("close", () => {
 
 /* Event Card Actions & Feedback */
 const feedbackState = new Map();
+const pendingChannelTiers = new Set();
+
+function channelTierAction(row, suffix = "群") {
+  return row.tier === "high" ? `设为普通${suffix}` : `设为高价值${suffix}`;
+}
+
+async function toggleChannelTier(row) {
+  const key = sourceChannelKey(row);
+  if (pendingChannelTiers.has(key)) return;
+  pendingChannelTiers.add(key);
+  try {
+    const updated = await api("/api/channels/tiers", "PUT", {
+      source: row.source,
+      channel_id: row.channel_id,
+      channel_name: row.channel_name || "",
+      tier: row.tier === "high" ? "normal" : "high",
+    });
+    updateReportChannelTier(updated);
+    status(`「${updated.channel_name || updated.channel_id}」已设为${updated.tier === "high" ? "高价值群聊" : "普通群聊"}。`);
+    return updated;
+  } finally {
+    pendingChannelTiers.delete(key);
+  }
+}
+
+function syncChannelTierButton(button, row) {
+  const action = channelTierAction(row);
+  const name = row.channel_name || row.channel_id;
+  button.textContent = button.dataset.showChannelName === "true" ? `${action} · ${name}` : action;
+  button.setAttribute("aria-label", `${action}（${name}）`);
+}
+
+function channelTierButton(row, showChannelName = false, onChange) {
+  const button = createButton(null, "ghost-pill channel-tier-button");
+  button.dataset.channelTierKey = sourceChannelKey(row);
+  button.dataset.showChannelName = String(showChannelName);
+  syncChannelTierButton(button, row);
+  button.addEventListener("click", async () => {
+    if (button.getAttribute("aria-disabled") === "true") return;
+    button.setAttribute("aria-disabled", "true");
+    try {
+      const updated = await toggleChannelTier(row);
+      if (updated) {
+        row.tier = updated.tier;
+        syncChannelTierButton(button, row);
+        onChange?.();
+      }
+    } catch (error) {
+      status(error.message);
+    } finally {
+      button.removeAttribute("aria-disabled");
+    }
+  });
+  return button;
+}
 
 function resolvePrimaryUrl(event) {
   const sources = Array.isArray(event.sources) ? event.sources.filter(source => isHttpUrl(source?.url)) : [];
@@ -863,6 +932,9 @@ function renderEventFooter(event, video) {
 
   curate.append(...voteButtons);
   if (noteToggle) curate.append(noteToggle);
+  for (const channel of event.chat_channels || []) {
+    curate.append(channelTierButton(channel, event.chat_channels.length > 1));
+  }
 
   footer.append(actions, curate);
   wrapper.append(footer);
@@ -920,6 +992,30 @@ function renderEvent(event, images, mediaOptions) {
 /* Reports View (Single Active Edition + Dual-Column Rail on Desktop) */
 let latestReports = [];
 let activeReportIndex = 0;
+
+function updateReportChannelTier(updated) {
+  const key = sourceChannelKey(updated);
+  const active = latestReports[activeReportIndex];
+  const affected = new Map();
+  for (const report of latestReports) {
+    for (const event of report.content?.events || []) {
+      const channel = event.chat_channels?.find(row => sourceChannelKey(row) === key);
+      if (!channel) continue;
+      channel.tier = updated.tier;
+      event.channel_tier = event.chat_channels.some(row => row.tier === "high") ? "high" : "normal";
+      if (report === active) affected.set(event.memory_id, {event, channel});
+    }
+  }
+  for (const card of $("#reports").querySelectorAll("[data-report-event-id]")) {
+    const match = affected.get(card.dataset.reportEventId);
+    if (!match) continue;
+    const {event, channel} = match;
+    syncReportTierBadge(card.querySelector(".report-tier-badge"), event);
+    for (const button of card.querySelectorAll("[data-channel-tier-key]")) {
+      if (button.dataset.channelTierKey === key) syncChannelTierButton(button, channel);
+    }
+  }
+}
 
 function editionShortLabel(row) {
   const day = (row.day || "").slice(5) || row.day;
@@ -1174,10 +1270,14 @@ function renderActiveReport(focusTarget) {
     group.channels = new Set(group.events.map(event => event.channel_name).filter(Boolean));
     group.cards = group.events.map(event => {
       const images = proxyImages(event.images);
-      if (!images.length || eagerCards >= 2) return renderEvent(event, images);
-      const fetchPriority = eagerCards === 0 ? "high" : undefined;
-      eagerCards += 1;
-      return renderEvent(event, images, {loading: "eager", fetchPriority});
+      let mediaOptions;
+      if (images.length && eagerCards < 2) {
+        mediaOptions = {loading: "eager", fetchPriority: eagerCards === 0 ? "high" : undefined};
+        eagerCards += 1;
+      }
+      const card = renderEvent(event, images, mediaOptions);
+      if (event.chat_channels?.length) card.dataset.reportEventId = event.memory_id;
+      return card;
     });
 
     const summary = element("summary", null, "source-section-summary");
@@ -1352,10 +1452,95 @@ notesToggleMore.addEventListener("click", () => {
 });
 
 let memoryLoadVersion = 0;
+let reviewChannels = [];
+const tierReviewSearch = $("#channel-tier-search");
+const tierReviewList = $("#channel-tier-list");
+const tierReviewStatus = $("#channel-tier-status");
+const tierReviewFilters = [...$("#channel-tier-sources").querySelectorAll("button")];
+let tierReviewSource = "";
+
+function displayTierReviewStatus(message) {
+  tierReviewStatus.textContent = message;
+  tierReviewStatus.hidden = !message;
+}
+
+function matchesChannelSearch(row, keyword) {
+  return !keyword || (row.channel_name || "").toLowerCase().includes(keyword)
+    || (row.channel_id || "").toLowerCase().includes(keyword);
+}
+
+function renderTierReview() {
+  const keyword = tierReviewSearch.value.trim().toLowerCase();
+  const sections = [];
+  for (const [source, label] of chatChannelLabels) {
+    if (tierReviewSource && source !== tierReviewSource) continue;
+    const rows = reviewChannels.filter(row => row.source === source && matchesChannelSearch(row, keyword));
+    if (!rows.length) continue;
+    const group = element("div", null, "channel-tier-group");
+    const list = element("ul");
+    for (const row of rows) {
+      const item = element("li", null, "channel-tier-row");
+      const info = element("div", null, "channel-tier-info");
+      const activity = `近 7 天 ${numberFormat.format(row.recent_7d_count || 0)} 条消息 · ${numberFormat.format(row.recent_7d_topic_count || 0)} 个话题`;
+      info.append(element("strong", row.channel_name || row.channel_id), element("span", activity));
+      const actions = element("div", null, "channel-tier-actions");
+      const badge = element("span", null, "channel-tier-badge");
+      const syncBadge = () => {
+        badge.dataset.tier = row.tier;
+        badge.textContent = row.tier === "high" ? "★ 高价值" : "普通";
+      };
+      syncBadge();
+      actions.append(badge, channelTierButton(row, false, syncBadge));
+      item.append(info, actions);
+      list.append(item);
+    }
+    group.append(element("h4", label), list);
+    sections.push(group);
+  }
+  tierReviewList.replaceChildren(...sections);
+  tierReviewList.hidden = !sections.length;
+  displayTierReviewStatus(sections.length ? "" : "没有匹配的群聊。");
+}
+
+async function loadTierReview(version) {
+  reviewChannels = [];
+  tierReviewSearch.disabled = true;
+  tierReviewFilters.forEach(button => { button.disabled = true; });
+  tierReviewList.hidden = true;
+  displayTierReviewStatus("正在读取群聊…");
+  try {
+    const payload = await api("/api/channels/tiers");
+    if (version !== memoryLoadVersion || currentView !== "memory") return;
+    const channels = new Map(payload.active_channels.map(row => [sourceChannelKey(row), row]));
+    for (const row of payload.items) {
+      const key = sourceChannelKey(row);
+      if (!channels.has(key)) channels.set(key, row);
+    }
+    reviewChannels = [...channels.values()];
+    renderTierReview();
+  } catch (error) {
+    if (version === memoryLoadVersion && currentView === "memory") displayTierReviewStatus(error.message);
+  } finally {
+    if (version === memoryLoadVersion && currentView === "memory") {
+      tierReviewSearch.disabled = false;
+      tierReviewFilters.forEach(button => { button.disabled = false; });
+    }
+  }
+}
+
+for (const button of tierReviewFilters) {
+  button.addEventListener("click", () => {
+    tierReviewSource = button.dataset.tierSource;
+    for (const peer of tierReviewFilters) peer.setAttribute("aria-pressed", String(peer === button));
+    renderTierReview();
+  });
+}
+tierReviewSearch.addEventListener("input", renderTierReview);
+
 async function memory() {
   const loadVersion = ++memoryLoadVersion;
   noteSelectVersion += 1;
-  const [rules, index] = await Promise.all([api("/api/constitution"), api("/api/memory/index")]);
+  const [rules, index] = await Promise.all([api("/api/constitution"), api("/api/memory/index"), loadTierReview(loadVersion)]);
   if (loadVersion !== memoryLoadVersion || currentView !== "memory") return;
   $("#constitution").value = rules.text;
   selectedNote = undefined;
@@ -1441,7 +1626,7 @@ collectRefresh?.addEventListener("click", async () => {
 /* Watermarks Health Dashboard, Collapsible Groups & Local Blacklist */
 const watermarkGroupsStorageKey = "radar-watermark-groups-open";
 const collapsibleWatermarkSources = new Set(["wechat_group", "qq_group", "wechat_mp", "tg_group", "email"]);
-const blacklistableSources = new Set(["qq_group", "wechat_group", "tg_group"]);
+const blacklistableSources = new Set(chatChannelLabels.keys());
 const watermarkGroupOrder = ["wechat_group", "qq_group", "wechat_mp", "tg_group", "email"];
 const watermarkGroupTitles = new Map([
   ["wechat_group", "微信群"],
@@ -1458,6 +1643,7 @@ const watermarkGroupUnits = new Map([
   ["email", "个邮箱"],
 ]);
 const watermarkGroupQueries = new Map();
+const watermarkGroupFilters = new Map();
 
 function loadOpenWatermarkGroups() {
   try {
@@ -1481,16 +1667,19 @@ const ctxMenuBadge = $("#ctx-menu-badge");
 const ctxMenuTitle = $("#ctx-menu-title");
 const ctxMenuSub = $("#ctx-menu-sub");
 const ctxMenuBlacklist = $("#ctx-menu-blacklist");
+const ctxMenuTier = $("#ctx-menu-tier");
 const ctxMenuCopy = $("#ctx-menu-copy");
 const channelActionSheet = $("#channel-action-sheet");
 const actionSheetBadge = $("#action-sheet-badge");
 const actionSheetTitle = $("#action-sheet-title");
 const actionSheetMeta = $("#action-sheet-meta");
 const actionSheetBlacklist = $("#action-sheet-blacklist");
+const actionSheetTier = $("#action-sheet-tier");
 const actionSheetCopy = $("#action-sheet-copy");
 const actionSheetCancel = $("#action-sheet-cancel");
 
 let activeContextRow;
+let activeContextTrigger;
 let activeSheetRow;
 let activeSheetTrigger;
 let activeSwipedItem;
@@ -1512,9 +1701,12 @@ function closeSwipeItem(item = activeSwipedItem) {
   if (activeSwipedItem === item) activeSwipedItem = undefined;
 }
 
-function closeChannelContextMenu() {
+function closeChannelContextMenu(restoreFocus = false) {
   if (!channelContextMenu || channelContextMenu.hidden) return;
   channelContextMenu.hidden = true;
+  activeContextTrigger?.setAttribute("aria-expanded", "false");
+  if (restoreFocus === true) activeContextTrigger?.focus({preventScroll: true});
+  activeContextTrigger = undefined;
   activeContextRow = undefined;
 }
 
@@ -1537,11 +1729,15 @@ function populateChannelDialogMeta(badgeEl, titleEl, metaEl, row) {
   metaEl.textContent = `ID: ${row.channel_id}`;
 }
 
-function openChannelContextMenu(row, clientX, clientY) {
+function openChannelContextMenu(row, clientX, clientY, trigger) {
   closeSwipeItem();
   closeChannelActionSheet();
+  closeChannelContextMenu();
   activeContextRow = row;
+  activeContextTrigger = trigger;
+  trigger.setAttribute("aria-expanded", "true");
   populateChannelDialogMeta(ctxMenuBadge, ctxMenuTitle, ctxMenuSub, row);
+  ctxMenuTier.textContent = channelTierAction(row, "群聊");
   channelContextMenu.hidden = false;
   channelContextMenu.style.left = "0px";
   channelContextMenu.style.top = "0px";
@@ -1559,7 +1755,9 @@ function openChannelActionSheet(row, trigger) {
   closeChannelContextMenu();
   activeSheetRow = row;
   activeSheetTrigger = trigger;
+  trigger.setAttribute("aria-expanded", "true");
   populateChannelDialogMeta(actionSheetBadge, actionSheetTitle, actionSheetMeta, row);
+  actionSheetTier.textContent = channelTierAction(row, "群聊");
   if (!channelActionSheet.open) channelActionSheet.showModal();
 }
 
@@ -1573,6 +1771,16 @@ async function copyChannelId(row) {
     }
   } catch {}
   status(`群 ID：${row.channel_id}`, {duration: 5000});
+}
+
+async function changeWatermarkTier(row) {
+  if (!row) return;
+  try {
+    const updated = await toggleChannelTier(row);
+    if (updated && currentView === "sources") await watermarks({focusChannel: updated});
+  } catch (error) {
+    status(error.message);
+  }
 }
 
 async function blacklistChannel(row) {
@@ -1618,15 +1826,25 @@ ctxMenuBlacklist.addEventListener("click", () => {
   closeChannelContextMenu();
   blacklistChannel(target);
 });
+ctxMenuTier.addEventListener("click", () => {
+  const target = activeContextRow;
+  closeChannelContextMenu(true);
+  changeWatermarkTier(target);
+});
 ctxMenuCopy.addEventListener("click", () => {
   const target = activeContextRow;
-  closeChannelContextMenu();
+  closeChannelContextMenu(true);
   copyChannelId(target);
 });
 actionSheetBlacklist.addEventListener("click", () => {
   const target = activeSheetRow;
   closeChannelActionSheet();
   blacklistChannel(target);
+});
+actionSheetTier.addEventListener("click", () => {
+  const target = activeSheetRow;
+  closeChannelActionSheet();
+  changeWatermarkTier(target);
 });
 actionSheetCopy.addEventListener("click", () => {
   const target = activeSheetRow;
@@ -1639,8 +1857,23 @@ channelActionSheet.addEventListener("click", event => {
 });
 channelActionSheet.addEventListener("close", () => {
   activeSheetRow = undefined;
+  activeSheetTrigger?.setAttribute("aria-expanded", "false");
   activeSheetTrigger?.focus({preventScroll: true});
   activeSheetTrigger = undefined;
+});
+
+channelContextMenu.addEventListener("keydown", event => {
+  if (event.key === "Tab") {
+    closeChannelContextMenu(true);
+    return;
+  }
+  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+  const items = [...channelContextMenu.querySelectorAll("[role=menuitem]")];
+  const index = items.indexOf(document.activeElement);
+  const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+    : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+  event.preventDefault();
+  items[next].focus();
 });
 
 document.addEventListener("pointerdown", event => {
@@ -1653,7 +1886,7 @@ document.addEventListener("pointerdown", event => {
 });
 document.addEventListener("keydown", event => {
   if (event.key === "Escape") {
-    closeChannelContextMenu();
+    closeChannelContextMenu(true);
     closeSwipeItem();
   }
 });
@@ -1681,7 +1914,8 @@ function attachManageableGestures(swipeItem, card, row, menuBtn) {
 
   card.addEventListener("contextmenu", event => {
     event.preventDefault();
-    openChannelContextMenu(row, event.clientX, event.clientY);
+    if (isMobileViewport()) openChannelActionSheet(row, menuBtn);
+    else openChannelContextMenu(row, event.clientX, event.clientY, menuBtn);
   });
 
   card.addEventListener("touchstart", event => {
@@ -1767,6 +2001,13 @@ function attachManageableGestures(swipeItem, card, row, menuBtn) {
   });
 }
 
+function watermarkState(row) {
+  if (row.error) return ["error", "异常"];
+  if (row.overdue) return ["warn", "超时"];
+  if (row.is_passive_channel && row.recent_24h_count === 0) return ["neutral", "静默"];
+  return ["ok", "正常"];
+}
+
 function buildWatermarkCard(row) {
   const manageable = blacklistableSources.has(row.source) && !row.is_sync_heartbeat;
   const card = element(manageable ? "div" : "li", null, manageable ? "watermark-card is-manageable" : "watermark-card");
@@ -1778,33 +2019,24 @@ function buildWatermarkCard(row) {
   titleSpan.title = row.channel_name;
   name.append(badge, titleSpan);
 
-  let stateText = "正常";
-  let stateClass = "ok";
-  if (row.error) {
-    stateText = "异常";
-    stateClass = "error";
-  } else if (row.overdue) {
-    stateText = "超时";
-    stateClass = "warn";
-  } else if (row.is_passive_channel && row.recent_24h_count === 0) {
-    stateText = "静默";
-    stateClass = "neutral";
-  }
-
+  const [stateClass, stateText] = watermarkState(row);
   const topRight = element("div", null, "watermark-top-right");
   topRight.append(element("span", stateText, `status-pill ${stateClass}`));
   let menuBtn;
   if (manageable) {
     menuBtn = createButton("⋯", "watermark-menu-btn");
-    menuBtn.setAttribute("aria-label", `管理 ${row.channel_name}`);
-    menuBtn.title = "更多操作（右键 / 长按 / 左滑可拉黑）";
+    menuBtn.dataset.channelKey = sourceChannelKey(row);
+    menuBtn.setAttribute("aria-label", `管理 ${row.channel_name || row.channel_id}`);
+    menuBtn.setAttribute("aria-haspopup", isMobileViewport() ? "dialog" : "menu");
+    menuBtn.setAttribute("aria-expanded", "false");
+    menuBtn.title = "更多操作";
     menuBtn.addEventListener("click", event => {
       event.stopPropagation();
       if (isMobileViewport()) {
         openChannelActionSheet(row, menuBtn);
       } else {
         const rect = menuBtn.getBoundingClientRect();
-        openChannelContextMenu(row, rect.left, rect.bottom + 6);
+        openChannelContextMenu(row, rect.left, rect.bottom + 6, menuBtn);
       }
     });
     topRight.append(menuBtn);
@@ -1820,6 +2052,11 @@ function buildWatermarkCard(row) {
   if (row.is_active_feed) meta.append(element("span", "we-mp-rss 主动拉取"));
   if (!row.is_sync_heartbeat && Number.isFinite(row.recent_24h_count)) {
     meta.append(element("span", `近 24h 入库 ${numberFormat.format(row.recent_24h_count)} 条`));
+  }
+  if (manageable && row.tier === "high") {
+    const tierBadge = element("span", "★ 高价值", "channel-tier-badge");
+    tierBadge.dataset.tier = "high";
+    meta.append(tierBadge);
   }
   card.append(top, meta);
   if (row.error) card.append(element("p", row.error, "watermark-error"));
@@ -1943,13 +2180,11 @@ function buildWatermarkGroup(source, sourceRows, blacklistedCount) {
   const grid = element("ul", null, "watermark-grid");
   const sortedRows = [...channelRows].sort((a, b) => watermarkPriority(a) - watermarkPriority(b));
 
-  const renderFiltered = queryText => {
-    const keyword = (queryText || "").trim().toLowerCase();
-    const filtered = keyword
-      ? sortedRows.filter(row =>
-        (row.channel_name || "").toLowerCase().includes(keyword)
-        || (row.channel_id || "").toLowerCase().includes(keyword))
-      : sortedRows;
+  const renderFiltered = () => {
+    const keyword = (watermarkGroupQueries.get(source) || "").trim().toLowerCase();
+    const filter = watermarkGroupFilters.get(source) || "";
+    const filtered = sortedRows.filter(row => matchesChannelSearch(row, keyword)
+      && (!filter || (filter === "high" ? row.tier === "high" : watermarkState(row)[0] === filter)));
     if (!filtered.length) {
       grid.replaceChildren(element("li", "没有匹配的群聊或通道。", "watermark-empty"));
       return;
@@ -1967,18 +2202,31 @@ function buildWatermarkGroup(source, sourceRows, blacklistedCount) {
       input.value = watermarkGroupQueries.get(source) || "";
       input.addEventListener("input", () => {
         watermarkGroupQueries.set(source, input.value);
-        renderFiltered(input.value);
+        renderFiltered();
       });
       toolbar.append(input);
     }
     if (showHint) {
-      toolbar.append(element("span", "桌面右键 / 手机长按或左滑 / 点 ⋯ 可拉黑群", "watermark-hint"));
+      const filter = element("select", null, "watermark-status-filter");
+      filter.setAttribute("aria-label", `按等级或状态筛选${groupTitle}`);
+      for (const [value, label] of [["", "全部通道"], ["high", "只看高价值"], ["ok", "正常"],
+        ["neutral", "静默"], ["warn", "超时"], ["error", "异常"]]) {
+        const option = element("option", label);
+        option.value = value;
+        filter.append(option);
+      }
+      filter.value = watermarkGroupFilters.get(source) || "";
+      filter.addEventListener("change", () => {
+        watermarkGroupFilters.set(source, filter.value);
+        renderFiltered();
+      });
+      toolbar.append(filter, element("span", "点 ⋯、右键或长按可调整分级或拉黑", "watermark-hint"));
     }
     body.append(toolbar);
   }
 
   if (channelRows.length) {
-    renderFiltered(watermarkGroupQueries.get(source) || "");
+    renderFiltered();
     body.append(grid);
   } else {
     body.append(element("p", "暂无已同步的群聊明细。", "watermark-hint"));
@@ -2061,7 +2309,7 @@ function renderBlacklistDrawer(items) {
   host.replaceChildren(details);
 }
 
-async function watermarks() {
+async function watermarks({focusChannel} = {}) {
   const container = $("#watermarks");
   const summaryPill = $("#health-summary");
   closeChannelMenus();
@@ -2137,6 +2385,12 @@ async function watermarks() {
     nodes.push(emptyGrid);
   }
   container.replaceChildren(...nodes);
+  if (focusChannel && currentView === "sources") {
+    const key = sourceChannelKey(focusChannel);
+    const button = [...container.querySelectorAll("[data-channel-key]")].find(node => node.dataset.channelKey === key);
+    const filter = renderedGroupDetails.find(node => node.dataset.source === focusChannel.source)?.querySelector("select");
+    (button || filter)?.focus({preventScroll: true});
+  }
   const drawerCounts = $("#health-drawer-counts");
   if (drawerCounts) {
     const countParts = [

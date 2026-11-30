@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -9,6 +9,8 @@ Source = Literal[
     "qq_group", "wechat_group", "tg_group", "bilibili", "xiaoheihe",
     "coolapk", "wechat_mp", "email", "xiaohongshu", "manual",
 ]
+ChannelTierSource = Literal["wechat_group", "qq_group", "tg_group"]
+CHANNEL_TIER_SOURCES = get_args(ChannelTierSource)
 
 OFFLINE_SYNC_CHANNEL_ID = "__offline_sync__"
 OFFLINE_SYNC_LABELS = {

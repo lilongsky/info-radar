@@ -54,10 +54,15 @@ _DATE_FORMATS = (
 )
 _CURRENCY_CODES = {"usd": "美元", "cny": "元", "rmb": "元", "eur": "欧元", "gbp": "英镑", "jpy": "日元", "hkd": "港元"}
 _CURRENCY_SYMBOLS = {"us$": "美元", "hk$": "港元", "jp¥": "日元", "$": "美元", "¥": "元", "€": "欧元", "£": "英镑"}
-_CURRENCY_ALIASES = _CURRENCY_CODES | _CURRENCY_SYMBOLS | {"人民币": "元", "块钱": "元", "港币": "港元", "円": "日元"}
+_CURRENCY_ALIASES = _CURRENCY_CODES | _CURRENCY_SYMBOLS | {
+    "人民币": "元", "块钱": "元", "块": "元", "美刀": "美元", "刀": "美元", "港币": "港元", "円": "日元",
+}
 _CURRENCY_CODE = rf"(?:{'|'.join(_CURRENCY_CODES)})"
 _CURRENCY_SYMBOL = rf"(?:{'|'.join(map(re.escape, _CURRENCY_SYMBOLS))})"
-_YUAN_UNIT = r"元(?!素|组|件|宇宙)|块钱"
+# Colloquial prices can be followed by a product or billing period. Exclude common non-currency uses.
+_YUAN_UNIT = (r"元(?!素|组|件|宇宙)|块钱|"
+              r"块(?!链|状|头|根|板|地|砖|肉|糖|冰|饼|表|硬|磁|电|屏|膜|卡|石|木|铁|布|玉|金|银|铜)")
+_DOLLAR_UNIT = r"美元|美刀|刀(?!片|口|锋|法|疤|剑|子|叉|客|枪|柄|背|尖|刃)"
 _MEASUREMENTS = re.compile(
     rf"(?<![0-9.])(?P<left>\d{{1,3}})[ \t]*:[ \t]*(?P<right>\d{{1,2}})(?![0-9]|\.[0-9])"
     rf"|(?P<currency>人民币|{_CURRENCY_SYMBOL}|(?<![a-z0-9_]){_CURRENCY_CODE})"
@@ -65,7 +70,7 @@ _MEASUREMENTS = re.compile(
     rf"|(?<![0-9.])(?P<paid>{_NUMBER})(?=[ \t]*(?:收了|买到|买下|入手|到手|购入|成交))"
     rf"|百分之[ \t]*(?P<percent>{_NUMBER})"
     rf"|(?<![0-9.])(?P<value>{_NUMBER})[ \t]*"
-    rf"(?P<unit>%|percent(?![a-z])|{_YUAN_UNIT}|人民币|美元|欧元|英镑|日元|港元|港币|円|"
+    rf"(?P<unit>%|percent(?![a-z])|{_YUAN_UNIT}|人民币|{_DOLLAR_UNIT}|欧元|英镑|日元|港元|港币|円|"
     rf"{_CURRENCY_CODE}(?![a-z0-9_])|{_CURRENCY_SYMBOL}(?![ \t]*[+-]?\d)|倍|分钟|小时|"
     r"成(?!功|本|长|绩|分|交|员|为|熟|色|型))"
 )
@@ -98,6 +103,7 @@ _PARAPHRASES = tuple((re.compile(pattern), replacement) for pattern, replacement
     (r"\bmandatory\b", "required"),
     (r"查询中|正在(?:查询|调查|排查)", " investigation "),
 ))
+_NO_OVERLAP = "lacks overlap with current material"
 
 
 def _normalized(text: str) -> str:
@@ -269,9 +275,9 @@ def has_content_overlap(evidence: str, values: Sequence[str]) -> bool:
                for value in values for sentence in SENTENCE_BREAK.split(value))
 
 
-def check_grounding(evidence: str, title: str, summaries: Sequence[str], points: Sequence[str], *,
-                    video_features: Set[str] | None = None,
-                    allow_summary_title: bool = False) -> tuple[str | None, list[str]]:
+def _check_grounding(evidence: str, title: str, summaries: Sequence[str], points: Sequence[str], *,
+                     video_features: Set[str] | None = None, allow_summary_title: bool = False,
+                     trim_summary: bool = False) -> tuple[str | None, list[str], list[str]]:
     source = _normalized(evidence)
     features = source_video_features(evidence) if video_features is None else video_features
     source_ids = _video_ids(evidence)
@@ -295,7 +301,7 @@ def check_grounding(evidence: str, title: str, summaries: Sequence[str], points:
             return None
         if supporting_summary and _overlaps(text, supporting_summary, _terms(supporting_summary), 0):
             return None
-        return "lacks overlap with current material"
+        return _NO_OVERLAP
 
     def first_issue(value: str, supporting_summary: str = "") -> str | None:
         for sentence in SENTENCE_BREAK.split(value):
@@ -303,14 +309,49 @@ def check_grounding(evidence: str, title: str, summaries: Sequence[str], points:
                 return reason
         return None
 
+    grounded_sentences, checked_summaries = [], []
     for summary in summaries:
-        if reason := first_issue(summary):
-            return f"summary {reason}", []
+        sentences = [sentence for sentence in SENTENCE_BREAK.split(summary) if sentence.strip()]
+        grounded = []
+        for sentence in sentences:
+            reason = issue(sentence)
+            if reason is None:
+                grounded.append(sentence)
+            elif reason != _NO_OVERLAP:
+                return f"summary {reason}", [], []
+        if len(grounded) != len(sentences):
+            if not trim_summary:
+                return f"summary {_NO_OVERLAP}", [], []
+            summary = "\n".join(grounded)
+        checked_summaries.append(summary)
+        grounded_sentences.extend(grounded)
+    if trim_summary and not grounded_sentences:
+        return f"summary {_NO_OVERLAP}", [], []
+
     # An analysis headline can reuse terms from sentences already checked against the material.
-    supporting_summary = _paraphrased(_normalized("\n".join(summaries))) if allow_summary_title else ""
+    supporting_summary = _paraphrased(_normalized("\n".join(grounded_sentences))) if allow_summary_title else ""
     if reason := first_issue(title, supporting_summary):
-        return f"title {reason}", []
-    return None, [point for point in points if first_issue(point) is None]
+        return f"title {reason}", [], []
+    return None, checked_summaries, [point for point in points if first_issue(point) is None]
+
+
+def check_grounding(evidence: str, title: str, summaries: Sequence[str], points: Sequence[str], *,
+                    video_features: Set[str] | None = None,
+                    allow_summary_title: bool = False) -> tuple[str | None, list[str]]:
+    issue, _, grounded_points = _check_grounding(
+        evidence, title, summaries, points, video_features=video_features, allow_summary_title=allow_summary_title,
+    )
+    return issue, grounded_points
+
+
+def filter_grounded_summary(
+    evidence: str, title: str, summary: str, points: Sequence[str],
+) -> tuple[str | None, str, list[str]]:
+    """Check Chat Map claims and trim summary sentences that only lack overlap."""
+    issue, summaries, grounded_points = _check_grounding(
+        evidence, title, [summary], points, allow_summary_title=True, trim_summary=True,
+    )
+    return issue, summaries[0] if summaries else "", grounded_points
 
 
 def grounded_entities(entities: Sequence[str], evidence: str) -> tuple[str, ...]:

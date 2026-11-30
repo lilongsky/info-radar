@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 
 import logging
 
@@ -29,8 +30,8 @@ from .pipeline.shortcut_ingest import ingest_shortcut, parse_shortcut_payload
 from .pipeline.shortcut_url import enrich_shortcut_url
 from .push.fallback_alert import overdue_sources
 from .push.webpush import notify, validate_subscription
-from .schemas import (OFFLINE_SYNC_CHANNEL_ID, WECHAT_MP_ACTIVE_FEED_ID,
-                      FeedbackInput, Source, is_offline_channel_watermark)
+from .schemas import (CHANNEL_TIER_SOURCES, OFFLINE_SYNC_CHANNEL_ID, WECHAT_MP_ACTIVE_FEED_ID,
+                      ChannelTierSource, FeedbackInput, Source, is_offline_channel_watermark)
 from .security import (SESSION_SECONDS, SIGNED_COOKIE, MediaRejected, _matches, identity, require_ingest,
                        require_pwa, session_value)
 from .vector_store import VectorStore
@@ -85,6 +86,13 @@ class ChannelBlacklistInput(BaseModel):
         if not cleaned:
             raise ValueError("channel_id must not be blank")
         return cleaned
+
+
+class ChannelTierInput(BaseModel):
+    source: ChannelTierSource
+    channel_id: str = Field(min_length=1, max_length=250)
+    channel_name: str = Field(default="", max_length=250)
+    tier: Literal["high", "normal"]
 
 
 def _report_overview(value: object, events: list[dict]) -> dict:
@@ -231,6 +239,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """, (actor, *ids))
             saved = {event["memory_id"]: event for event in events}
         items = db.event_items(list(ids), full=False)
+        channel_tiers = db.channel_tier_map() if ids else {}
 
         for report in reports:
             content = report["content"]
@@ -253,7 +262,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     meta=meta,
                 )
                 hydrated.append(hydrate_report_event(fields, items.get(event_id, []),
-                                                     has_full_content=stored.get("status") == "active"))
+                                                     has_full_content=stored.get("status") == "active",
+                                                     channel_tiers=channel_tiers))
             llm_enabled = content.get("llm_enabled")
             headline = content.get("headline")
             report["content"] = {
@@ -432,15 +442,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if received_at is not None and cutoff <= received_at <= moment:
                 counts[receipt["source"], receipt["channel_id"]] += 1
         rows = overdue_sources(db)
+        channel_tiers = db.channel_tier_map()
         for row in rows:
             source, channel_id = row["source"], row["channel_id"]
             row.pop("cursor", None)
             row["source_label"] = source_display_label(source)
+            row["tier"] = channel_tiers.get((source, channel_id), "normal")
             row["recent_24h_count"] = counts[source, channel_id]
             row["is_sync_heartbeat"] = channel_id == OFFLINE_SYNC_CHANNEL_ID
             row["is_passive_channel"] = is_offline_channel_watermark(source, channel_id)
             row["is_active_feed"] = source == "wechat_mp" and channel_id == WECHAT_MP_ACTIVE_FEED_ID
         return rows
+
+    @app.get("/api/channels/tiers")
+    def channel_tiers(_actor=Depends(user)):
+        items = db.list_channel_tiers()
+        configured = {(row["source"], row["channel_id"]): row["tier"] for row in items}
+        moment = datetime.now(timezone.utc)
+        activity = db.recent_channel_activity((moment - timedelta(days=7)).isoformat(timespec="seconds"),
+                                              moment.isoformat(timespec="seconds"))
+        by_source = {source: {"active": 0, "configured": 0, "high": 0, "normal": 0}
+                     for source in CHANNEL_TIER_SOURCES}
+        tiers = configured.copy()
+        for source, _ in configured:
+            by_source[source]["configured"] += 1
+        for row in activity:
+            key = row["source"], row["channel_id"]
+            row["tier"] = tiers.setdefault(key, "normal")
+            by_source[row["source"]]["active"] += 1
+        for (source, _), tier in tiers.items():
+            by_source[source][tier] += 1
+        return {"items": items, "by_source": by_source, "active_channels": activity, "window_days": 7}
+
+    @app.put("/api/channels/tiers")
+    def update_channel_tier(body: ChannelTierInput, _actor=Depends(user)):
+        try:
+            return db.set_channel_tier(body.source, body.channel_id, body.tier, body.channel_name)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
 
     @app.get("/api/channels/blacklist")
     def list_channel_blacklist(_actor=Depends(user)):
