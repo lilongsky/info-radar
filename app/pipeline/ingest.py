@@ -56,16 +56,17 @@ def _static_image(data: bytes, *, minimum_dimension: int = 150) -> tuple[str, in
 
 def ingest_image(data: bytes, source: str, settings: Settings, db: Database, ocr: OCR, *,
                  allow_vision: bool, sticker: bool = False, supplied: str = "", allow_unread: bool = False) -> dict | None:
-    minimum_dimension = 1 if source == "tg_group" else 150
+    minimum_dimension = 1 if source == "tg_group" else 40 if source == "email" else 150
     if sticker or (details := _static_image(data, minimum_dimension=minimum_dimension)) is None:
         return None
     ext, width, height = details
     try:
-        text, vision, _ = ocr.analyze_image(data, supplied=supplied, allow_vision=allow_vision)
+        options = {"minimum_dimension": 40} if source == "email" and min(width, height) < 150 else {}
+        text, vision, _ = ocr.analyze_image(data, supplied=supplied, allow_vision=allow_vision, **options)
     except OCRUnavailable:
-        if source != "tg_group" and not allow_unread:
+        if source not in {"tg_group", "email"} and not allow_unread:
             raise
-        # Keep Telegram attachments available for reading and for a later OCR retry.
+        # Keep attachments available for reading and for a later OCR retry.
         text = vision = ""
     url = media_cache.INGEST_URL_PREFIX + hashlib.sha256(data).hexdigest()
     media_id = db.register_media(url, source, role="inline")
@@ -93,16 +94,19 @@ def ingest(items: list[IngestItem], settings: Settings, db: Database, ocr: OCR |
     enrichments = []
     for item in eligible:
         refs = []
+        # Collected email attachments have a per-image limit rather than a shared request limit.
+        email_media = item.source == "email" and not strict_media
         for index, image in enumerate(item.images, start=1):
             size = _inline_size(image.ref)
             try:
-                if inline_size + size > MAX_INLINE_CHARS:
+                if not email_media and inline_size + size > MAX_INLINE_CHARS:
                     raise MediaRejected("Combined inline images exceed 20 MB")
                 data = image_bytes(image.ref, media, allowed_hosts)
                 if ref := ingest_image(data, item.source, settings, db, ocr, allow_vision=allow_vision,
                                        sticker=image.is_sticker, supplied=image.ocr_text, allow_unread=allow_unread):
                     refs.append(ref)
-                inline_size += size
+                if not email_media:
+                    inline_size += size
             except MediaRejected as error:
                 if strict_media:
                     raise

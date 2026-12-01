@@ -9,7 +9,6 @@ NAS_ROOT="$NAS_BACKUP_BASE/info-radar"
 NAS_QDRANT_ROOT="$NAS_BACKUP_BASE/infra-qdrant"
 LATEST_PTR="$NAS_BACKUP_BASE/macmini-latest-batch.txt"
 REQUIRED_IR_COLS=(info_radar_items info_radar_events info_radar_entities info_radar_feedbacks)
-REQUIRED_IR_CSV="info_radar_items,info_radar_events,info_radar_entities,info_radar_feedbacks"
 
 # 内核在进程退出时释放锁。锁文件保留在原位，手动和 launchd 使用同一把锁。
 mkdir -p "$BASE_DIR/data"
@@ -54,7 +53,7 @@ trap 'exit 143' TERM HUP
 echo "[$(date '+%F %T')] 冷备开始（batch=$RUN_TS）"
 STAGE_DIR="$(mktemp -d "$BASE_DIR/data/.backup_stage.${RUN_TS}.XXXXXX")"
 QSTAGE_DIR="$(mktemp -d "$BASE_DIR/data/.backup_stage.qdrant.${RUN_TS}.XXXXXX")"
-mkdir -p "$STAGE_DIR/wewe_rss_db" "$STAGE_DIR/we_mp_rss_db" "$STAGE_DIR/we_mp_rss_state" "$QSTAGE_DIR/collections"
+mkdir -p "$STAGE_DIR/wewe_rss_db" "$STAGE_DIR/we_mp_rss_db" "$STAGE_DIR/we_mp_rss_state"
 
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
 export RSYNC_RSH="ssh ${SSH_OPTS[*]}"
@@ -210,12 +209,11 @@ if value not in {"true", "false", "1", "0", "yes", "no"}:
 print(str(value in {"true", "1", "yes"}).lower())
 PY_CFG
 )"
-QDRANT_VER=""
-MANIFEST_ITEMS=""
-COLS=()
-if [ "$MEMORY_VECTOR_ENABLED" = true ]; then
-  QBASE="http://127.0.0.1:6333"
-  if ! curl --noproxy '*' -fsS --max-time 3 "$QBASE/readyz" >/dev/null 2>&1; then
+snapshot_qdrant() {
+  local qbase="http://127.0.0.1:6333" orb_state engine_ping cols_json col
+  local snap_url snap_json snap_name snap_bytes source_sha snap_path downloaded_bytes snap_sha
+  local -a qread=(curl --noproxy '*' -fsS --connect-timeout 3 --max-time 120 --retry 2 --retry-connrefused)
+  if ! curl --noproxy '*' -fsS --max-time 3 "$qbase/readyz" >/dev/null 2>&1; then
     echo "[$(date '+%F %T')] 等待本机 Qdrant 就绪" >&2
     # GUI 已登录不代表容器引擎已启动。探测 OrbStack 自己的 Docker 引擎。
     orb_state="$(timeout 5 orbctl status 2>/dev/null || true)"
@@ -224,70 +222,82 @@ if [ "$MEMORY_VECTOR_ENABLED" = true ]; then
       echo "[$(date '+%F %T')] OrbStack 容器引擎未就绪，尝试启动" >&2
       timeout 60 orbctl start || echo "WARN: OrbStack 启动命令未成功，继续探测就绪状态" >&2
     fi
-    if ! curl --noproxy '*' -fsS --connect-timeout 2 --max-time 4 --retry 24 --retry-all-errors --retry-delay 5 --retry-max-time 120 "$QBASE/readyz" >/dev/null; then
+    if ! curl --noproxy '*' -fsS --connect-timeout 2 --max-time 4 --retry 24 --retry-all-errors --retry-delay 5 --retry-max-time 120 "$qbase/readyz" >/dev/null; then
       retry_dependency=qdrant
-      echo "[$(date '+%F %T')] ERROR: Qdrant 就绪等待超时，本批次未发布" >&2
-      exit 4
+      qdrant_reason="Qdrant 就绪等待超时"
+      return 1
     fi
   fi
-  QREAD=(curl --noproxy '*' -fsS --connect-timeout 3 --max-time 120 --retry 2 --retry-connrefused)
-  QROOT="$("${QREAD[@]}" "$QBASE/")"
-  QDRANT_VER="$(jq -er '.version' <<< "$QROOT")"
-  COLS_JSON="$("${QREAD[@]}" "$QBASE/collections")"
+  qdrant_reason="无法读取有效的 Qdrant 版本"
+  QDRANT_VER="$("${qread[@]}" "$qbase/" | jq -er '.version | strings | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))')" || return 1
+  qdrant_reason="无法读取 Qdrant 集合"
+  cols_json="$("${qread[@]}" "$qbase/collections")" || return 1
   for col in "${REQUIRED_IR_COLS[@]}"; do
-    if ! jq -e --arg col "$col" 'any(.result.collections[]; .name == $col)' <<< "$COLS_JSON" >/dev/null; then
-      echo "ERROR: 缺少必需集合 $col，本批次未发布" >&2
-      exit 1
+    if ! jq -e --arg col "$col" 'any(.result.collections[]; .name == $col)' <<< "$cols_json" >/dev/null; then
+      qdrant_reason="缺少必需集合 $col"
+      return 1
     fi
-    COLS+=("$col")
   done
-  for col in "${COLS[@]}"; do
-    SNAP_URL="$QBASE/collections/$col/snapshots"
-    SNAP_JSON="$(curl --noproxy '*' -sfS --max-time 180 -X POST "$SNAP_URL")"
-    SNAP_NAME="$(printf '%s' "$SNAP_JSON" | jq -er '.result.name')"
-    [[ "$SNAP_NAME" == [a-zA-Z0-9_-]*.snapshot && "$SNAP_NAME" != *[^a-zA-Z0-9._-]* ]]
-    SNAP_CLEANUP_URL="$SNAP_URL/$SNAP_NAME"
-    SNAP_BYTES="$(jq -er '.result.size | numbers | select(. > 0 and . == floor)' <<< "$SNAP_JSON")"
-    SOURCE_SHA="$(jq -r '.result.checksum // empty' <<< "$SNAP_JSON")"
-    mkdir -p "$QSTAGE_DIR/collections/$col"
-    SNAP_PATH="$QSTAGE_DIR/collections/$col/$SNAP_NAME"
-    "${QREAD[@]}" "$SNAP_CLEANUP_URL" -o "$SNAP_PATH"
-    if (( $(wc -c < "$SNAP_PATH") != SNAP_BYTES )); then
-      echo "ERROR: $col 下载长度与 Qdrant 快照元数据不符" >&2
-      exit 1
+  for col in "${REQUIRED_IR_COLS[@]}"; do
+    qdrant_reason="集合 $col 快照创建或元数据校验失败"
+    snap_url="$qbase/collections/$col/snapshots"
+    snap_json="$(curl --noproxy '*' -sfS --max-time 180 -X POST "$snap_url")" || return 1
+    snap_name="$(jq -er '.result.name | strings' <<< "$snap_json")" || return 1
+    [[ "$snap_name" == [a-zA-Z0-9_-]*.snapshot && "$snap_name" != *[^a-zA-Z0-9._-]* ]] || return 1
+    SNAP_CLEANUP_URL="$snap_url/$snap_name"
+    snap_bytes="$(jq -er '.result.size | numbers | select(. > 0 and . == floor)' <<< "$snap_json")" || return 1
+    source_sha="$(jq -r '.result.checksum // empty' <<< "$snap_json")" || return 1
+
+    qdrant_reason="集合 $col 快照下载或校验失败"
+    mkdir -p "$QSTAGE_DIR/collections/$col" || return 1
+    snap_path="$QSTAGE_DIR/collections/$col/$snap_name"
+    "${qread[@]}" "$SNAP_CLEANUP_URL" -o "$snap_path" || return 1
+    downloaded_bytes="$(wc -c < "$snap_path")" || return 1
+    if (( downloaded_bytes != snap_bytes )); then
+      qdrant_reason="$col 下载长度与 Qdrant 快照元数据不符"
+      return 1
     fi
-    SNAP_SHA="$(shasum -a 256 "$SNAP_PATH" | awk '{print $1}')"
-    if [[ -n "$SOURCE_SHA" && "$SNAP_SHA" != "$SOURCE_SHA" ]]; then
-      echo "ERROR: $col 下载文件与 Qdrant 源端 SHA-256 不符" >&2
-      exit 1
+    snap_sha="$(shasum -a 256 "$snap_path" | awk '{print $1}')" || return 1
+    if [[ -n "$source_sha" && "$snap_sha" != "$source_sha" ]]; then
+      qdrant_reason="$col 下载文件与 Qdrant 源端 SHA-256 不符"
+      return 1
     fi
-    curl --noproxy '*' -sfS --max-time 15 -X DELETE "$SNAP_CLEANUP_URL" >/dev/null
+    qdrant_reason="集合 $col 服务端临时快照清理失败"
+    curl --noproxy '*' -sfS --max-time 15 -X DELETE "$SNAP_CLEANUP_URL" >/dev/null || return 1
     SNAP_CLEANUP_URL=""
-    MANIFEST_ITEMS="${MANIFEST_ITEMS}${col}|${SNAP_NAME}|${SNAP_SHA}"$'\n'
+    MANIFEST_ITEMS="${MANIFEST_ITEMS}${col}|${snap_name}|${snap_sha}"$'\n'
   done
-else
-  REQUIRED_IR_CSV=""
+}
+
+qdrant_status=disabled
+qdrant_reason=""
+QDRANT_VER=""
+MANIFEST_ITEMS=""
+if [[ "$MEMORY_VECTOR_ENABLED" == true ]]; then
+  if snapshot_qdrant; then
+    qdrant_status=healthy
+    qdrant_reason=""
+  else
+    qdrant_status=degraded
+    QDRANT_VER=""
+    MANIFEST_ITEMS=""
+    echo "[$(date '+%F %T')] WARN: Qdrant 备份降级（$qdrant_reason），继续发布雷达数据备份" >&2
+  fi
 fi
 
-# 5. 发布前齐备性总门禁 + 生成同批次 manifest.json（任何必需项或哈希校验失败直接阻断，绝不传 NAS）
+# 5. 校验必需的本机文件并生成批次清单
 phase="生成清单"
-python3 -E - "$STAGE_DIR" "$QSTAGE_DIR" "$RUN_TS" "$QDRANT_VER" "$DB_SHA256" "$ENV_SHA256" "$WEWE_ITEMS" "$MANIFEST_ITEMS" "$REQUIRED_IR_CSV" "$MEMORY_VECTOR_ENABLED" << 'PY'
-import hashlib, json, pathlib, sys
+python3 -E - "$BASE_DIR/scripts" "$STAGE_DIR" "$QSTAGE_DIR" "$RUN_TS" "$qdrant_status" "$qdrant_reason" "$QDRANT_VER" \
+  "$DB_SHA256" "$ENV_SHA256" "$WEWE_ITEMS" "$MANIFEST_ITEMS" "${(j:,:)REQUIRED_IR_COLS}" "$MEMORY_VECTOR_ENABLED" << 'PY'
+import json, pathlib, sys
 
-stage_dir = pathlib.Path(sys.argv[1])
-qstage_dir = pathlib.Path(sys.argv[2])
-run_ts, qver, db_sha, env_sha, raw_wewe, raw_items, req_csv, vector_flag = sys.argv[3:11]
-vector_enabled = vector_flag == "true"
-required_cols = [c.strip() for c in req_csv.split(",") if c.strip()]
+sys.path.insert(0, sys.argv[1])
+from verify_backup import sha256_file
 
-def sha256_file(p: pathlib.Path) -> str:
-    h = hashlib.sha256()
-    with p.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+stage_dir, qstage_dir = map(pathlib.Path, sys.argv[2:4])
+run_ts, qstatus, qreason, qver, db_sha, env_sha, raw_wewe, raw_items, req_csv, vector_flag = sys.argv[4:]
+required_cols = req_csv.split(",") if qstatus == "healthy" else []
 
-assert qver or not vector_enabled, "Qdrant 版本号为空"
 db_file = stage_dir / "radar.db"
 assert db_file.is_file() and db_file.stat().st_size > 0, "暂存区缺少 radar.db"
 assert db_sha and sha256_file(db_file) == db_sha, "radar.db SHA256 校验失败"
@@ -305,15 +315,9 @@ for line in raw_wewe.strip().splitlines():
         wewe_map[name] = {"sha256": sha}
 
 qmap = {}
-for line in raw_items.strip().splitlines():
-    if "|" in line:
-        col, fname, sha = line.split("|", 2)
-        sp = qstage_dir / "collections" / col / fname
-        assert sp.is_file() and sp.stat().st_size > 0 and sha256_file(sp) == sha, f"集合快照 {col}/{fname} 校验失败"
-        qmap[col] = {"file": fname, "sha256": sha}
-
-missing_cols = [c for c in required_cols if c not in qmap]
-assert not missing_cols, f"缺少必需信息雷达集合快照，拒绝发布批次: {missing_cols}"
+for line in raw_items.splitlines():
+    col, fname, sha = line.split("|", 2)
+    qmap[col] = {"file": fname, "sha256": sha}
 
 mirror_files = {
     p.relative_to(stage_dir).as_posix(): sha256_file(p)
@@ -327,8 +331,10 @@ we_mp_rss_db = stage_dir / "we_mp_rss_db"
 
 doc = {
     "batch": run_ts,
+    "qdrant_status": qstatus,
+    "qdrant_reason": qreason or None,
     "qdrant_version": qver or None,
-    "memory_vector_enabled": vector_enabled,
+    "memory_vector_enabled": vector_flag == "true",
     "radar_db_sha256": db_sha,
     "env_backup_sha256": env_sha,
     "required_info_radar_collections": required_cols,
@@ -344,19 +350,27 @@ doc = {
     "memory_files": memory_files,
     "mirror_files": mirror_files,
 }
-for out in (stage_dir / "manifest.json", qstage_dir / "manifest.json"):
-    out.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+manifest = json.dumps(doc, ensure_ascii=False, indent=2)
+(stage_dir / "manifest.json").write_text(manifest, encoding="utf-8")
+if qstatus != "degraded":
+    (qstage_dir / "manifest.json").write_text(manifest, encoding="utf-8")
 PY
 
-# 6. 门禁全部通过后才上传双边批次目录（此时仍未更新单一批次指针）
+# 6. 先上传备份批次，再校验 NAS 副本
 # 独占新批次号，即使同秒重试也不能写入已有的批次目录。
-phase="上传双侧批次"
-ssh "${SSH_OPTS[@]}" nas-backup "mkdir '$NAS_ROOT/runs/$RUN_TS' && mkdir '$NAS_QDRANT_ROOT/runs/$RUN_TS'"
+phase="上传备份批次"
+create_batch="mkdir '$NAS_ROOT/runs/$RUN_TS'"
+if [[ "$qdrant_status" != degraded ]]; then
+  create_batch+=" && mkdir '$NAS_QDRANT_ROOT/runs/$RUN_TS'"
+fi
+ssh "${SSH_OPTS[@]}" nas-backup "$create_batch"
 rsync -az --timeout=120 "${LINK_DEST_OPT[@]}" \
   --exclude '/radar.db-wal' --exclude '/radar.db-shm' \
   --exclude '/wewe_rss_db/*-wal' --exclude '/wewe_rss_db/*-shm' \
   "$STAGE_DIR/" "nas-backup:$NAS_ROOT/runs/$RUN_TS/"
-rsync -az --timeout=120 "$QSTAGE_DIR/" "nas-backup:$NAS_QDRANT_ROOT/runs/$RUN_TS/"
+if [[ "$qdrant_status" != degraded ]]; then
+  rsync -az --timeout=120 "$QSTAGE_DIR/" "nas-backup:$NAS_QDRANT_ROOT/runs/$RUN_TS/"
+fi
 
 # 在目标盘独立重读清单、文件哈希和 SQLite。失败时保留原发布指针。
 phase="NAS 校验"
@@ -377,7 +391,7 @@ mv -f -- "$candidate" "$2"
 WEEKLY
 fi
 
-# 8. 双侧批次与本次所需的周归档均已验证，可以切换唯一批次指针。
+# 8. 备份批次与本次所需的周归档均已验证，可以切换唯一批次指针。
 phase="切换发布指针"
 ssh "${SSH_OPTS[@]}" nas-backup "printf '%s\n' '$RUN_TS' > '${LATEST_PTR}.tmp.$$' && mv -f '${LATEST_PTR}.tmp.$$' '$LATEST_PTR'"
 
@@ -385,4 +399,4 @@ ssh "${SSH_OPTS[@]}" nas-backup "printf '%s\n' '$RUN_TS' > '${LATEST_PTR}.tmp.$$
 phase="发布后保留期清理"
 ssh "${SSH_OPTS[@]}" nas-backup "find '$NAS_ROOT/runs' '$NAS_QDRANT_ROOT/runs' -regextype posix-extended -maxdepth 1 -mindepth 1 -type d -regex '.*/[0-9]{8}_[0-9]{6}' ! -name '$RUN_TS' -mtime +14 -exec test -f {}/manifest.json \\; -exec rm -rf -- {} +"
 
-echo "[$(date '+%F %T')] NAS 冷备完成（batch=$RUN_TS, qdrant=v$QDRANT_VER, collections=${#COLS[@]}）"
+echo "[$(date '+%F %T')] NAS 冷备完成（batch=$RUN_TS, qdrant=$qdrant_status）"

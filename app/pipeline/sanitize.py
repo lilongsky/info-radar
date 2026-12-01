@@ -4,6 +4,7 @@ import json
 import re
 from collections.abc import Iterator
 from datetime import datetime
+from email.utils import parseaddr
 from zoneinfo import ZoneInfo
 
 CHAT_GROUP_SOURCES = frozenset({"qq_group", "wechat_group"})
@@ -15,7 +16,10 @@ LABELS = {
     "wechat_mp": "公众号", "email": "邮件", "xiaohongshu": "小红书", "manual": "我的投喂",
 }
 PHONE = re.compile(r"(?<!\d)(?:\+?86[ -]?)?1[3-9]\d(?:[ -]?\d){8}(?!\d)")
-QQ = re.compile(r"(?<!\d)[1-9]\d{5,11}(?!\d)")
+QQ = re.compile(
+    r"(?i)(?P<prefix>(?:(?<![a-z0-9_])qq|扣扣|企鹅|群号?|加群|联系(?:群|方式)?)[\s:：#\-]{0,6})"
+    r"[1-9]\d{5,11}(?!\d)"
+)
 # Avoid retrying the match inside a long uninterrupted run of non-email text.
 EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
 SOURCE_PREFIX = re.compile(r"(?m)^\s*\[[^\[\]\n]+[·・][^\[\]\n]+\s+\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}\][ \t]*")
@@ -133,7 +137,9 @@ _MEDIA_PLAYER_CARD_ECHOES = {"转载", ",", "，"}
 
 
 def redact(text: str) -> str:
-    return EMAIL.sub("[邮箱]", QQ.sub("[号码]", PHONE.sub("[手机号]", text)))
+    text = EMAIL.sub("[邮箱]", text)
+    text = PHONE.sub("[手机号]", text)
+    return QQ.sub(r"\g<prefix>[号码]", text)
 
 
 def clean_lines(text: str) -> str:
@@ -326,6 +332,40 @@ def source_label(row: dict) -> str:
     return f"[{platform}·{channel} {stamp:%m-%d %H:%M}]"
 
 
+def email_sender_info(author: object, extra: dict | None = None) -> tuple[str, str]:
+    info = extra if isinstance(extra, dict) else {}
+    sender_name = str(info.get("sender_name") or "").strip()
+    sender_domain = str(info.get("sender_domain") or "").strip().casefold()
+    if isinstance(author, str) and author.strip() and (not sender_name or not sender_domain):
+        parsed_name, parsed_addr = parseaddr(author.strip())
+        if not sender_name and parsed_name:
+            sender_name = parsed_name.strip()
+        if not sender_domain and "@" in parsed_addr:
+            sender_domain = parsed_addr.partition("@")[2].strip().casefold()
+    return sender_name[:120], sender_domain[:120]
+
+
+def email_header_signals(extra: dict | None) -> list[str]:
+    if not isinstance(extra, dict):
+        return []
+    signals: list[str] = []
+    if extra.get("has_list_unsubscribe"):
+        signals.append("含退订/列表头")
+    if extra.get("is_reply_or_thread"):
+        signals.append("回复/转发往来")
+    if isinstance(auto := extra.get("auto_submitted"), str) and auto.strip():
+        signals.append(f"自动发送头({auto.strip()[:40]})")
+    if isinstance(precedence := extra.get("precedence"), str) and precedence.strip():
+        signals.append(f"Precedence({precedence.strip()[:30]})")
+    if type(count := extra.get("recipient_count")) is int and count > 0:
+        signals.append(f"收件人 {count} 人")
+    if isinstance(folder := extra.get("mail_folder"), str) and folder.strip():
+        signals.append(f"文件夹({folder.strip()[:40]})")
+    if extra.get("in_junk"):
+        signals.append("系统垃圾箱(待LLM复核防误杀)")
+    return signals
+
+
 def llm_content(row: dict) -> str:
     parts = [item_body_text(row)]
     share_urls = shortcut_share_urls(row)
@@ -348,6 +388,18 @@ def llm_content(row: dict) -> str:
         if ocr == "\n".join(value for key in ("cover_ocr", "subtitle_text")
                             if isinstance(value := extra.get(key), str) and value):
             ocr = ""
+    elif row.get("source") == "email":
+        sender_name, sender_domain = email_sender_info(row.get("author"), extra)
+        if sender_name:
+            parts.append(f"发件人显示名：{sender_name}")
+        if sender_domain:
+            parts.append(f"发件域名：{sender_domain}")
+        if signals := email_header_signals(extra):
+            parts.append("邮件头参考信号：" + "，".join(signals))
+        attachments = [name[:120] for name in json_value(extra.get("attachments"), [])
+                       if isinstance(name, str) and name.strip()][:10]
+        if attachments:
+            parts.append("附件：" + "、".join(attachments))
     note_lines = set()
     for note in json_value(extra.get("image_notes"), []):
         if not isinstance(note, dict):

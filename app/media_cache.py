@@ -56,10 +56,11 @@ def allowed_host(host: str, suffixes: tuple[str, ...]) -> bool:
     return False
 
 
-def _request_image(scheme: str, host: str, addresses: tuple[str, ...], path: str) -> bytes | str:
+def _request_image(scheme: str, host: str, addresses: tuple[str, ...], path: str, *,
+                   port: int | None = None) -> bytes | str:
     connection = security._PinnedHTTPS if scheme == "https" else security._PinnedHTTP
     for index, address in enumerate(addresses):
-        conn = connection(host, address)
+        conn = connection(host, address, **({"port": port} if port is not None else {}))
         try:
             conn.request("GET", path, headers={
                 "Accept": "*/*",
@@ -85,32 +86,46 @@ def _request_image(scheme: str, host: str, addresses: tuple[str, ...], path: str
     raise MediaRejected("Image host did not resolve")
 
 
-def _download(url: str, suffixes: tuple[str, ...]) -> bytes:
-    for hop in range(3):
+def _download_image(url: str, suffixes: tuple[str, ...] | None) -> bytes:
+    max_hops = 3 if suffixes is not None else 4
+    for hop in range(max_hops):
         target = urlsplit(url)
         host = (target.hostname or "").lower().rstrip(".")
         port = {"http": 80, "https": 443}.get(target.scheme)
-        if (port is None or target.port not in (None, port) or target.username is not None
-                or target.password is not None or not allowed_host(host, suffixes)):
+        if (port is None or not host or (suffixes is not None and target.port not in (None, port))
+                or target.username is not None
+                or target.password is not None or (suffixes is not None and not allowed_host(host, suffixes))):
             raise MediaRejected("Image host is not allowed")
         addresses = security.public_addresses(host)
         path = quote(target.path or "/", safe="/%:@!$&'()*+,;=-._~")
         if target.query:
             path += "?" + quote(target.query, safe="/%:@!?$&'()*+,;=-._~")
-        scheme = "https"
+        scheme = "https" if suffixes is not None else target.scheme
         try:
-            result = _request_image(scheme, host, addresses, path)
+            options = {"port": target.port} if suffixes is None and target.port not in (None, port) else {}
+            result = _request_image(scheme, host, addresses, path, **options)
         except (OSError, http.client.HTTPException, ValueError):
-            if target.scheme != "http":
+            if suffixes is None or target.scheme != "http":
                 raise
             scheme = "http"
             result = _request_image(scheme, host, addresses, path)
         if isinstance(result, bytes):
+            if len(result) > MAX_IMAGE_BYTES:
+                raise MediaRejected("Image exceeds 15 MB")
             return result
-        if hop == 2:
+        if hop == max_hops - 1:
             break
-        url = urljoin(target._replace(scheme=scheme, netloc=host).geturl(), result)
+        base = target._replace(scheme=scheme, netloc=host).geturl() if suffixes is not None else url
+        url = urljoin(base, result)
     raise MediaRejected("Image redirect limit reached")
+
+
+def _download(url: str, suffixes: tuple[str, ...]) -> bytes:
+    return _download_image(url, suffixes)
+
+
+def download_public_image(url: str) -> bytes:
+    return _download_image(url, None)
 
 
 def _inspect(data: bytes) -> tuple[str, int, int]:

@@ -14,7 +14,7 @@ import httpx
 from .. import media_cache, security
 from ..config import Settings
 
-MAX_PAGE_BYTES = 3_000_000
+MAX_PAGE_BYTES = 8_000_000
 MAX_REDIRECTS = 6
 SOCKET_TIMEOUT = 7.0
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")

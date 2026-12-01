@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -9,6 +9,8 @@ Source = Literal[
     "qq_group", "wechat_group", "tg_group", "bilibili", "xiaoheihe",
     "coolapk", "wechat_mp", "email", "xiaohongshu", "manual",
 ]
+ChannelTierSource = Literal["wechat_group", "qq_group", "tg_group"]
+CHANNEL_TIER_SOURCES = get_args(ChannelTierSource)
 
 OFFLINE_SYNC_CHANNEL_ID = "__offline_sync__"
 OFFLINE_SYNC_LABELS = {
@@ -56,7 +58,8 @@ class SyncHeartbeat(BaseModel):
 class ImageRef(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    ref: str = Field(min_length=1, max_length=20_000_000)
+    # Allow 20 MB of base64 plus the longest supported data-URL prefix.
+    ref: str = Field(min_length=1, max_length=20_000_023)
     is_sticker: bool = False
     ocr_text: str = Field(default="", max_length=30_000)
 

@@ -7,8 +7,8 @@ import logging
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
-from urllib.parse import SplitResult, parse_qs, urlencode, urljoin, urlsplit
+from dataclasses import replace
+from urllib.parse import SplitResult, parse_qs, parse_qsl, urlencode, urlsplit
 
 from .. import media_cache
 from ..collectors.rss import article_content
@@ -16,11 +16,12 @@ from ..config import Settings
 from ..db import Database, now
 from ..schemas import CollectedItem
 from ..security import MAX_IMAGE_BYTES
+from . import shortcut_render
 from .image_reader import merge_image_notes
 from .ocr import OCR, OCRUnavailable
 from .sanitize import (STAT_KEYS, clean_lines, clean_shortcut_promo, clean_shortcut_share_text, extract_bvid,
                        is_shortcut_url, json_value, video_url)
-from .shortcut_html import ShortcutHTML, page_text
+from .shortcut_html import MIN_ARTICLE_CHARS, ParsedLink, ShortcutHTML, enough_text, extract_article, html_result, image_urls, page_text
 from .shortcut_http import FetchError, Page, get, remaining, target_url
 from .shortcut_ingest import infer_shared_app
 
@@ -30,25 +31,17 @@ _RETRYABLE = {"timeout", "network_error", "dns_error", "upstream_error", "rate_l
 _XHS_PATH = re.compile(r"/(?:discovery/item|explore|user/profile/[a-zA-Z0-9_-]+)/([a-fA-F0-9]{24})/?\Z")
 _BILI_PATH = re.compile(r"/video/(BV[0-9A-Za-z]{10}|av[0-9]{1,18})/?\Z")
 _TWEET_PATH = re.compile(r"/(?:[A-Za-z0-9_]+/status|i/web/status)/([0-9]{1,22})(?:/(?:photo|video)/\d+)?/?\Z")
-_WALL_TITLE = re.compile(
-    r"(?:小红书(?:\s*-\s*你的生活兴趣社区)?|小红书网页端|微信公众平台|安全验证|访问受限|登录|请先登录"
-    r"|just a moment[.…]*|(?:please )?sign in|log in|access denied|enable javascript|x|twitter)[!！。\s]*\Z", re.I
-)
+_COOLAPK_PATH = re.compile(r"/feed/([0-9]+)/?\Z")
+_TG_USERNAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_]{3,31}")
+_XHS_HOSTS = ("xiaohongshu.com", "xhslink.cn", "xhslink.com")
+_HEYBOX_HOSTS = ("xiaoheihe.cn", "heybox.cn")
+_TG_HOSTS = ("t.me", "telegram.me")
+_TRACKING = {"spm", "spm_id_from", "fbclid", "gclid", "msclkid"}
+_TG_PROMO = re.compile(r"^(?:Download for Mac|Preview channel|View in Telegram)\s*$", re.I | re.M)
 _BILI_BASE = "https://api.bilibili.com"
 _BILI_HEADERS = {"User-Agent": media_cache.USER_AGENT, "Referer": "https://www.bilibili.com/"}
-
-
-@dataclass(frozen=True)
-class ParsedLink:
-    url: str
-    parser: str
-    title: str = ""
-    body: str = ""
-    author: str = ""
-    images: tuple[str, ...] = ()
-    extra: dict = field(default_factory=dict)
-    status: str = "parsed"
-    reason: str = ""
+_LOCAL_EXTRA = ("title", "description", "site_name", "shared_app", "video_meta", "video_url", "bvid", "aid",
+                "duration", "stat", "tname", "up_mid", "cover_url", "cover_ocr", "cover_vision", "image_notes")
 
 
 def _text(value: object) -> str:
@@ -84,6 +77,16 @@ def _xhs_note(url: SplitResult) -> re.Match | None:
     return _XHS_PATH.fullmatch(url.path) if _matches_host(url, ("xiaohongshu.com",)) else None
 
 
+def _xhs_id(url: SplitResult) -> str:
+    if match := _xhs_note(url):
+        return match[1]
+    if _matches_host(url, _XHS_HOSTS):
+        feed = parse_qs(url.query).get("feed_id", [""])[0]
+        if re.fullmatch(r"[a-fA-F0-9]{24}", feed):
+            return feed
+    return ""
+
+
 def _bili_video(url: SplitResult) -> re.Match | None:
     return _BILI_PATH.fullmatch(url.path) if _matches_host(url, ("bilibili.com",)) else None
 
@@ -92,24 +95,111 @@ def _tweet(url: SplitResult) -> re.Match | None:
     return _TWEET_PATH.fullmatch(url.path) if _matches_host(url, ("x.com", "twitter.com")) else None
 
 
+def _telegram(url: SplitResult) -> tuple[str, str, bool] | None:
+    if not _matches_host(url, _TG_HOSTS):
+        return None
+    path = url.path.strip("/").removeprefix("s/")
+    if match := re.fullmatch(r"c/([0-9]{1,19})/([0-9]{1,10})", path):
+        return match[1], match[2], True
+    channel, _, post = path.partition("/")
+    if _TG_USERNAME.fullmatch(channel) and channel not in {"c", "joinchat", "s"} and (
+        not post or re.fullmatch(r"[0-9]{1,10}", post)
+    ):
+        return channel.lower(), post, False
+    return None
+
+
+def _browser_first(url: SplitResult) -> bool:
+    return _matches_host(url, _HEYBOX_HOSTS) or bool(
+        _matches_host(url, ("coolapk.com",)) and _COOLAPK_PATH.fullmatch(url.path))
+
+
 def _platform_target(url: SplitResult) -> bool:
-    return bool(_xhs_note(url) or _bili_video(url) or _tweet(url))
+    return bool(_xhs_id(url) or _bili_video(url) or _tweet(url) or _telegram(url) or _browser_first(url))
 
 
-def _images(url: str, values) -> tuple[str, ...]:
-    result = {}
-    for value in values:
-        if not isinstance(value, str) or not value:
-            continue
-        raw = "https:" + value.strip() if value.strip().startswith("//") else value.strip()
-        try:
-            image = target_url(urljoin(url, raw)).geturl()
-        except ValueError:
-            continue
-        result[image] = None
-        if len(result) == 4:
-            break
-    return tuple(result)
+def _normalized(url: SplitResult) -> str:
+    params = [(name, value) for name, value in parse_qsl(url.query, keep_blank_values=True)
+              if not name.lower().startswith("utm_") and name.lower() not in _TRACKING]
+    netloc = url.netloc
+    if url.port == (443 if url.scheme == "https" else 80):
+        netloc = netloc.rsplit(":", 1)[0]
+    return url._replace(netloc=netloc, path=url.path or "/", query=urlencode(sorted(params, key=lambda pair: pair[0]))).geturl()
+
+
+def _identity(url: SplitResult) -> tuple[str, ...]:
+    if feed := _xhs_id(url):
+        return "xiaohongshu", feed.lower()
+    if match := _bili_video(url):
+        return "bilibili", match[1]
+    if _matches_host(url, ("coolapk.com",)) and (match := _COOLAPK_PATH.fullmatch(url.path)):
+        return "coolapk", match[1]
+    if _matches_host(url, _HEYBOX_HOSTS):
+        post = parse_qs(url.query).get("link_id", [""])[0]
+        if post.isascii() and post.isdigit():
+            return "xiaoheihe", post
+    if (telegram := _telegram(url)) and telegram[1]:
+        channel, post, private = telegram
+        return "tg_group", str(private), channel, post
+    if url.hostname == "mp.weixin.qq.com":
+        query = dict(parse_qsl(url.query))
+        if (account := query.get("__biz")) and (mid := query.get("mid")) and (idx := query.get("idx")):
+            return "wechat_mp", account, idx, mid
+        if sn := query.get("sn"):
+            return "wechat_mp", sn
+    if match := _tweet(url):
+        return "x", match[1]
+    return "url", _normalized(url)
+
+
+def _local_link(db: Database, target: SplitResult) -> ParsedLink | None:
+    key = _identity(target)
+    source, marker = key[0], key[-1]
+    sn = parse_qs(target.query).get("sn", [""])[0] if source == "wechat_mp" else ""
+    needle = (target.path.rstrip("/") or target.hostname) if source == "url" else marker
+    if source == "bilibili" and marker.startswith("av"):
+        needle = marker[2:]
+    query = """
+        SELECT source,message_id,url,content,author,media_json,ocr_text,extra_json FROM raw_items
+        WHERE status='active'
+          AND (message_id=? OR instr(lower(url),?)>0 OR (?!='' AND instr(url,?)>0)
+               OR (source=? AND instr(extra_json,?)>0)) AND length(content)>=?
+    """
+    args = (marker, needle.lower(), sn, sn, source, needle, MIN_ARTICLE_CHARS, source)
+    other_sources = "source NOT IN ('manual',?)"
+    scopes = (other_sources,) if source == "url" else ("source=?", other_sources)
+    rows = (row for scope in scopes for row in db.rows(f"{query} AND {scope} ORDER BY rowid DESC", args))
+    for row in rows:
+        extra = json_value(row["extra_json"], {})
+        urls = (row["url"], extra.get("canonical_url"), extra.get("original_url"), extra.get("video_url"))
+        saved = ""
+        for url in urls:
+            if not isinstance(url, str) or not url:
+                continue
+            try:
+                candidate = target_url(url)
+            except FetchError:
+                continue
+            if _identity(candidate) == key or (sn and candidate.hostname == target.hostname
+                                               and parse_qs(candidate.query).get("sn") == [sn]):
+                saved = candidate.geturl()
+                break
+        if not saved and source == row["source"]:
+            if (source == "xiaohongshu" and marker == row["message_id"].lower()) or (
+                source == "bilibili" and marker in (extra.get("bvid"), f"av{extra.get('aid')}")
+            ):
+                saved = _normalized(target)
+        if saved:
+            metadata = {name: extra[name] for name in _LOCAL_EXTRA if name in extra}
+            if source == "bilibili" and not metadata.get("video_meta") and extra.get("bvid"):
+                metadata["video_meta"] = {name: metadata[name] for name in ("bvid", "duration", "stat", "tname", "up_mid")
+                                          if name in metadata}
+            result = ParsedLink(saved, "local-db", _text(extra.get("title")), row["content"], row["author"],
+                                extra=metadata,
+                                media=tuple(json_value(row["media_json"], [])), ocr_text=row["ocr_text"])
+            if enough_text(result):
+                return result
+    return None
 
 
 def _failed(url: str, parser: str, reason: str) -> ParsedLink:
@@ -126,12 +216,12 @@ def _check_page(page: Page) -> None:
     raise FetchError(reason)
 
 
-def _html(page: Page) -> ShortcutHTML:
+def _html(page: Page) -> str:
     _check_page(page)
     mime = page.content_type.partition(";")[0].strip().lower()
     if mime and mime not in {"text/html", "application/xhtml+xml", "text/plain"}:
         raise FetchError("unsupported_content")
-    return ShortcutHTML(page_text(page))
+    return page_text(page)
 
 
 def _json(page: Page) -> dict:
@@ -140,27 +230,6 @@ def _json(page: Page) -> dict:
         return json_value(json.loads(page.body), {})
     except (ValueError, RecursionError):
         raise FetchError("invalid_response") from None
-
-
-def _html_result(page: Page, doc: ShortcutHTML, parser: str, *, body: str, title: str = "", author: str = "",
-                 reason: str = "") -> ParsedLink:
-    meta = doc.meta
-    title = clean_shortcut_promo(title or meta.get("og:title") or doc.region("title") or doc.region("h1"))
-    if _WALL_TITLE.fullmatch(title):
-        return _failed(page.url, parser, "access_restricted")
-    description = clean_shortcut_promo(meta.get("og:description") or meta.get("description") or "")
-    body = clean_shortcut_promo(body)
-    if body == title:
-        body = ""
-    if not body and description == title:
-        description = ""
-    if not body and not description:
-        return _failed(page.url, parser, reason or "no_readable_text")
-    author = clean_shortcut_promo(author or meta.get("author") or meta.get("article:author") or "")
-    extra = {key: value for key, value in {"description": description, "site_name": meta.get("og:site_name")}.items() if value}
-    return ParsedLink(page.url, parser, title, body or description, author,
-                      _images(page.url, (meta.get("og:image"), meta.get("twitter:image"))), extra,
-                      status="parsed" if body else "partial", reason="" if body else reason or "metadata_only")
 
 
 def _xhs_image_url(image: dict) -> str:
@@ -223,9 +292,9 @@ def _xhs_result(settings: Settings, url: str, feed_id: str, detail: dict, deadli
         blocks.append("【字幕】\n" + subtitles)
     if any(hot):
         blocks.append("【热评】\n" + "\n".join(filter(None, hot)))
-    images = _images(url, (_xhs_image_url(json_value(image, {})) for image in json_value(note.get("imageList"), [])))
+    images = image_urls(url, (_xhs_image_url(json_value(image, {})) for image in json_value(note.get("imageList"), [])))
     if not images:
-        images = _images(url, (_xhs_image_url(json_value(note.get("cover"), {})),))
+        images = image_urls(url, (_xhs_image_url(json_value(note.get("cover"), {})),))
     body = clean_shortcut_promo("\n\n".join(filter(None, blocks)))
     if not body and not headline and not images:
         return _failed(url, parser, "detail_unavailable")
@@ -233,8 +302,9 @@ def _xhs_result(settings: Settings, url: str, feed_id: str, detail: dict, deadli
 
 
 def _xhs_html(settings: Settings, page: Page, canonical: str, feed_id: str, deadline: float, reason: str) -> ParsedLink:
-    doc = _html(page)
-    if not (note_match := _xhs_note(urlsplit(page.url))) or note_match[1] != feed_id:
+    html = _html(page)
+    doc = ShortcutHTML(html)
+    if _identity(target_url(page.url)) != ("xiaohongshu", feed_id.lower()):
         return _failed(canonical, "xiaohongshu-html", reason or "access_restricted")
     note_state = json_value(doc.state.get("note"), {})
     details = json_value(note_state.get("noteDetailMap", doc.state.get("noteDetailMap")), {})
@@ -249,16 +319,19 @@ def _xhs_html(settings: Settings, page: Page, canonical: str, feed_id: str, dead
         result = _xhs_result(settings, canonical, feed_id, detail, deadline, "xiaohongshu-html")
         if result.body:
             return result
-    result = _html_result(page, doc, "xiaohongshu-html", body=doc.region("xhs_body"),
-                          title=doc.region("xhs_title"), reason=reason)
+    result = (html_result(page.url, "xiaohongshu-html", doc, body=body, title=doc.region("xhs_title"), reason=reason)
+              if (body := doc.region("xhs_body")) else
+              extract_article(page.url, html, "xiaohongshu-html", doc=doc, reason=reason))
     return replace(result, url=canonical, extra={**result.extra, "xhs_feed_id": feed_id})
 
 
-def _resolve_xhs(settings: Settings, page: Page, target: SplitResult, feed_id: str, deadline: float) -> ParsedLink:
+def _resolve_xhs(settings: Settings, page: Page, target: SplitResult, feed_id: str,
+                 deadline: float) -> ParsedLink:
     query = parse_qs(target.query)
     token = query.get("xsec_token", [""])[0]
     source = query.get("xsec_source", [""])[0]
-    params = {key: value for key, value in (("xsec_token", token), ("xsec_source", source)) if value}
+    params = {key: value for key, value in (("xsec_token", token), ("xsec_source", source),
+                                            ("feed_id", query.get("feed_id", [""])[0])) if value}
     canonical = target._replace(query=urlencode(params)).geturl()
     try:
         html = get(settings, page.url, deadline) if page.status is None else page
@@ -285,7 +358,7 @@ def _bili_view_fields(view: dict) -> dict:
     return fields
 
 
-def _resolve_bilibili(settings: Settings, page: Page, video_id: str, deadline: float) -> ParsedLink:
+def _resolve_bilibili(settings: Settings, video_id: str, deadline: float) -> ParsedLink | None:
     params = {"aid": video_id[2:]} if video_id.startswith("av") else {"bvid": video_id}
     url = _BILI_BASE + "/x/web-interface/view?" + urlencode(params)
     try:
@@ -297,26 +370,17 @@ def _resolve_bilibili(settings: Settings, page: Page, video_id: str, deadline: f
         bvid = extract_bvid(view.get("bvid"), video_id)
         if bvid and fields["title"]:
             canonical = video_url(bvid)
-            meta = {key: fields[key] for key in ("duration", "stat", "tname", "up_mid")}
-            fields.update(bvid=bvid, video_url=canonical, video_meta={"bvid": bvid, **meta})
+            video_meta = {key: fields[key] for key in ("duration", "stat", "tname", "up_mid")}
+            fields.update(bvid=bvid, video_url=canonical, video_meta={"bvid": bvid, **video_meta})
             return ParsedLink(canonical, "bilibili-api", fields["title"], fields["desc"], fields["author"],
-                              _images(canonical, (fields.get("cover_url"),)), fields)
+                              image_urls(canonical, (fields.get("cover_url"),)), fields)
     except FetchError:
         pass
-    html = get(settings, page.url, deadline) if page.status is None else page
-    return _html_result(html, _html(html), "bilibili-html", body="")
+    return None
 
 
-def _resolve_tweet(settings: Settings, page: Page, status_id: str, deadline: float) -> ParsedLink:
+def _resolve_tweet(settings: Settings, status_id: str, deadline: float) -> ParsedLink | None:
     canonical = f"https://x.com/i/status/{status_id}"
-    try:
-        html = get(settings, page.url, min(deadline, time.monotonic() + 4)) if page.status is None else page
-        if _tweet(urlsplit(html.url)):
-            result = _html_result(html, _html(html), "x-html", body="")
-            if result.status != "failed":
-                return result
-    except FetchError:
-        pass
     oembed = "https://publish.twitter.com/oembed?" + urlencode({
         "url": f"https://twitter.com/i/status/{status_id}", "omit_script": "true",
     })
@@ -327,48 +391,100 @@ def _resolve_tweet(settings: Settings, page: Page, status_id: str, deadline: flo
     except FetchError:
         pass
     try:
-        payload = _json(get(settings, f"https://api.fxtwitter.com/2/status/{status_id}", deadline,
+        payload = _json(get(settings, f"https://api.fxtwitter.com/2/status/{status_id}", min(deadline, time.monotonic() + 5),
                             allowed_hosts=("api.fxtwitter.com",)))
         post = json_value(payload.get("status") or payload.get("tweet"), {})
         if body := clean_shortcut_promo(_text(post.get("text"))):
             author = _text(json_value(post.get("author"), {}).get("name"))
             return ParsedLink(canonical, "x-fxtwitter", body=body, author=author)
-    except FetchError as error:
-        return _failed(canonical, "x", error.reason)
-    return _failed(canonical, "x", "no_readable_text")
+    except FetchError:
+        pass
+    return None
 
 
-def resolve_url(settings: Settings, db: Database, url: str, *, deadline: float) -> ParsedLink:
-    del db
-    canonical = ""
-    parser = "html"
+def _resolve_telegram(settings: Settings, target: tuple[str, str, bool], deadline: float) -> ParsedLink | None:
+    channel, post, private = target
+    if private:
+        return None
+    url = f"https://t.me/{channel}" + (f"/{post}" if post else "")
+    page = get(settings, url + "?embed=1&mode=tme" if post else url, min(deadline, time.monotonic() + 5),
+               allowed_hosts=("t.me",))
+    doc = ShortcutHTML(_html(page))
+    if post:
+        return html_result(url, "telegram-embed", doc, body=doc.region("tg_body"), title=doc.region("tg_author"),
+                           author=doc.region("tg_author"), images=doc.images)
+    description = doc.region("tg_description") or doc.meta.get("og:description", "")
+    return html_result(url, "telegram-channel", doc, body=_TG_PROMO.sub("", description), title=doc.region("tg_title"))
+
+
+def _static_link(page: Page, target: SplitResult) -> ParsedLink:
+    html = _html(page)
+    if target.hostname == "mp.weixin.qq.com":
+        doc = ShortcutHTML(html)
+        if body := doc.region("wechat_body"):
+            return html_result(page.url, "wechat-mp", doc, body=body, title=doc.region("wechat_title"),
+                               author=doc.region("wechat_author"))
+        return extract_article(page.url, html, "wechat-mp", doc=doc)
+    parser = "bilibili-html" if _matches_host(target, ("bilibili.com",)) else "x-html" if _tweet(target) else "html"
+    return extract_article(page.url, html, parser)
+
+
+def resolve_url(settings: Settings, db: Database, url: str, *, deadline: float,
+                allow_vision: bool = True) -> ParsedLink:
     try:
-        page = get(settings, url, deadline, stop_at=_platform_target)
-        canonical = page.url
-        target = urlsplit(canonical)
-        if match := _xhs_note(target):
-            parser = "xiaohongshu"
-            return _resolve_xhs(settings, page, target, match[1], deadline)
-        if match := _bili_video(target):
-            parser = "bilibili-html"
-            return _resolve_bilibili(settings, page, match[1], deadline)
-        if match := _tweet(target):
-            return _resolve_tweet(settings, page, match[1], deadline)
-        if target.hostname == "mp.weixin.qq.com":
-            parser = "wechat-mp"
-            doc = _html(page)
-            return _html_result(page, doc, parser, body=doc.region("wechat_body"), title=doc.region("wechat_title"),
-                                author=doc.region("wechat_author"))
-        if _matches_host(target, ("bilibili.com",)):
-            parser = "bilibili-html"
-            doc = _html(page)
-            return _html_result(page, doc, parser, body=doc.region("bilibili_body") or doc.body())
-        return _html_result(page, (doc := _html(page)), parser, body=doc.body())
+        target = target_url(url)
     except FetchError as error:
-        return _failed(canonical, parser, error.reason)
+        return _failed("", "html", error.reason)
+    if local := _local_link(db, target):
+        return local
+    canonical = target.geturl()
+    static_until = min(deadline, time.monotonic() + 18)
+    result = _failed(canonical, "html", "no_readable_text")
+    try:
+        page = get(settings, canonical, static_until, stop_at=_platform_target)
+        canonical = page.url
+        final = target_url(canonical)
+        if _identity(final) != _identity(target) and (local := _local_link(db, final)):
+            return local
+        if feed_id := _xhs_id(final):
+            result = _resolve_xhs(settings, page, final, feed_id, static_until)
+        elif not _browser_first(final):
+            fast = None
+            try:
+                if match := _bili_video(final):
+                    fast = _resolve_bilibili(settings, match[1], static_until)
+                elif telegram := _telegram(final):
+                    fast = _resolve_telegram(settings, telegram, static_until)
+                elif match := _tweet(final):
+                    fast = _resolve_tweet(settings, match[1], static_until)
+            except FetchError:
+                pass
+            if fast and fast.status == "parsed":
+                return fast
+            try:
+                html = page if page.status is not None else get(settings, canonical, static_until)
+                result = _static_link(html, target_url(html.url))
+            except FetchError:
+                if not fast:
+                    raise
+                result = fast
+            if fast and result.status == "failed":
+                result = fast
+    except FetchError as error:
+        result = _failed(canonical, "html", error.reason)
+        if error.reason in {"unsafe_url", "unsafe_address", "not_found", "unsupported_content"}:
+            return result
     except (ValueError, OSError, RecursionError) as error:
         log.warning("Shortcut URL parsing failed (%s)", type(error).__name__)
-        return _failed(canonical, parser, "invalid_content")
+        result = _failed(canonical, "html", "invalid_content")
+    if not enough_text(result) and time.monotonic() < deadline:
+        rendered = shortcut_render.render_url(settings, db, result.url or canonical, deadline=deadline, allow_vision=allow_vision)
+        if rendered and (rendered.status == "parsed" and (result.status != "parsed" or len(rendered.body) > len(result.body))
+                         or result.status == "failed"):
+            return replace(rendered, title=rendered.title or result.title, author=rendered.author or result.author,
+                           images=image_urls(rendered.url, (*rendered.images, *result.images)),
+                           extra={**result.extra, **rendered.extra})
+    return result
 
 
 def needs_url_enrichment(row: dict) -> bool:
@@ -384,7 +500,9 @@ def needs_url_enrichment(row: dict) -> bool:
 
 def _read_images(result: ParsedLink, row: dict, settings: Settings, db: Database, deadline: float,
                  *, allow_vision: bool) -> CollectedItem:
-    item = CollectedItem.model_construct(source=row["source"], extra={}, media=[], ocr_text="")
+    item = CollectedItem.model_construct(source=row["source"], extra={}, media=list(result.media), ocr_text=result.ocr_text)
+    if not result.images:
+        return item
     ocr = OCR(settings, db)
 
     def download(src: str) -> bytes:
@@ -435,7 +553,7 @@ def enrich_shortcut_url(settings: Settings, db: Database, item_id: str, *, deadl
         extra = json_value(row["extra_json"], {})
         previous = json_value(extra.get("url_parse"), {})
         original_url = _text(extra.get("original_url")) or row["url"]
-        result = resolve_url(settings, db, original_url, deadline=deadline)
+        result = resolve_url(settings, db, original_url, deadline=deadline, allow_vision=allow_vision)
         attempts = previous.get("attempts", 0)
         attempts = attempts + 1 if type(attempts) is int else 1
         status, canonical, title = result.status, result.url, result.title
@@ -443,7 +561,9 @@ def enrich_shortcut_url(settings: Settings, db: Database, item_id: str, *, deadl
             status, canonical, title = "partial", row["url"], _text(previous.get("title"))
         elif status == "failed" and result.reason in _RETRYABLE and attempts < _MAX_ATTEMPTS:
             status = "pending"
-        if result.status != "failed":
+        if result.parser == "local-db":
+            content = result.body
+        elif result.status != "failed":
             content = article_content(title, result.body)
         else:
             content = row["content"] if status == "partial" else clean_shortcut_share_text(row["content"])
@@ -456,7 +576,9 @@ def enrich_shortcut_url(settings: Settings, db: Database, item_id: str, *, deadl
             patch["title"] = title
         if "raw_shortcut_text" not in extra:
             patch["raw_shortcut_text"] = row["content"]
-        if shared_app := infer_shared_app(canonical) or _text(extra.get("shared_app")) or infer_shared_app(original_url):
+        shared_app = (_text(result.extra.get("shared_app")) or infer_shared_app(canonical)
+                      or _text(extra.get("shared_app")) or infer_shared_app(original_url))
+        if shared_app:
             patch["shared_app"] = shared_app
         db.upsert_item_enrichment(row["source"], row["channel_id"], row["message_id"], content=content,
                                   author=result.author[:250], url=canonical or None, ocr_text=media.ocr_text,

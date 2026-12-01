@@ -15,7 +15,7 @@ from app.jobs import digest
 from app.memory.markdown_store import MarkdownStore
 from app.memory.reflect import replace_constitution
 from app.pipeline.ingest import ingest
-from app.schemas import IngestItem
+from app.schemas import CollectedItem, IngestItem
 
 SETTINGS_VALUES = {
     "ALLOWED_TS_USERS": "owner@example.test",
@@ -37,6 +37,14 @@ CONSTITUTION_TEXT = "宪法原文"
 NOTE_TEXT = {NOTE_A: "笔记甲原文", NOTE_B: "笔记乙原文"}
 NOTE_TITLE = {NOTE_A: "偏好：端侧 AI 与 Apple 生态", NOTE_B: "降低：手游与娱乐八卦"}
 QQ_CHANNELS = [("qq-1", "Mac 玩家俱乐部"), ("qq-2", "摄影交流群")]
+# A 类事务邮件：主线 Apple Mail 分诊后写入 events.meta_json.email，独立于日报展示。
+MAIL_ACTIONS = [
+    ("mail-bill", "云主机账单扣费失败", "本月云主机账单自动扣费失败，请在 12 月 10 日前更新付款方式。",
+     {"category": "A", "action_required": True, "urgency": "urgent", "deadline": "2026-12-10",
+      "action_hint": "登录控制台更新付款方式"}),
+    ("mail-domain", "域名即将到期提醒", "域名 example.org 将于下月到期，可在注册商后台续费。",
+     {"category": "A", "action_required": False, "urgency": "normal"}),
+]
 
 
 def settings_for(root: Path) -> Settings:
@@ -74,6 +82,16 @@ def build(root: Path) -> None:
     ]
     ingest(items, settings, db, allow_vision=False, strict_media=False)
     digest.run(settings, "pm")
+
+    utc_now = datetime.now(timezone.utc)
+    for index, (message_id, title, body, email_meta) in enumerate(MAIL_ACTIONS):
+        [item_id] = db.ingest([(CollectedItem(
+            source="email", channel_id="icloud/INBOX", channel_name="iCloud", message_id=message_id,
+            author="billing@example.test", timestamp=utc_now - timedelta(hours=index + 1),
+            content=f"{title}\n{body}",
+        ), "")])
+        [item] = db.rows("SELECT * FROM raw_items WHERE memory_id=?", (item_id,))
+        db.add_event(title, body, 0.8 - index * 0.1, [item], key_points=(body,), meta={"email": email_meta})
 
     store = MarkdownStore(settings.memory, db)
     store.write(NOTE_A, "preferences", NOTE_TITLE[NOTE_A], "高优先级", NOTE_TEXT[NOTE_A], ())

@@ -25,13 +25,20 @@ def output(*args, timeout=180):
     return subprocess.check_output(args, text=True, timeout=timeout).strip()
 
 
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def verify_file(root, name, digest):
     path = root / name
     if path.resolve() != path or not path.is_relative_to(root) or not path.is_file():
         raise ValueError("清单文件路径无效")
-    with path.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-            raise ValueError("备份文件 SHA-256 校验失败")
+    if sha256_file(path) != digest:
+        raise ValueError("备份文件 SHA-256 校验失败")
     return path
 
 
@@ -48,8 +55,19 @@ def check_database(path, *, radar=False):
 
 
 def verify_files(batch, radar, vectors):
-    doc = json.loads((radar / "manifest.json").read_text())
-    if doc != json.loads((vectors / "manifest.json").read_text()) or doc["batch"] != batch:
+    doc = json.loads((radar / "manifest.json").read_text(encoding="utf-8"))
+    enabled = doc.get("memory_vector_enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("清单中的向量开关无效")
+    qdrant_status = doc.get("qdrant_status", "healthy" if enabled else "disabled")
+    if qdrant_status not in (("healthy", "degraded") if enabled else ("disabled",)):
+        raise ValueError("清单中的 Qdrant 状态与向量开关不匹配")
+
+    vectors_manifest = vectors / "manifest.json"
+    if doc["batch"] != batch or (
+        (qdrant_status != "degraded" or vectors_manifest.exists())
+        and doc != json.loads(vectors_manifest.read_text(encoding="utf-8"))
+    ):
         raise ValueError("批次号或双侧清单不一致")
     check_database(verify_file(radar, "radar.db", doc["radar_db_sha256"]), radar=True)
     verify_file(radar, "env.backup", doc["env_backup_sha256"])
@@ -79,13 +97,10 @@ def verify_files(batch, radar, vectors):
             raise ValueError("记忆文件路径无效")
         verify_file(radar, name, digest)
 
-    enabled = doc.get("memory_vector_enabled", True)
-    if not isinstance(enabled, bool):
-        raise ValueError("清单中的向量开关无效")
-    expected = COLLECTIONS if enabled else set()
+    expected = COLLECTIONS if qdrant_status == "healthy" else set()
     if set(doc["qdrant_collections"]) != expected or set(doc.get("required_info_radar_collections", expected)) != expected:
         raise ValueError("快照集合与雷达必需集合不匹配")
-    if enabled and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", doc.get("qdrant_version") or ""):
+    if qdrant_status == "healthy" and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", doc.get("qdrant_version") or ""):
         raise ValueError("缺少有效的 Qdrant 版本")
     for col, snap in doc["qdrant_collections"].items():
         if Path(snap["file"]).name != snap["file"] or not snap["file"].endswith(".snapshot"):
@@ -189,7 +204,7 @@ def restore_vectors(doc, vectors, radar):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify-files", nargs=2, type=Path, metavar=("RADAR", "VECTORS"),
-                        help="只读校验指定的双侧批次目录，不启动容器")
+                        help="只读校验指定批次目录，不启动容器")
     parser.add_argument("batch", nargs="?", help="默认读取当前已发布批次")
     args = parser.parse_args()
     os.umask(0o077)
@@ -200,7 +215,7 @@ def main():
         raise ValueError("无效的 NAS 批次号")
     if args.verify_files:
         verify_files(batch, *(path.resolve() for path in args.verify_files))
-        print(f"批次 {batch} 的双侧清单、文件哈希和 SQLite 完整性已校验")
+        print(f"批次 {batch} 的清单、文件哈希和 SQLite 完整性已校验")
         return
     with tempfile.TemporaryDirectory(prefix="inforadar-restore-") as directory:
         root = Path(directory).resolve()
@@ -209,12 +224,17 @@ def main():
             target.mkdir()
             output("rsync", "-az", "--safe-links", "--timeout=120", "-e", " ".join(SSH),
                    f"nas-backup:{NAS_ROOT}/{target.name}/runs/{batch}/", str(target))
+            if target == radar:
+                doc = json.loads((radar / "manifest.json").read_text(encoding="utf-8"))
+                if doc.get("qdrant_status") == "degraded":
+                    break
         doc = verify_files(batch, radar, vectors)
         counts, differences = restore_vectors(doc, vectors, radar)
         print(json.dumps({"batch": batch, "sqlite": "ok", "wewe_dbs": len(doc.get("wewe_rss_dbs", {})),
                           "we_mp_rss_dbs": len(doc.get("we_mp_rss_dbs", {})),
                           "we_mp_rss_state_files": len(doc.get("we_mp_rss_state_files", {})),
                           "memory_files": len(doc.get("memory_files", {})), "qdrant_version": doc["qdrant_version"],
+                          "qdrant_status": doc.get("qdrant_status"), "qdrant_reason": doc.get("qdrant_reason"),
                           "restored_points": counts, "index_differences": differences}))
         if differences:
             sys.exit(2)

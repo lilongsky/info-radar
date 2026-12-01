@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 
 import logging
 
@@ -29,8 +30,8 @@ from .pipeline.shortcut_ingest import ingest_shortcut, parse_shortcut_payload
 from .pipeline.shortcut_url import enrich_shortcut_url
 from .push.fallback_alert import overdue_sources
 from .push.webpush import notify, validate_subscription
-from .schemas import (OFFLINE_SYNC_CHANNEL_ID, WECHAT_MP_ACTIVE_FEED_ID,
-                      FeedbackInput, Source, is_offline_channel_watermark)
+from .schemas import (CHANNEL_TIER_SOURCES, OFFLINE_SYNC_CHANNEL_ID, WECHAT_MP_ACTIVE_FEED_ID,
+                      ChannelTierSource, FeedbackInput, Source, is_offline_channel_watermark)
 from .security import (SESSION_SECONDS, SIGNED_COOKIE, MediaRejected, _matches, identity, require_ingest,
                        require_pwa, session_value)
 from .vector_store import VectorStore
@@ -68,6 +69,10 @@ class MarkdownEdit(BaseModel):
     text: str = Field(max_length=40_000)
 
 
+class EmailActionResolveInput(BaseModel):
+    resolved: bool = True
+
+
 class ChannelBlacklistInput(BaseModel):
     source: Source
     channel_id: str = Field(min_length=1, max_length=250)
@@ -83,6 +88,13 @@ class ChannelBlacklistInput(BaseModel):
         return cleaned
 
 
+class ChannelTierInput(BaseModel):
+    source: ChannelTierSource
+    channel_id: str = Field(min_length=1, max_length=250)
+    channel_name: str = Field(default="", max_length=250)
+    tier: Literal["high", "normal"]
+
+
 def _report_overview(value: object, events: list[dict]) -> dict:
     saved = json_value(value, {})
     overview = local_report_overview(group_report_events(events))
@@ -91,6 +103,8 @@ def _report_overview(value: object, events: list[dict]) -> dict:
         overview["highlights"] = highlights
     if isinstance(note := saved.get("chat_digest_note"), str) and note.strip():
         overview["chat_digest_note"] = note
+    if isinstance(email_note := saved.get("email_digest_note"), str) and email_note.strip():
+        overview["email_digest_note"] = email_note
     saved_sources = {entry["source"]: entry for entry in json_value(saved.get("by_source"), [])
                      if isinstance(entry, dict) and isinstance(entry.get("source"), str)}
     for source in overview["by_source"]:
@@ -225,6 +239,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """, (actor, *ids))
             saved = {event["memory_id"]: event for event in events}
         items = db.event_items(list(ids), full=False)
+        channel_tiers = db.channel_tier_map() if ids else {}
 
         for report in reports:
             content = report["content"]
@@ -247,7 +262,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     meta=meta,
                 )
                 hydrated.append(hydrate_report_event(fields, items.get(event_id, []),
-                                                     has_full_content=stored.get("status") == "active"))
+                                                     has_full_content=stored.get("status") == "active",
+                                                     channel_tiers=channel_tiers))
             llm_enabled = content.get("llm_enabled")
             headline = content.get("headline")
             report["content"] = {
@@ -269,6 +285,68 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not rows:
             raise HTTPException(404, "Report does not exist")
         return format_reports(rows, actor)[0]
+
+    @app.get("/api/email/actions")
+    def email_actions(
+        include_resolved: bool = False,
+        limit: int = Query(default=50, ge=1, le=200),
+        actor=Depends(user),
+    ):
+        counts = db.rows("""
+            SELECT
+                coalesce(sum(CASE WHEN coalesce(json_extract(
+                    CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END, '$.email.resolved'
+                ), 0) = 1 THEN 0 ELSE 1 END), 0) AS pending_count,
+                coalesce(sum(CASE WHEN coalesce(json_extract(
+                    CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END, '$.email.resolved'
+                ), 0) = 1 THEN 1 ELSE 0 END), 0) AS resolved_count
+            FROM events
+            WHERE status='active'
+              AND json_extract(CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END, '$.email.category') = 'A'
+            """)[0]
+        rows = db.rows("""
+            SELECT e.*, f.vote, f.note FROM events e
+            LEFT JOIN feedbacks f ON f.event_id=e.memory_id AND f.actor=? AND f.status='active'
+            WHERE e.status='active'
+              AND json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.category') = 'A'
+              AND (? OR coalesce(json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.resolved'), 0) != 1)
+            ORDER BY
+                coalesce(json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.resolved'), 0) ASC,
+                CASE json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.urgency')
+                    WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END ASC,
+                coalesce(json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.action_required'), 0) DESC,
+                e.score DESC, e.created_at DESC, e.memory_id
+            LIMIT ?
+            """, (actor, include_resolved, limit))
+        items_map = db.event_items([row["memory_id"] for row in rows], full=False)
+        hydrated = [hydrate_report_event(row, items_map.get(row["memory_id"], [])) for row in rows]
+        return {
+            "items": hydrated,
+            "pending_count": int(counts["pending_count"]),
+            "resolved_count": int(counts["resolved_count"]),
+        }
+
+    @app.post("/api/email/actions/{event_id}/resolve")
+    def resolve_email_action(event_id: str, body: EmailActionResolveInput, _actor=Depends(user)):
+        with db.connect() as conn:
+            row = conn.execute(
+                "SELECT memory_id, meta_json FROM events WHERE memory_id=? AND status='active'",
+                (event_id,),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, "Email action event does not exist")
+            meta = json_value(row["meta_json"], {})
+            email_meta = json_value(meta.get("email"), {})
+            if email_meta.get("category") != "A":
+                raise HTTPException(404, "Email action event does not exist")
+            updated = deep_merge_meta(meta, {
+                "email": {"resolved": body.resolved, "resolved_at": now() if body.resolved else ""},
+            })
+            conn.execute(
+                "UPDATE events SET meta_json=? WHERE memory_id=?",
+                (json.dumps(updated, ensure_ascii=False), event_id),
+            )
+        return {"ok": True, "event_id": event_id, "resolved": body.resolved}
 
     @app.get("/api/events")
     def events(actor=Depends(user)):
@@ -364,15 +442,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if received_at is not None and cutoff <= received_at <= moment:
                 counts[receipt["source"], receipt["channel_id"]] += 1
         rows = overdue_sources(db)
+        channel_tiers = db.channel_tier_map()
         for row in rows:
             source, channel_id = row["source"], row["channel_id"]
             row.pop("cursor", None)
             row["source_label"] = source_display_label(source)
+            row["tier"] = channel_tiers.get((source, channel_id), "normal")
             row["recent_24h_count"] = counts[source, channel_id]
             row["is_sync_heartbeat"] = channel_id == OFFLINE_SYNC_CHANNEL_ID
             row["is_passive_channel"] = is_offline_channel_watermark(source, channel_id)
             row["is_active_feed"] = source == "wechat_mp" and channel_id == WECHAT_MP_ACTIVE_FEED_ID
         return rows
+
+    @app.get("/api/channels/tiers")
+    def channel_tiers(_actor=Depends(user)):
+        items = db.list_channel_tiers()
+        configured = {(row["source"], row["channel_id"]): row["tier"] for row in items}
+        moment = datetime.now(timezone.utc)
+        activity = db.recent_channel_activity((moment - timedelta(days=7)).isoformat(timespec="seconds"),
+                                              moment.isoformat(timespec="seconds"))
+        by_source = {source: {"active": 0, "configured": 0, "high": 0, "normal": 0}
+                     for source in CHANNEL_TIER_SOURCES}
+        tiers = configured.copy()
+        for source, _ in configured:
+            by_source[source]["configured"] += 1
+        for row in activity:
+            key = row["source"], row["channel_id"]
+            row["tier"] = tiers.setdefault(key, "normal")
+            by_source[row["source"]]["active"] += 1
+        for (source, _), tier in tiers.items():
+            by_source[source][tier] += 1
+        return {"items": items, "by_source": by_source, "active_channels": activity, "window_days": 7}
+
+    @app.put("/api/channels/tiers")
+    def update_channel_tier(body: ChannelTierInput, _actor=Depends(user)):
+        try:
+            return db.set_channel_tier(body.source, body.channel_id, body.tier, body.channel_name)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
 
     @app.get("/api/channels/blacklist")
     def list_channel_blacklist(_actor=Depends(user)):

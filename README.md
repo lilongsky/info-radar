@@ -8,9 +8,9 @@
 
 - **标准开放协议输入**
   - **RSS / Atom 订阅（`app/collectors/rss.py`）**：按 `config/channels.yaml` 拉取标准订阅源，可按需搭配 `docker/docker-compose.yml` 中的 RSSHub 使用。
-  - **IMAP 只读邮件（`app/collectors/email_imap.py`）**：强制以 `EXAMINE` 只读模式同步，绝不修改未读状态；支持关键词与发件人本地硬过滤（`config/email_accounts.yaml`）。
+  - **IMAP & 本机 Apple Mail 只读邮件（`app/collectors/email_imap.py`、`app/collectors/apple_mail.py`、`app/pipeline/email_triage.py`）**：支持 IMAP `EXAMINE` 只读模式与 Mac mini 本机 Apple Mail（`Envelope Index` + `.emlx`）免二次登录只读同步，绝不修改未读状态；提取发件域名、邮件头信号与附件元数据，由大模型全量初筛分类（A 类事务行动 / B 类订阅资讯 / C 类噪音营销），再分别按事务紧迫度、兴趣宪法及 C 类复核防漏独立评判，A 类事务独立列出管理。
   - **本地 Dropzone / iCloud 收件箱（`app/collectors/dropzone.py`、`app/collectors/icloud_inbox.py`）**：支持自动扫描本地 `data/dropzone/pending/` 的 `.jsonl` / 文本文件与跨设备 iCloud 截图、`.webloc` / `.url` 链接投喂。
-  - **iOS 快捷指令投喂（`POST /api/ingest/shortcut`）**：支持表单上传图片、文本与批注，内置短链重定向追踪、网页/平台公开正文解析与长图切片 OCR。
+  - **iOS 快捷指令投喂（`POST /api/ingest/shortcut`）**：支持表单与 JSON 上传图片、网页分享与批注，提供 `scripts/build_shortcut.py` 一键生成/签名 `.shortcut`；URL 解析采用「本地已采集库复用 → 公开快路径（微信公众号 / Telegram Embed / B 站 / X）→ `trafilatura` 通用正文抽取 → 可选 Playwright + Chrome 渲染与视觉兜底（通过 `SHORTCUT_RENDERER` 按需启用，未安装 Chrome 时优雅跳过）」。
   - **标准 Webhook API（`POST /api/ingest`）**：为外部自建采集脚本或自动化工具提供统一的 JSON 批量投喂入口。
 - **智能处理流水线（`app/pipeline/`）**
   - **内容清洗与脱敏（`sanitize.py`）**：过滤播放器噪声，发送给模型前自动脱敏手机号、邮箱与号码串。
@@ -177,7 +177,7 @@ Info Radar 的业务代码均为独立编写（仓库内未拷贝或内嵌第三
 本项目直接依赖的开源组件均采用与 `MIT` 兼容的开源协议：
 
 - **Web 框架与数据校验**：[FastAPI](https://github.com/fastapi/fastapi)（`MIT`）、[Starlette](https://github.com/Kludex/starlette)（`BSD-3-Clause`）、[Uvicorn](https://github.com/Kludex/uvicorn)（`BSD-3-Clause`）、[Pydantic](https://github.com/pydantic/pydantic)（`MIT`）、[python-multipart](https://github.com/Kludex/python-multipart)（`Apache-2.0`）
-- **网络通信、订阅与邮件解析**：[HTTPX](https://github.com/encode/httpx)（`BSD-3-Clause`）、[Requests](https://github.com/psf/requests)（`Apache-2.0`）、[feedparser](https://github.com/kurtmckee/feedparser)（`BSD-2-Clause`）、[imap-tools](https://github.com/ikvk/imap_tools)（`Apache-2.0`）、[PyYAML](https://github.com/yaml/pyyaml)（`MIT`）、[python-dotenv](https://github.com/theskumar/python-dotenv)（`BSD-3-Clause`）
+- **网络通信、订阅与网页/邮件解析**：[HTTPX](https://github.com/encode/httpx)（`BSD-3-Clause`）、[Requests](https://github.com/psf/requests)（`Apache-2.0`）、[feedparser](https://github.com/kurtmckee/feedparser)（`BSD-2-Clause`）、[imap-tools](https://github.com/ikvk/imap_tools)（`Apache-2.0`）、[trafilatura](https://github.com/adbar/trafilatura)（`Apache-2.0`）、[Playwright](https://github.com/microsoft/playwright-python)（`Apache-2.0`，可选无头浏览器渲染兜底）、[python-socks](https://github.com/romis2012/python-socks)（`Apache-2.0`）、[PyYAML](https://github.com/yaml/pyyaml)（`MIT`）、[python-dotenv](https://github.com/theskumar/python-dotenv)（`BSD-3-Clause`）
 - **图像处理、感知哈希与本地 OCR**：[Pillow](https://github.com/python-pillow/Pillow)（`MIT-CMU`）、[ImageHash](https://github.com/JohannesBuchner/imagehash)（`BSD-2-Clause`）、[PyObjC](https://github.com/ronaldoussoren/pyobjc)（`pyobjc-framework-Vision` / `pyobjc-framework-Quartz`，`MIT`，驱动 macOS Apple Vision 本地 OCR）
 - **Web Push 推送、全文检索与测试**：[pywebpush](https://github.com/web-push-libs/pywebpush)（`MPL-2.0`）、[py-vapid](https://github.com/mozilla-services/vapid)（`MPL-2.0`）、[SQLite & FTS5](https://www.sqlite.org/)（`Public Domain`）、[pytest](https://github.com/pytest-dev/pytest)（`MIT`）、[Playwright](https://github.com/microsoft/playwright-python)（`Apache-2.0`，浏览器测试）
 

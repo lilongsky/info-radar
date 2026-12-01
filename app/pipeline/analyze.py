@@ -280,13 +280,20 @@ def local_report_overview(grouped_events: dict[str, list[dict]]) -> dict:
 
 def _parse_json_object(content: str) -> dict:
     candidate = content.strip()
+    if fence := re.fullmatch(r"```(?:json)?[ \t]*\r?\n?(.*?)\s*```", candidate, re.IGNORECASE | re.DOTALL):
+        candidate = fence[1].strip()
     try:
         parsed = json.loads(candidate)
     except json.JSONDecodeError:
-        start, end = candidate.find("{"), candidate.rfind("}")
-        if start == -1 or end <= start:
-            raise
-        parsed = json.loads(candidate[start : end + 1])
+        if not candidate.startswith("["):
+            start, end = candidate.find("{"), candidate.rfind("}")
+            if start == -1 or end <= start:
+                raise
+            candidate = candidate[start:end + 1]
+        # Match complete JSON strings first so punctuation inside them stays intact.
+        candidate = re.sub(r'"(?:[^"\\]|\\.)*"|(?<=[^\s{\[,:])\s*(,)\s*(?=[}\]])',
+                           lambda match: "" if match[1] else match[0], candidate)
+        parsed = json.loads(candidate)
     if not isinstance(parsed, dict):
         raise ValueError("Magpie analysis payload is not a JSON object")
     return parsed
@@ -348,7 +355,8 @@ class Analyzer:
             response.raise_for_status()
             return response.json()["choices"][0]
 
-    def _completion(self, system: str, payload: dict, *, thinking: bool | None = None) -> dict:
+    def _completion(self, system: str, payload: dict, *, thinking: bool | None = None,
+                    max_tokens: int | None = None) -> dict:
         if thinking is None:
             thinking = self.settings.flag("LLM_THINKING_ENABLED", True)
         return self.send({
@@ -356,12 +364,13 @@ class Analyzer:
             "messages": [{"role": "system", "content": system}, {
                 "role": "user", "content": json.dumps(payload, ensure_ascii=False),
             }],
-            "max_tokens": self.settings.integer("LLM_MAX_TOKENS", 12288),
+            "max_tokens": self.settings.integer("LLM_MAX_TOKENS", 12288) if max_tokens is None else max_tokens,
             "thinking": {"type": "enabled" if thinking else "disabled"},
         })
 
-    def structured_completion(self, system: str, payload: dict, *, thinking: bool | None = None) -> dict:
-        return _structured_answer(self._completion(system, payload, thinking=thinking))
+    def structured_completion(self, system: str, payload: dict, *, thinking: bool | None = None,
+                              max_tokens: int | None = None) -> dict:
+        return _structured_answer(self._completion(system, payload, thinking=thinking, max_tokens=max_tokens))
 
     def _request(self, text: str, preferences: str, depth: int = 0, *, system: str) -> list[dict]:
         choice = self._completion(system, {"items": text, "preferences": preferences})

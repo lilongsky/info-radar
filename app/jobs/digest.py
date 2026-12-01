@@ -5,8 +5,8 @@ import fcntl
 import json
 import logging
 import time
-from collections import Counter
-from collections.abc import Iterator
+from collections import Counter, deque
+from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -14,16 +14,18 @@ from itertools import chain, islice
 
 from .. import media_cache
 from ..config import Settings
-from ..db import Database, deep_merge_meta, event_sources, now, source_channels, stable_id
+from ..db import Database, deep_merge_meta, event_sources, now, parse_utc, source_channels, stable_id
 from ..memory.dedup import conflicting_wechat_mp_keys, groups, normalized_title, wechat_mp_article_key
 from ..memory.entities import update_entities
 from ..memory.markdown_store import MarkdownStore, atomic_text
-from ..memory.reflect import LOCAL_ZONE, constitution, weekly_reflection
+from ..memory.reflect import LOCAL_ZONE, constitution
+from ..memory.reflect import weekly_reflection as weekly_reflection
 from ..memory.retriever import MemoryRetriever
 from ..pipeline.analyze import Analyzer, _local_analyze
 from ..pipeline.chat_distill import (build_map_batches, map_chat_batches, reduce_chat_topics,
                                      screen_wechat_mp_groups, select_vision_rows)
 from ..pipeline.consolidate import consolidate_events
+from ..pipeline.email_triage import triage_and_evaluate_emails
 from ..pipeline.image_reader import image_budget_for_item, inline_image_refs
 from ..pipeline.ocr import COVER_VISION_PROMPT, OCR, OCRUnavailable, VISION_PROMPT, describe_image_vision
 from ..pipeline.sanitize import (CHAT_GROUP_SOURCES, SHORTCUT_UNAVAILABLE, STAT_KEYS, clean_lines,
@@ -32,12 +34,14 @@ from ..pipeline.sanitize import (CHAT_GROUP_SOURCES, SHORTCUT_UNAVAILABLE, STAT_
                                  video_url)
 from ..pipeline.shortcut_url import enrich_shortcut_url, needs_url_enrichment
 from ..push.webpush import notify
-from ..schemas import CollectedItem
+from ..schemas import CHANNEL_TIER_SOURCES, OFFLINE_SYNC_CHANNEL_ID, CollectedItem
 from ..vector_store import VectorStore
 
 log = logging.getLogger(__name__)
 SOURCE_FIELDS = ("source", "channel_id", "channel_name", "author", "timestamp")
 CHAT_RETRY_STATE = "digest_chat_retry_ids"
+CHAT_RETRY_COUNTS = "digest_chat_retry_counts"
+EMAIL_RETRY_STATE = "digest_email_retry_ids"
 UNBLOCKED = """NOT EXISTS (
     SELECT 1 FROM channel_blacklist b WHERE b.source=r.source AND b.channel_id=r.channel_id
 )"""
@@ -116,7 +120,32 @@ def _source_summary(event: dict, sources: list[dict], source: str, meta: dict) -
     }
 
 
-def hydrate_report_event(event: dict, items: list[dict], *, has_full_content: bool = True) -> dict:
+def _report_chat_fields(event: dict, metadata: dict, sources: list[dict], meta: dict,
+                        channel_tiers: Mapping[tuple[str, str], str]) -> dict:
+    consolidation = json_value(meta.get("consolidation"), {})
+    perspectives = json_value(consolidation.get("perspectives"), [])
+    channels: dict[tuple[str, str], dict] = {}
+    has_chat = False
+    for entry in chain((metadata, event), sources, perspectives):
+        if not isinstance(entry, dict) or (source := entry.get("source")) not in CHANNEL_TIER_SOURCES:
+            continue
+        has_chat = True
+        channel_id = _text(entry.get("channel_id"))
+        if not channel_id or channel_id == OFFLINE_SYNC_CHANNEL_ID:
+            continue
+        key = source, channel_id
+        channel = channels.setdefault(key, {"source": source, "channel_id": channel_id, "channel_name": "",
+                                            "tier": channel_tiers.get(key, "normal")})
+        channel["channel_name"] = channel["channel_name"] or _text(entry.get("channel_name"))
+    if not has_chat:
+        return {}
+    high = any(channel["tier"] == "high" for channel in channels.values())
+    return {"channel_tier": "high" if high else "normal", "chat_channels": list(channels.values()),
+            "normal_breakout": not high and bool(event.get("normal_breakout"))}
+
+
+def hydrate_report_event(event: dict, items: list[dict], *, has_full_content: bool = True,
+                         channel_tiers: Mapping[tuple[str, str], str] | None = None) -> dict:
     sources = event_sources(event.get("sources"), items)
     primary = next((entry for entry in sources if entry.get("source")), {})
     source = _text(primary.get("source")) or _text(event.get("source"))
@@ -221,9 +250,81 @@ def hydrate_report_event(event: dict, items: list[dict], *, has_full_content: bo
         "vote": event.get("vote"),
         "note": event.get("note"),
         "meta": meta,
+        "email_meta": json_value(meta.get("email"), {}) or None,
         "source_summary": _source_summary(event, sources, source, meta),
         "classification": meta.get("classification", event.get("classification")),
+        **_report_chat_fields(event, metadata, sources, meta, channel_tiers or {}),
     }
+
+
+def _chat_report_rank(event: dict) -> tuple[float, float, bool]:
+    score = event["score"]
+    high = event["channel_tier"] == "high"
+    # Cap the high-tier boost so scores at or above 0.65 keep their full selection priority.
+    priority = min(0.65, score + 0.08) if high and score < 0.65 else score
+    return priority, score, high
+
+
+def _select_report_events(events: list[dict], settings: Settings,
+                          channel_tiers: Mapping[tuple[str, str], str]) -> list[dict]:
+    try:
+        max_events = max(0, settings.integer("DIGEST_MAX_EVENTS", 60))
+    except ValueError:
+        max_events = 60
+    default_normal_min_score = 0.55
+    try:
+        normal_min_score = float(settings.get("NORMAL_CHAT_MIN_SCORE", str(default_normal_min_score)))
+    except ValueError:
+        normal_min_score = default_normal_min_score
+    if not 0 <= normal_min_score <= 1:
+        normal_min_score = default_normal_min_score
+
+    tiered_sources = {source for (source, _), tier in channel_tiers.items() if tier == "high"}
+    highlighted, regular = [], []
+    by_source: dict[str, list[dict]] = {}
+    for event in events:
+        source = event["source"]
+        if source in tiered_sources and event.get("channel_tier") == "normal":
+            coverage = event["source_summary"]
+            cross_source = max(coverage["channel_count"], coverage["platform_count"], len(event["chat_channels"])) > 1
+            breakout = event["score"] >= normal_min_score or cross_source
+            if not breakout and not event["highlighted"]:
+                continue
+            event = {**event, "normal_breakout": breakout}
+        if event["highlighted"]:
+            highlighted.append(event)
+        else:
+            regular.append(event)
+            by_source.setdefault(source, []).append(event)
+
+    selected_ids: set[str] = set()
+    selected_by_source: dict[str, deque[dict]] = {}
+    queues = {}
+    for source, candidates in by_source.items():
+        if source in tiered_sources:
+            candidates.sort(key=_chat_report_rank, reverse=True)
+        if source in CHANNEL_TIER_SOURCES:
+            limit = 12 if source == "tg_group" else 18
+            candidates = candidates[:limit]
+        queues[source] = deque(candidates)
+
+    # Give each source up to two places for coverage, then fill the remaining budget by score.
+    order = {event["memory_id"]: index for index, event in enumerate(regular)}
+    while queues and len(selected_ids) < max_events:
+        source = max(queues, key=lambda key: (
+            max(0, 2 - len(selected_by_source.get(key, ()))),
+            _chat_report_rank(queues[key][0])[0] if key in tiered_sources else queues[key][0]["score"],
+            -order[queues[key][0]["memory_id"]],
+        ))
+        event = queues[source].popleft()
+        selected_by_source.setdefault(source, deque()).append(event)
+        selected_ids.add(event["memory_id"])
+        if not queues[source]:
+            del queues[source]
+
+    # Keep the report's cross-source ordering while applying the chosen rank within each source.
+    return highlighted + [selected_by_source[event["source"]].popleft()
+                          for event in regular if event["memory_id"] in selected_ids]
 
 
 def group_report_events(events: list[dict]) -> dict[str, list[dict]]:
@@ -240,11 +341,17 @@ def _report_markdown(date: str, headline: str, overview: dict, grouped_events: d
     parts.extend([f"- {point}" for point in overview["highlights"]] or ["暂无新条目。"])
     if note := overview.get("chat_digest_note"):
         parts.extend(["", note])
+    if email_note := overview.get("email_digest_note"):
+        parts.extend(["", email_note])
     parts.extend(["", "## 分来源摘要", ""])
     for source in overview["by_source"]:
         parts.extend([f"### {source['label']}（{source['count']} 条）", "", source["summary"], ""])
         for event in grouped_events[source["source"]]:
             parts.extend(["#### " + event["title"], "", event["summary"], ""])
+            if event.get("channel_tier") == "high":
+                parts.extend(["> ★ 高价值群", ""])
+            elif event.get("normal_breakout"):
+                parts.extend(["> 普通群精选", ""])
             channel_count = event.get("source_summary", {}).get("channel_count", 1)
             if channel_count > 1:
                 coverage = "、".join(
@@ -257,6 +364,28 @@ def _report_markdown(date: str, headline: str, overview: dict, grouped_events: d
             if event["key_points"]:
                 parts.extend(f"- {point}" for point in event["key_points"])
                 parts.append("")
+    return "\n".join(parts)
+
+
+def _email_actions_markdown(date: str, headline: str, events: list[dict]) -> str:
+    parts = [f"# {date} {headline} · 事务邮件清单", "", f"共 {len(events)} 封 A 类事务邮件。", ""]
+    for event in events:
+        email_meta = event.get("email_meta") or json_value(event.get("meta"), {}).get("email") or {}
+        urgency = email_meta.get("urgency") or "normal"
+        tag = "需处理" if email_meta.get("action_required") or urgency == "urgent" else "事务通知"
+        parts.extend([f"## [{tag}] {event['title']}", ""])
+        meta_bits = [part for part in (event.get("channel_name"), event.get("author"), event.get("timestamp")) if part]
+        if meta_bits:
+            parts.extend([f"- 来源：{' · '.join(meta_bits)}", ""])
+        deadline = email_meta.get("deadline") or ""
+        hint = email_meta.get("action_hint") or ""
+        if deadline or hint:
+            prefix = f"事务提示（截止：{deadline}）" if deadline else "事务提示"
+            parts.extend([f"> {prefix}：{hint}" if hint else f"> {prefix}", ""])
+        parts.extend([event["summary"], ""])
+        if event["key_points"]:
+            parts.extend(f"- {point}" for point in event["key_points"])
+            parts.append("")
     return "\n".join(parts)
 
 
@@ -389,6 +518,7 @@ def backfill_pending_vision(settings: Settings, db: Database, pending: list[dict
     except ValueError:
         limit = 32
     candidates: dict[str, bool] = {}
+    email_media: set[str] = set()
     selected = []
     for row in pending:
         extra = json_value(row.get("extra_json"), {})
@@ -402,6 +532,8 @@ def backfill_pending_vision(settings: Settings, db: Database, pending: list[dict
         budget = image_budget_for_item(settings, item, _text(extra.get("title")))
         if inline := dict(islice(inline_image_refs(media).items(), budget)):
             selected.append((row, "", inline))
+            if row["source"] == "email":
+                email_media.update(inline)
             for media_id in inline:
                 candidates.setdefault(media_id, False)
 
@@ -426,7 +558,8 @@ def backfill_pending_vision(settings: Settings, db: Database, pending: list[dict
         except (OSError, ValueError):
             continue
         try:
-            text, cached_vision, confidence = ocr.analyze_image(data, allow_vision=False)
+            ocr_options = {"minimum_dimension": 40} if media_id in email_media else {}
+            text, cached_vision, confidence = ocr.analyze_image(data, allow_vision=False, **ocr_options)
         except (OCRUnavailable, ValueError):
             if not is_cover and media_id not in required:
                 continue
@@ -511,25 +644,66 @@ def _sampled_pending(db: Database, cutoff: str, until: str, reanalyze_recent: bo
 def _full_pending(db: Database, cutoff: str, until: str, sources: list[str], *, retry_ids: str = "[]") -> list[dict]:
     return db.rows(f"""
         SELECT r.* FROM raw_items r WHERE r.status='active' AND r.timestamp<=?
-        AND (r.timestamp>=? OR (r.source!='tg_group' AND r.memory_id IN (SELECT value FROM json_each(?))))
+        AND (r.timestamp>=? OR r.memory_id IN (SELECT value FROM json_each(?)))
         AND r.source IN (SELECT value FROM json_each(?)) AND {UNREVIEWED} AND {UNBLOCKED}
         ORDER BY r.timestamp DESC,r.memory_id
         """, (until, cutoff, retry_ids, json.dumps(sources)))
 
 
-def _remember_chat_retries(db: Database, item_ids: list[str], sources: list[str]) -> None:
+def _remember_chat_retries(db: Database, item_ids: Iterable[str], counts: dict[str, int]) -> None:
+    queued = list(dict.fromkeys(item_ids))
+    with db.connect() as conn:
+        conn.executemany("""
+            INSERT INTO job_state(name,value) VALUES (?,?)
+            ON CONFLICT(name) DO UPDATE SET value=excluded.value
+            """, ((CHAT_RETRY_STATE, json.dumps(queued)), (CHAT_RETRY_COUNTS, json.dumps(
+                {item_id: counts[item_id] for item_id in queued if item_id in counts},
+            ))))
+
+
+def _pending_chat_retries(db: Database, cutoff: str, moment: datetime, sources: list[str],
+                          highlighted_ids: set[str], max_retries: int) -> tuple[list[dict], list[str], dict[str, int]]:
+    previous = {row["name"]: row["value"] for row in db.rows(
+        "SELECT name,value FROM job_state WHERE name IN (?,?)", (CHAT_RETRY_STATE, CHAT_RETRY_COUNTS),
+    )}
+    queued = dict.fromkeys(item_id for item_id in json_value(previous.get(CHAT_RETRY_STATE), [])
+                           if isinstance(item_id, str) and item_id)
+    counts = {item_id: count for item_id, count in json_value(previous.get(CHAT_RETRY_COUNTS), {}).items()
+              if item_id in queued and type(count) is int and count > 0}
+    retry_ids = json.dumps(list(queued))
+    parked = {row["memory_id"] for row in db.rows("""
+        SELECT memory_id FROM raw_items WHERE memory_id IN (SELECT value FROM json_each(?))
+        AND source NOT IN (SELECT value FROM json_each(?))
+        """, (retry_ids, json.dumps(sources)))} if queued else set()
+    parked_ids = [item_id for item_id in queued if item_id in parked]
+
+    pending, expired_ids = [], []
+    oldest = moment - timedelta(hours=72)
+    for row in _full_pending(db, cutoff, moment.isoformat(timespec="seconds"), sources, retry_ids=retry_ids):
+        item_id = row["memory_id"]
+        if item_id in highlighted_ids:
+            continue
+        stamp = parse_utc(row["timestamp"])
+        if item_id in queued and ((stamp is not None and stamp < oldest) or counts.get(item_id, 0) > max_retries):
+            expired_ids.append(item_id)
+            log.warning("Chat Map retry expired for item %s (%d failed rounds, timestamp %s)",
+                        item_id, counts.get(item_id, 0), row["timestamp"])
+        elif row["source"] != "tg_group" or row["timestamp"] >= cutoff or item_id in counts:
+            # Keep Telegram's normal window for rows that were never attempted.
+            pending.append(row)
+
+    if pending or previous:
+        with db.transaction():
+            db.mark_reviewed(expired_ids, "filtered")
+            _remember_chat_retries(db, chain(parked_ids, (row["memory_id"] for row in pending)), counts)
+    return pending, parked_ids, counts
+
+
+def _remember_email_retries(db: Database, item_ids: list[str]) -> None:
     db.execute("""
         INSERT INTO job_state(name,value) VALUES (?,?)
-        ON CONFLICT(name) DO UPDATE SET value=(
-            SELECT json_group_array(item_id) FROM (
-                SELECT value AS item_id FROM json_each(excluded.value)
-                UNION ALL
-                SELECT previous.value FROM json_each(job_state.value) previous
-                JOIN raw_items r ON r.memory_id=previous.value
-                WHERE r.source NOT IN (SELECT value FROM json_each(?))
-            )
-        )
-        """, (CHAT_RETRY_STATE, json.dumps(item_ids), json.dumps(sources)))
+        ON CONFLICT(name) DO UPDATE SET value=excluded.value
+        """, (EMAIL_RETRY_STATE, json.dumps(list(dict.fromkeys(item_ids)))))
 
 
 def backfill_shortcut_urls(settings: Settings, db: Database, selected: list[dict]) -> None:
@@ -655,16 +829,17 @@ def _prepare_wechat_mp(db: Database, pending: list[dict], since: str) -> tuple[l
 
 
 def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, reference: str,
-                     moment: datetime, reanalyze_recent: bool) -> tuple[list[str], str]:
+                     moment: datetime, reanalyze_recent: bool) -> tuple[list[str], str, str]:
     cutoff = (moment - timedelta(hours=36)).isoformat(timespec="seconds")
     until = moment.isoformat(timespec="seconds")
     mp_full = not reanalyze_recent and bool(settings.get("MAGPIE_API_KEY").strip())
+    email_full = mp_full and settings.flag("EMAIL_TRIAGE_ENABLED", True)
     chat_enabled = mp_full and settings.flag("CHAT_DISTILL_ENABLED", True)
     tg_enabled = mp_full and settings.flag("TG_DISTILL_ENABLED", True)
     chat_sources = sorted(CHAT_GROUP_SOURCES) if chat_enabled else []
     if tg_enabled:
         chat_sources.append("tg_group")
-    excluded = (["wechat_mp"] if mp_full else []) + chat_sources
+    excluded = (["wechat_mp"] if mp_full else []) + (["email"] if email_full else []) + chat_sources
     sampled = _sampled_pending(db, cutoff, until, reanalyze_recent, excluded)
     highlighted = _highlighted_pending(db, cutoff, until, reanalyze_recent)
     highlighted_ids = {row["memory_id"] for row in highlighted}
@@ -675,7 +850,7 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
         selected = list({row["memory_id"]: row for row in chain(highlighted, sampled)}.values())
         backfill_pending_vision(settings, db, selected)
         recent = list(_recent_analysis_groups(db, selected))
-        return _reanalyze_groups(db, analyzer, reference, recent), ""
+        return _reanalyze_groups(db, analyzer, reference, recent), "", ""
 
     mp_pending = [
         row for row in (
@@ -691,24 +866,37 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
         mp_groups, mp_filtered = screen_wechat_mp_groups(analyzer, mp_groups, reference)
 
     chat_pending = []
+    mapped = None
     if chat_sources:
-        previous = db.rows("SELECT value FROM job_state WHERE name=?", (CHAT_RETRY_STATE,))
-        retry_ids = previous[0]["value"] if previous else "[]"
-        chat_pending = [
-            row for row in _full_pending(db, cutoff, until, chat_sources, retry_ids=retry_ids)
+        try:
+            max_retries = max(0, settings.integer("CHAT_MAP_MAX_RETRIES", 3))
+        except ValueError:
+            max_retries = 3
+        chat_pending, parked_ids, retry_counts = _pending_chat_retries(
+            db, cutoff, moment, chat_sources, highlighted_ids, max_retries,
+        )
+        if chat_pending:
+            batches = build_map_batches(chat_pending, settings, channel_tiers=db.channel_tier_map(chat_sources))
+            mapped = map_chat_batches(analyzer, batches, reference)
+    chat_vision = select_vision_rows(chat_pending, mapped.topics) if mapped else []
+
+    email_pending = []
+    if email_full:
+        previous_email = db.rows("SELECT value FROM job_state WHERE name=?", (EMAIL_RETRY_STATE,))
+        email_retry_ids = previous_email[0]["value"] if previous_email else "[]"
+        email_pending = [
+            row for row in _full_pending(db, cutoff, until, ["email"], retry_ids=email_retry_ids)
             if row["memory_id"] not in highlighted_ids
         ]
-        if chat_pending or previous:
-            _remember_chat_retries(db, [row["memory_id"] for row in chat_pending], chat_sources)
-    mapped = map_chat_batches(analyzer, build_map_batches(chat_pending, settings), reference) if chat_pending else None
-    chat_vision = select_vision_rows(chat_pending, mapped.topics) if mapped else []
+        if email_pending or previous_email:
+            _remember_email_retries(db, [row["memory_id"] for row in email_pending])
 
     regular = list({
         row["memory_id"]: row
         for row in chain(highlighted, (row for row in sampled if row["source"] != "wechat_mp"))
     }.values())
     vision = {row["memory_id"]: row for row in chain(
-        chat_vision, regular,
+        chat_vision, regular, email_pending,
         chain.from_iterable(mp_groups), chain.from_iterable(upgrade.evidence for upgrade in upgrades)
     )}
     backfill_pending_vision(settings, db, list(vision.values()))
@@ -743,8 +931,27 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
             update_entities(db, result.entities, result.summary, event_id=upgrade.event_id)
         updated_ids.append(upgrade.event_id)
 
+    email_note = ""
+    if email_pending:
+        email_result = triage_and_evaluate_emails(settings, analyzer, email_pending, reference, db=db)
+        email_note = email_result.digest_note
+        by_disposition: dict[str, list[str]] = {}
+        with db.transaction():
+            for judgment in email_result.judgments:
+                if judgment.keep and judgment.analysis is not None:
+                    result = judgment.analysis
+                    event_id = db.add_event(
+                        result.title, result.summary, result.score, [judgment.row],
+                        key_points=result.key_points, meta={"email": judgment.meta},
+                    )
+                    update_entities(db, result.entities, result.summary, event_id=event_id)
+                by_disposition.setdefault(judgment.disposition, []).append(judgment.row["memory_id"])
+            for disposition, item_ids in by_disposition.items():
+                db.mark_reviewed(item_ids, disposition)
+            _remember_email_retries(db, email_result.retry_ids)
+
     if mapped is None:
-        return updated_ids, ""
+        return updated_ids, "", email_note
     events, chat_note = reduce_chat_topics(analyzer, mapped.topics, reference,
                                            scanned_channels=len(mapped.scanned_channels),
                                            telegram_channels=sum(source == "tg_group" for source, _ in mapped.scanned_channels),
@@ -777,8 +984,18 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
             event_item_ids.update(event.item_ids)
         db.mark_reviewed(event_item_ids, "event")
         db.mark_reviewed(mapped.reviewed_ids - event_item_ids, "filtered")
-        _remember_chat_retries(db, [item_id for item_id in chat_by_id if item_id not in mapped.reviewed_ids], chat_sources)
-    return updated_ids, chat_note
+        exhausted = set()
+        for item_id in mapped.failed_ids:
+            failures = retry_counts.get(item_id, 0) + 1
+            retry_counts[item_id] = failures
+            if failures > max_retries:
+                exhausted.add(item_id)
+                log.warning("Chat Map retry limit reached for item %s after %d failed rounds", item_id, failures)
+        db.mark_reviewed(exhausted, "filtered")
+        _remember_chat_retries(db, chain(parked_ids, (item_id for item_id in chat_by_id
+                                                    if item_id not in mapped.reviewed_ids and item_id not in exhausted)),
+                               retry_counts)
+    return updated_ids, chat_note, email_note
 
 
 def run(settings: Settings, edition: str | None = None, reanalyze_recent: bool = False) -> dict:
@@ -796,14 +1013,20 @@ def run(settings: Settings, edition: str | None = None, reanalyze_recent: bool =
 
 def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
             reanalyze_recent: bool = False) -> dict:
+    date = str(moment.date())
+    headline = "早报" if edition == "am" else "晚报"
+    report_id = stable_id("report", date, edition)
     moment_utc = moment.astimezone(timezone.utc)
     notes = MarkdownStore(settings.memory, db)
     analyzer = Analyzer(settings, MemoryRetriever(settings, db, notes))
     reference = constitution(settings)
-    updated_ids, chat_note = _analyze_pending(settings, db, analyzer, reference, moment_utc, reanalyze_recent)
+    updated_ids, chat_note, email_note = _analyze_pending(
+        settings, db, analyzer, reference, moment_utc, reanalyze_recent,
+    )
 
     cutoff = (moment_utc - timedelta(hours=15)).isoformat(timespec="seconds")
-    window = (cutoff, now(), json.dumps(updated_ids))
+    until, updated_json = now(), json.dumps(updated_ids)
+    window = (cutoff, until, updated_json)
     if settings.flag("CONSOLIDATE_ENABLED", True):
         window_events = db.rows("""
             SELECT e.* FROM events e WHERE e.status='active' AND (
@@ -824,36 +1047,47 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
                 WHERE ei.event_id=e.memory_id AND r.status='active' AND r.highlighted=1
             ) AS is_highlighted
             FROM events e WHERE e.status='active' AND (
-                e.created_at BETWEEN ? AND ? OR e.memory_id IN (SELECT value FROM json_each(?))
-            )
+                (e.created_at BETWEEN ? AND ? AND (? OR NOT EXISTS (
+                    SELECT 1 FROM report_events re WHERE re.event_id=e.memory_id AND re.report_id != ?
+                ))) OR e.memory_id IN (SELECT value FROM json_each(?))
+            ) AND coalesce(
+                json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.category'),
+                ''
+            ) != 'A'
         ), ranked AS (
             SELECT *, row_number() OVER (
                 PARTITION BY primary_source ORDER BY is_highlighted DESC,score DESC,created_at DESC,memory_id
             ) AS source_rank FROM candidates
         )
-        SELECT * FROM ranked WHERE is_highlighted=1 OR source_rank<=CASE
-            WHEN primary_source IN ('qq_group','wechat_group','wechat_mp','tg_group') THEN 15 ELSE 12 END
+        SELECT * FROM ranked WHERE is_highlighted=1 OR primary_source IN ('qq_group','wechat_group','tg_group')
+          OR source_rank<=CASE
+            WHEN primary_source IN ('wechat_mp','email') THEN 15 ELSE 12 END
         ORDER BY is_highlighted DESC,score DESC,created_at DESC,memory_id
-        """, window)
+        """, (cutoff, until, reanalyze_recent, report_id, updated_json))
     items = db.event_items([event["memory_id"] for event in candidates], full=False)
-    hydrated = [hydrate_report_event(event, items.get(event["memory_id"], [])) for event in candidates]
-    highlighted_events = [event for event in hydrated if event["highlighted"]]
-    regular_events = [event for event in hydrated if not event["highlighted"]]
-    try:
-        max_events = max(0, settings.integer("DIGEST_MAX_EVENTS", 50))
-    except ValueError:
-        max_events = 50
-    ranks = {event["memory_id"]: event["source_rank"] for event in candidates}
-    selected_regular = sorted(regular_events, key=lambda event: ranks[event["memory_id"]])[:max_events]
-    selected_ids = {event["memory_id"] for event in selected_regular}
-    reports = highlighted_events + [event for event in regular_events if event["memory_id"] in selected_ids]
+    channel_tiers = db.channel_tier_map()
+    hydrated = [hydrate_report_event(event, items.get(event["memory_id"], []), channel_tiers=channel_tiers)
+                for event in candidates]
+    reports = _select_report_events(hydrated, settings, channel_tiers)
+
+    email_action_rows = db.rows("""
+        SELECT e.* FROM events e WHERE e.status='active' AND (
+            e.created_at BETWEEN ? AND ? OR e.memory_id IN (SELECT value FROM json_each(?))
+        ) AND json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.category') = 'A'
+        ORDER BY
+            CASE json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.urgency')
+                WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END ASC,
+            coalesce(json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.action_required'), 0) DESC,
+            e.score DESC, e.created_at DESC, e.memory_id
+        """, window)
+    new_email_actions = len(email_action_rows)
+
     grouped_events = group_report_events(reports)
     overview = analyzer.summarize_report(grouped_events, reference)
     if chat_note:
         overview["chat_digest_note"] = chat_note
-    date = str(moment.date())
-    headline = "早报" if edition == "am" else "晚报"
-    report_id = stable_id("report", date, edition)
+    if email_note:
+        overview["email_digest_note"] = email_note
     contents = {"headline": headline, "llm_enabled": bool(settings.get("MAGPIE_API_KEY")),
                 "overview": overview, "events": reports}
     exists = bool(db.rows("SELECT 1 FROM reports WHERE memory_id=?", (report_id,)))
@@ -863,15 +1097,28 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
             INSERT INTO reports VALUES (?,?,?,?,?) ON CONFLICT(day,edition) DO UPDATE SET
             created_at=excluded.created_at,content=excluded.content
             """, (report_id, date, edition, stamp, json.dumps(contents, ensure_ascii=False)))
+        conn.execute("DELETE FROM report_events WHERE report_id=?", (report_id,))
+        conn.executemany("INSERT INTO report_events VALUES (?,?,?)",
+                         ((report_id, event["memory_id"], stamp) for event in reports))
     atomic_text(settings.data / "reports" / f"{date}_{edition}.md",
                 _report_markdown(date, headline, overview, grouped_events))
-    if not exists and reports:
+    if email_action_rows:
+        action_items = db.event_items([event["memory_id"] for event in email_action_rows], full=False)
+        hydrated_actions = [hydrate_report_event(event, action_items.get(event["memory_id"], []))
+                            for event in email_action_rows]
+        atomic_text(settings.data / "reports" / f"{date}_{edition}_email_actions.md",
+                    _email_actions_markdown(date, headline, hydrated_actions))
+    if not exists and (reports or new_email_actions):
         try:
-            notify(settings, db, f"信息雷达{headline}", f"已整理 {len(reports)} 条信息。")
+            if reports and new_email_actions:
+                notify(settings, db, f"信息雷达{headline}",
+                       f"已整理 {len(reports)} 条日报资讯，另有 {new_email_actions} 封事务邮件待查看。")
+            elif reports:
+                notify(settings, db, f"信息雷达{headline}", f"已整理 {len(reports)} 条信息。")
+            else:
+                notify(settings, db, "信息雷达 · 事务邮件", f"发现 {new_email_actions} 封需关注的事务邮件。")
         except Exception as error:
             log.warning("Report notification failed (%s)", type(error).__name__)
-    if edition == "pm":
-        weekly_reflection(settings, db, notes, moment)
     if settings.flag("MEMORY_VECTOR_ENABLED", True):
         try:
             vectors = VectorStore(settings)
@@ -890,7 +1137,10 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
             vectors.index_changed_memory(db, notes)
         except Exception as error:
             log.warning("Event vector indexing deferred (%s)", type(error).__name__)
-    return {"report_id": report_id, "events": len(reports)}
+    result = {"report_id": report_id, "events": len(reports)}
+    if new_email_actions:
+        result["email_actions"] = new_email_actions
+    return result
 
 
 def main() -> None:

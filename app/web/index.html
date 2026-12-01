@@ -43,6 +43,8 @@
     <symbol id="i-appearance" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 0 0 17z" class="icon-fill"/></symbol>
     <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2.5L4.5 13.5H11l-1 8 8.5-11H12z"/></symbol>
     <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6.5c-1.8-1.6-4.6-2-7.5-1.5v13c2.9-.5 5.7-.1 7.5 1.5 1.8-1.6 4.6-2 7.5-1.5V5c-2.9-.5-5.7-.1-7.5 1.5z"/><path d="M12 6.5v13"/></symbol>
+    <symbol id="i-envelope" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3.8 6.8L12 13l8.2-6.2"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.8L12 16.8l-5.2 2.8 1-5.8-4.3-4.1 5.9-.8z"/></symbol>
     <symbol id="i-tray" viewBox="0 0 24 24"><path d="M3.5 13.5l2.6-7.2A2 2 0 0 1 8 5h8a2 2 0 0 1 1.9 1.3l2.6 7.2V18a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M3.5 13.5H8l1.5 2.5h5l1.5-2.5h4.5"/></symbol>
   </svg>
 
@@ -71,6 +73,10 @@
         <button type="button" data-view="reports" aria-pressed="true">
           <svg class="icon" aria-hidden="true"><use href="#i-newspaper"/></svg><span>日报</span>
         </button>
+        <button type="button" data-view="mail-actions" aria-pressed="false">
+          <svg class="icon" aria-hidden="true"><use href="#i-envelope"/></svg><span>事务邮件</span>
+          <span class="nav-count-badge" data-mail-actions-badge hidden></span>
+        </button>
         <button type="button" data-view="memory" aria-pressed="false">
           <svg class="icon" aria-hidden="true"><use href="#i-sparkles"/></svg><span>记忆</span>
         </button>
@@ -97,6 +103,20 @@
       <main class="content" id="main">
         <section id="reports" class="view" aria-label="日报"></section>
 
+        <section id="mail-actions" class="view" hidden aria-labelledby="mail-actions-title">
+          <div class="large-title-block mail-actions-head">
+            <div>
+              <h2 class="large-title" id="mail-actions-title">事务邮件</h2>
+              <p class="large-subtitle">A 类事务、账单、安全与真人来信独立汇总于此，不与每日资讯混排。</p>
+            </div>
+          </div>
+          <div class="mail-actions-toolbar">
+            <span id="mail-actions-count" class="status-pill neutral" role="status"></span>
+            <button type="button" id="mail-actions-toggle" class="btn-tinted btn-small" aria-pressed="false" hidden></button>
+          </div>
+          <div id="mail-actions-list" class="mail-actions-list" aria-label="事务邮件列表"></div>
+        </section>
+
         <section id="memory" class="view" hidden aria-labelledby="memory-title">
           <div class="large-title-block">
             <h2 class="large-title" id="memory-title">记忆</h2>
@@ -120,6 +140,31 @@
                   </button>
                 </li>
               </ul>
+              <details class="tier-review" id="tier-review">
+                <summary class="tier-review-summary">
+                  <span class="row-icon" data-tone="orange" aria-hidden="true"><svg class="icon"><use href="#i-star"/></svg></span>
+                  <span class="row-text">
+                    <span class="row-title" id="channel-tier-heading">群聊价值分级</span>
+                    <span class="row-subtitle" id="channel-tier-overview">周度复盘：高价值群优先提炼</span>
+                  </span>
+                  <svg class="icon tier-review-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+                </summary>
+                <div class="tier-review-body" role="region" aria-labelledby="channel-tier-heading">
+                  <p class="tier-review-note">普通群仍会扫描，高分或高度契合兴趣宪法的话题可破格进入日报。</p>
+                  <div id="channel-tier-sources" class="tier-review-filters" role="group" aria-label="按群聊来源筛选">
+                    <button type="button" class="filter-pill" data-tier-source="" aria-pressed="true">全部</button>
+                    <button type="button" class="filter-pill" data-tier-source="wechat_group" aria-pressed="false">微信群</button>
+                    <button type="button" class="filter-pill" data-tier-source="qq_group" aria-pressed="false">QQ 群</button>
+                    <button type="button" class="filter-pill" data-tier-source="tg_group" aria-pressed="false">TG 群／频道</button>
+                  </div>
+                  <label class="search-field tier-review-search">
+                    <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                    <input id="channel-tier-search" type="search" placeholder="搜索群名或 ID" aria-label="搜索群名或 ID" enterkeyhint="search">
+                  </label>
+                  <p id="channel-tier-status" class="tier-review-status" role="status" hidden></p>
+                  <div id="channel-tier-list" class="channel-tier-list" aria-label="群聊分级列表" hidden></div>
+                </div>
+              </details>
               <div class="memory-groups-head" hidden>
                 <h3 class="group-header">长期记忆</h3>
                 <span id="notes-count" class="group-header-meta">0 条</span>
@@ -196,7 +241,7 @@
               <button type="button" id="watermark-toggle-all" class="text-btn group-header-btn" hidden>全部展开</button>
             </div>
             <div id="watermarks" class="watermarks-layout" aria-label="采集通道列表"></div>
-            <p class="group-footer">桌面右键、手机长按或左滑群聊，可将其加入本地黑名单。</p>
+            <p class="group-footer">点 ⋯、桌面右键或手机长按群聊，可调整价值分级或加入本地黑名单；手机左滑可快速屏蔽。</p>
           </div>
 
           <div class="settings-group" id="sources-group-blacklist" role="region" aria-labelledby="sources-group-blacklist-heading" hidden>
@@ -232,6 +277,12 @@
     <nav class="tabbar" id="mobile-tabbar" aria-label="底部导航">
       <button type="button" data-view="reports" aria-pressed="true">
         <svg class="icon" aria-hidden="true"><use href="#i-newspaper"/></svg><span>日报</span>
+      </button>
+      <button type="button" data-view="mail-actions" aria-pressed="false">
+        <span class="tab-icon-wrap">
+          <svg class="icon" aria-hidden="true"><use href="#i-envelope"/></svg>
+          <span class="tab-badge" data-mail-actions-badge hidden></span>
+        </span><span>事务</span>
       </button>
       <button type="button" data-view="memory" aria-pressed="false">
         <svg class="icon" aria-hidden="true"><use href="#i-sparkles"/></svg><span>记忆</span>
@@ -297,6 +348,10 @@
       <span>复制群 ID</span>
       <svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>
     </button>
+    <button type="button" id="ctx-menu-tier" class="context-menu-item" role="menuitem">
+      <span id="ctx-menu-tier-label">设为高价值群聊</span>
+      <svg class="icon" aria-hidden="true"><use href="#i-star"/></svg>
+    </button>
     <button type="button" id="ctx-menu-blacklist" class="context-menu-item danger" role="menuitem">
       <span>加入黑名单</span>
       <svg class="icon" aria-hidden="true"><use href="#i-nosign"/></svg>
@@ -311,6 +366,7 @@
         <p id="action-sheet-meta"></p>
         <p class="action-sheet-note">加入黑名单后仅在 Mac mini 本地忽略该群，不影响 MacBook 采集。</p>
       </div>
+      <button type="button" id="action-sheet-tier" class="action-sheet-btn">设为高价值群聊</button>
       <button type="button" id="action-sheet-copy" class="action-sheet-btn">复制群 ID</button>
       <button type="button" id="action-sheet-blacklist" class="action-sheet-btn danger">加入黑名单</button>
     </div>

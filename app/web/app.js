@@ -75,6 +75,7 @@ function handleSessionExpired() {
   resetMemoryEditor();
   memoryNotesExpanded = false;
   notesSearchInput.value = "";
+  clearSessionViews();
   showLogin();
   status("登录状态已过期，请重新输入访问口令。", {persist: true});
 }
@@ -144,6 +145,9 @@ const sourceLabels = new Map([
 const sourceGlyphs = new Map([
   ["bilibili", "B"], ["coolapk", "酷"], ["xiaoheihe", "盒"], ["wechat_mp", "公"], ["wechat_group", "微"],
   ["qq_group", "Q"], ["tg_group", "T"], ["xiaohongshu", "红"], ["email", "@"], ["manual", "投"],
+]);
+const chatChannelLabels = new Map([
+  ["wechat_group", "微信群"], ["qq_group", "QQ 群"], ["tg_group", "TG 群／频道"],
 ]);
 const memoryTypeLabels = new Map([
   ["preferences", "偏好规则"], ["entities", "实体记忆"], ["topics", "主题笔记"], ["feedbacks", "反馈偏好"],
@@ -261,6 +265,13 @@ function renderSourceCoverage(event, displayedSource = null) {
   return coverage;
 }
 
+function syncReportTierBadge(badge, event) {
+  if (!badge) return;
+  const high = event.channel_tier === "high";
+  badge.textContent = high ? "★ 高价值群" : event.normal_breakout ? "破格精选" : "普通群";
+  badge.dataset.tier = high ? "high" : event.normal_breakout ? "breakout" : "normal";
+}
+
 function renderMeta(entry, video) {
   const bar = element("div", null, "event-meta");
   const badgeSource = entry.highlighted ? "manual" : entry.source;
@@ -268,8 +279,22 @@ function renderMeta(entry, video) {
   const badge = element("span", badgeText, "source-badge");
   if (badgeSource) badge.dataset.source = badgeSource;
   bar.append(badge, renderSourceCoverage(entry, badgeSource));
+  if (entry.channel_tier) {
+    const tierBadge = element("span", null, "channel-tier-badge report-tier-badge");
+    syncReportTierBadge(tierBadge, entry);
+    bar.append(tierBadge);
+  }
   if (entry.shared_app) {
     bar.append(element("span", `来自 ${entry.shared_app}`, "shared-app-badge"));
+  }
+  const emailMeta = entry.email_meta || entry.meta?.email;
+  if (emailMeta?.category === "A") {
+    const urgent = Boolean(emailMeta.action_required || emailMeta.urgency === "urgent");
+    bar.append(element("span", urgent ? "需处理" : "事务邮件", `email-badge ${urgent ? "action" : "notice"}`));
+    if (emailMeta.deadline) bar.append(element("span", `截止 ${emailMeta.deadline}`, "email-badge deadline"));
+    if (emailMeta.resolved) bar.append(element("span", "已处理", "email-badge resolved"));
+  } else if (emailMeta?.category === "B") {
+    bar.append(element("span", "订阅资讯", "email-badge newsletter"));
   }
   const bucket = entry.discovery_bucket || entry.extra?.discovery_bucket;
   if (bucket === "serendipity") {
@@ -649,6 +674,7 @@ function renderEventDetail(detail, eventTitle) {
     if (items.length > 1) {
       section.append(renderMeta(item, video));
     }
+    const contentStart = section.childElementCount;
     const prose = renderProse(item.content, index === 0 ? eventTitle : "");
     if (prose) section.append(prose);
 
@@ -687,6 +713,12 @@ function renderEventDetail(detail, eventTitle) {
     } else if (item.ocr_text && item.ocr_text !== item.content) {
       const ocr = item.ocr_text.split("\n").filter(line => !imageTextLines.has(line.trim())).join("\n").trim();
       if (ocr) section.append(detailSection("图片文字", renderProse(ocr) || element("p", ocr, "full-text")));
+    }
+    if (section.childElementCount === contentStart) {
+      const message = item.source === "email"
+        ? "此邮件无纯文本正文（可能仅含未缓存图片），请前往原邮件客户端查看完整内容。"
+        : "暂无全文。";
+      section.append(element("p", message, "detail-status"));
     }
     content.append(section);
   }
@@ -817,6 +849,64 @@ const feedbackViews = new Map();
 
 function notifyFeedback(eventId) {
   for (const apply of feedbackViews.get(eventId) || []) apply();
+}
+
+/* Chat channel value tiers (shared by report cards, memory weekly review and channel management) */
+const pendingChannelTiers = new Set();
+
+function channelTierAction(row, suffix = "群") {
+  return row.tier === "high" ? `设为普通${suffix}` : `设为高价值${suffix}`;
+}
+
+async function toggleChannelTier(row) {
+  const key = sourceChannelKey(row);
+  if (pendingChannelTiers.has(key)) return undefined;
+  pendingChannelTiers.add(key);
+  try {
+    const updated = await api("/api/channels/tiers", "PUT", {
+      source: row.source,
+      channel_id: row.channel_id,
+      channel_name: row.channel_name || "",
+      tier: row.tier === "high" ? "normal" : "high",
+    });
+    updateReportChannelTier(updated);
+    notify(`「${updated.channel_name || updated.channel_id}」已设为${updated.tier === "high" ? "高价值群聊" : "普通群聊"}`);
+    return updated;
+  } finally {
+    pendingChannelTiers.delete(key);
+  }
+}
+
+function syncChannelTierButton(button, row) {
+  const action = channelTierAction(row);
+  const name = row.channel_name || row.channel_id;
+  button.textContent = button.dataset.showChannelName === "true" ? `${action} · ${name}` : action;
+  button.setAttribute("aria-label", `${action}（${name}）`);
+  button.dataset.tier = row.tier === "high" ? "high" : "normal";
+}
+
+function channelTierButton(row, showChannelName = false, onChange) {
+  const button = createButton(null, "channel-tier-button");
+  button.dataset.channelTierKey = sourceChannelKey(row);
+  button.dataset.showChannelName = String(showChannelName);
+  syncChannelTierButton(button, row);
+  button.addEventListener("click", async () => {
+    if (button.getAttribute("aria-disabled") === "true") return;
+    button.setAttribute("aria-disabled", "true");
+    try {
+      const updated = await toggleChannelTier(row);
+      if (updated) {
+        row.tier = updated.tier;
+        syncChannelTierButton(button, row);
+        onChange?.(updated);
+      }
+    } catch (error) {
+      status(error.message);
+    } finally {
+      button.removeAttribute("aria-disabled");
+    }
+  });
+  return button;
 }
 
 function resolvePrimaryUrl(event) {
@@ -1000,6 +1090,12 @@ function renderEventFooter(event, video) {
   footer.append(actions, curate);
   wrapper.append(footer);
   if (hasFullContent) wrapper.append(noteBar);
+  const chatChannels = Array.isArray(event.chat_channels) ? event.chat_channels : [];
+  if (chatChannels.length) {
+    const tierRow = element("div", null, "event-tier-row");
+    for (const channel of chatChannels) tierRow.append(channelTierButton(channel, chatChannels.length > 1));
+    wrapper.append(tierRow);
+  }
   return wrapper;
 }
 
@@ -1030,6 +1126,10 @@ function renderEvent(event, images, mediaOptions) {
   const copy = element("div", null, "event-copy");
   if (event.user_note) {
     copy.append(element("p", `批注：${event.user_note}`, "user-note"));
+  }
+  const emailMeta = event.email_meta || event.meta?.email;
+  if (emailMeta?.action_hint) {
+    copy.append(element("p", `建议动作：${emailMeta.action_hint}`, "email-action-hint"));
   }
   if (event.discovery_reason) {
     copy.append(element("p", `推荐依据：${event.discovery_reason}`, "discovery-reason"));
@@ -1069,6 +1169,30 @@ function renderEvent(event, images, mediaOptions) {
 /* Reports View */
 let latestReports = [];
 let activeReportIndex = 0;
+
+// 群聊分级改动后，同步所有已加载日报里引用该群的条目，并就地更新当前渲染的卡片。
+function updateReportChannelTier(updated) {
+  const key = sourceChannelKey(updated);
+  const affected = new Map();
+  for (const report of latestReports) {
+    for (const event of report.content?.events || []) {
+      const channel = event.chat_channels?.find(row => sourceChannelKey(row) === key);
+      if (!channel) continue;
+      channel.tier = updated.tier;
+      event.channel_tier = event.chat_channels.some(row => row.tier === "high") ? "high" : "normal";
+      if (!affected.has(event.memory_id)) affected.set(event.memory_id, []);
+      affected.get(event.memory_id).push({event, channel});
+    }
+  }
+  for (const card of document.querySelectorAll("[data-report-event-id]")) {
+    for (const {event, channel} of affected.get(card.dataset.reportEventId) || []) {
+      syncReportTierBadge(card.querySelector(".report-tier-badge"), event);
+      for (const button of card.querySelectorAll("[data-channel-tier-key]")) {
+        if (button.dataset.channelTierKey === key) syncChannelTierButton(button, channel);
+      }
+    }
+  }
+}
 const weekdayNames = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
 
 function editionName(row) {
@@ -1100,6 +1224,9 @@ function renderOverview(content, groups, jumpToSource) {
 
   const highlights = textList(content.overview?.highlights, "overview-highlights");
   overview.append(highlights.childElementCount ? highlights : element("p", "暂无要点摘要。", "report-note"));
+  if (content.overview?.email_digest_note) {
+    overview.append(element("p", content.overview.email_digest_note, "report-note email-digest-note"));
+  }
 
   if (groups.size) {
     const drawer = element("details", null, "overview-drawer");
@@ -1360,10 +1487,14 @@ function renderActiveReport(focusTarget) {
     group.channels = new Set(group.events.map(event => event.channel_name).filter(Boolean));
     group.cards = group.events.map(event => {
       const images = proxyImages(event.images);
-      if (!images.length || eagerCards >= 2) return renderEvent(event, images);
-      const fetchPriority = eagerCards === 0 ? "high" : undefined;
-      eagerCards += 1;
-      return renderEvent(event, images, {loading: "eager", fetchPriority});
+      let mediaOptions;
+      if (images.length && eagerCards < 2) {
+        mediaOptions = {loading: "eager", fetchPriority: eagerCards === 0 ? "high" : undefined};
+        eagerCards += 1;
+      }
+      const card = renderEvent(event, images, mediaOptions);
+      if (event.chat_channels?.length) card.dataset.reportEventId = event.memory_id;
+      return card;
     });
 
     const summary = element("summary", null, "source-section-summary");
@@ -1909,11 +2040,122 @@ window.addEventListener("beforeunload", event => {
   if (hasUnsavedMemory()) event.preventDefault();
 });
 
+/* Weekly channel tier review (inside the memory view) */
+let reviewChannels = [];
+const tierReview = $("#tier-review");
+const tierReviewOverview = $("#channel-tier-overview");
+const tierReviewSearch = $("#channel-tier-search");
+const tierReviewList = $("#channel-tier-list");
+const tierReviewStatus = $("#channel-tier-status");
+const tierReviewFilters = [...$("#channel-tier-sources").querySelectorAll("button")];
+let tierReviewSource = "";
+
+function displayTierReviewStatus(message) {
+  tierReviewStatus.textContent = message;
+  tierReviewStatus.hidden = !message;
+}
+
+function matchesChannelSearch(row, keyword) {
+  return !keyword || (row.channel_name || "").toLowerCase().includes(keyword)
+    || (row.channel_id || "").toLowerCase().includes(keyword);
+}
+
+function syncTierReviewOverview() {
+  const high = reviewChannels.filter(row => row.tier === "high").length;
+  tierReviewOverview.textContent = reviewChannels.length
+    ? `周度复盘 · ${numberFormat.format(high)} 个高价值 / ${numberFormat.format(reviewChannels.length)} 个群`
+    : "周度复盘：高价值群优先提炼";
+}
+
+function renderTierReview() {
+  const keyword = tierReviewSearch.value.trim().toLowerCase();
+  const sections = [];
+  for (const [source, label] of chatChannelLabels) {
+    if (tierReviewSource && source !== tierReviewSource) continue;
+    const rows = reviewChannels.filter(row => row.source === source && matchesChannelSearch(row, keyword));
+    if (!rows.length) continue;
+    const group = element("section", null, "channel-tier-group");
+    const list = element("ul", null, "list-group");
+    for (const row of rows) {
+      const item = element("li", null, "channel-tier-row");
+      const info = element("div", null, "channel-tier-info");
+      const name = element("strong", row.channel_name || row.channel_id);
+      name.title = `ID：${row.channel_id}`;
+      const activity = `近 7 天 ${numberFormat.format(row.recent_7d_count || 0)} 条消息 · ${numberFormat.format(row.recent_7d_topic_count || 0)} 个话题`;
+      info.append(name, element("span", activity));
+      const actions = element("div", null, "channel-tier-actions");
+      const badge = element("span", null, "channel-tier-badge");
+      const syncBadge = () => {
+        badge.dataset.tier = row.tier;
+        badge.textContent = row.tier === "high" ? "★ 高价值" : "普通";
+        syncTierReviewOverview();
+      };
+      syncBadge();
+      actions.append(badge, channelTierButton(row, false, syncBadge));
+      item.append(info, actions);
+      list.append(item);
+    }
+    group.append(element("h4", label, "group-header"), list);
+    sections.push(group);
+  }
+  tierReviewList.replaceChildren(...sections);
+  tierReviewList.hidden = !sections.length;
+  displayTierReviewStatus(sections.length ? "" : reviewChannels.length ? "没有匹配的群聊。" : "近 7 天暂无活跃群聊。");
+}
+
+async function loadTierReview(version) {
+  tierReviewSearch.disabled = true;
+  tierReviewFilters.forEach(button => { button.disabled = true; });
+  if (!reviewChannels.length) {
+    tierReviewList.hidden = true;
+    displayTierReviewStatus("正在读取群聊…");
+  }
+  const current = () => version === memoryLoadVersion && currentView === "memory";
+  try {
+    const payload = await api("/api/channels/tiers");
+    if (!current()) return;
+    const channels = new Map((payload.active_channels || []).map(row => [sourceChannelKey(row), row]));
+    for (const row of payload.items || []) {
+      const key = sourceChannelKey(row);
+      if (!channels.has(key)) channels.set(key, row);
+    }
+    reviewChannels = [...channels.values()];
+    syncTierReviewOverview();
+    renderTierReview();
+  } catch (error) {
+    // 分级读取失败不影响宪法与记忆加载（登录失效由 api() 统一处理）。
+    if (current()) displayTierReviewStatus(error.message);
+  } finally {
+    if (current()) {
+      tierReviewSearch.disabled = false;
+      tierReviewFilters.forEach(button => { button.disabled = false; });
+    }
+  }
+}
+
+for (const button of tierReviewFilters) {
+  button.addEventListener("click", () => {
+    tierReviewSource = button.dataset.tierSource;
+    for (const peer of tierReviewFilters) peer.setAttribute("aria-pressed", String(peer === button));
+    renderTierReview();
+  });
+}
+tierReviewSearch.addEventListener("input", renderTierReview);
+
+function resetTierReview() {
+  reviewChannels = [];
+  tierReviewList.replaceChildren();
+  tierReviewList.hidden = true;
+  displayTierReviewStatus("");
+  syncTierReviewOverview();
+}
+
 let memoryLoadVersion = 0;
 async function memory() {
   const loadVersion = ++memoryLoadVersion;
   const firstLoad = !allMemoryNotes.length;
   syncConstitutionRow();
+  loadTierReview(loadVersion);
   // 正在编辑一条没有草稿的笔记时，一并重新读取，拿到其他设备上的修改。
   const openNote = editorTarget?.kind === "note" ? editorTarget : null;
   let index;
@@ -2081,7 +2323,7 @@ collectRefresh.addEventListener("click", async () => {
 /* Watermarks Health, Collapsible Groups & Local Blacklist */
 const watermarkGroupsStorageKey = "radar-watermark-groups-open";
 const collapsibleWatermarkSources = new Set(["wechat_group", "qq_group", "wechat_mp", "tg_group", "email"]);
-const blacklistableSources = new Set(["qq_group", "wechat_group", "tg_group"]);
+const blacklistableSources = new Set(chatChannelLabels.keys());
 const watermarkGroupOrder = ["wechat_group", "qq_group", "wechat_mp", "tg_group", "email"];
 const watermarkGroupTitles = new Map([
   ["wechat_group", "微信群"],
@@ -2098,6 +2340,7 @@ const watermarkGroupUnits = new Map([
   ["email", "个邮箱"],
 ]);
 const watermarkGroupQueries = new Map();
+const watermarkGroupFilters = new Map();
 
 function loadOpenWatermarkGroups() {
   try {
@@ -2122,15 +2365,19 @@ const ctxMenuTitle = $("#ctx-menu-title");
 const ctxMenuSub = $("#ctx-menu-sub");
 const ctxMenuBlacklist = $("#ctx-menu-blacklist");
 const ctxMenuCopy = $("#ctx-menu-copy");
+const ctxMenuTier = $("#ctx-menu-tier");
+const ctxMenuTierLabel = $("#ctx-menu-tier-label");
 const channelActionSheet = $("#channel-action-sheet");
 const actionSheetBadge = $("#action-sheet-badge");
 const actionSheetTitle = $("#action-sheet-title");
 const actionSheetMeta = $("#action-sheet-meta");
 const actionSheetBlacklist = $("#action-sheet-blacklist");
 const actionSheetCopy = $("#action-sheet-copy");
+const actionSheetTier = $("#action-sheet-tier");
 const actionSheetCancel = $("#action-sheet-cancel");
 
 let activeContextRow;
+let activeContextTrigger;
 let activeSheetRow;
 let activeSheetTrigger;
 let activeSwipedItem;
@@ -2163,9 +2410,12 @@ function closeSwipeItem(item = activeSwipedItem) {
   if (activeSwipedItem === item) activeSwipedItem = undefined;
 }
 
-function closeChannelContextMenu() {
+function closeChannelContextMenu(restoreFocus = false) {
   if (!channelContextMenu || channelContextMenu.hidden) return;
   channelContextMenu.hidden = true;
+  activeContextTrigger?.setAttribute("aria-expanded", "false");
+  if (restoreFocus === true && activeContextTrigger?.isConnected) activeContextTrigger.focus({preventScroll: true});
+  activeContextTrigger = undefined;
   activeContextRow = undefined;
 }
 
@@ -2188,11 +2438,15 @@ function populateChannelDialogMeta(badgeEl, titleEl, metaEl, row) {
   metaEl.textContent = `ID：${row.channel_id}`;
 }
 
-function openChannelContextMenu(row, clientX, clientY) {
+function openChannelContextMenu(row, clientX, clientY, trigger) {
   closeSwipeItem();
   closeChannelActionSheet();
+  closeChannelContextMenu();
   activeContextRow = row;
+  activeContextTrigger = trigger;
+  trigger?.setAttribute("aria-expanded", "true");
   populateChannelDialogMeta(ctxMenuBadge, ctxMenuTitle, ctxMenuSub, row);
+  ctxMenuTierLabel.textContent = channelTierAction(row, "群聊");
   channelContextMenu.hidden = false;
   channelContextMenu.style.left = "0px";
   channelContextMenu.style.top = "0px";
@@ -2210,7 +2464,9 @@ function openChannelActionSheet(row, trigger) {
   closeChannelContextMenu();
   activeSheetRow = row;
   activeSheetTrigger = trigger;
+  trigger?.setAttribute("aria-expanded", "true");
   populateChannelDialogMeta(actionSheetBadge, actionSheetTitle, actionSheetMeta, row);
+  actionSheetTier.textContent = channelTierAction(row, "群聊");
   if (!channelActionSheet.open) channelActionSheet.showModal();
 }
 
@@ -2224,6 +2480,16 @@ async function copyChannelId(row) {
     }
   } catch {}
   status(`群 ID：${row.channel_id}`, {duration: 5000});
+}
+
+async function changeWatermarkTier(row) {
+  if (!row) return;
+  try {
+    const updated = await toggleChannelTier(row);
+    if (updated && currentView === "sources") await watermarks({focusChannel: updated});
+  } catch (error) {
+    status(error.message);
+  }
 }
 
 async function blacklistChannel(row) {
@@ -2271,10 +2537,19 @@ ctxMenuBlacklist.addEventListener("click", () => {
 });
 ctxMenuCopy.addEventListener("click", () => {
   const target = activeContextRow;
-  closeChannelContextMenu();
+  closeChannelContextMenu(true);
   copyChannelId(target);
 });
+ctxMenuTier.addEventListener("click", () => {
+  const target = activeContextRow;
+  closeChannelContextMenu(true);
+  changeWatermarkTier(target);
+});
 channelContextMenu.addEventListener("keydown", event => {
+  if (event.key === "Tab") {
+    closeChannelContextMenu(true);
+    return;
+  }
   if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
   event.preventDefault();
   const items = [...channelContextMenu.querySelectorAll(".context-menu-item")];
@@ -2287,6 +2562,11 @@ actionSheetBlacklist.addEventListener("click", () => {
   closeChannelActionSheet();
   blacklistChannel(target);
 });
+actionSheetTier.addEventListener("click", () => {
+  const target = activeSheetRow;
+  closeChannelActionSheet();
+  changeWatermarkTier(target);
+});
 actionSheetCopy.addEventListener("click", () => {
   const target = activeSheetRow;
   closeChannelActionSheet();
@@ -2298,7 +2578,8 @@ channelActionSheet.addEventListener("click", event => {
 });
 channelActionSheet.addEventListener("close", () => {
   activeSheetRow = undefined;
-  activeSheetTrigger?.focus({preventScroll: true});
+  activeSheetTrigger?.setAttribute("aria-expanded", "false");
+  if (activeSheetTrigger?.isConnected) activeSheetTrigger.focus({preventScroll: true});
   activeSheetTrigger = undefined;
 });
 
@@ -2312,7 +2593,7 @@ document.addEventListener("pointerdown", event => {
 });
 document.addEventListener("keydown", event => {
   if (event.key === "Escape") {
-    closeChannelContextMenu();
+    closeChannelContextMenu(true);
     closeSwipeItem();
   }
 });
@@ -2343,7 +2624,7 @@ function attachManageableGestures(swipeItem, card, row, menuBtn) {
       openChannelActionSheet(row, menuBtn);
       return;
     }
-    openChannelContextMenu(row, event.clientX, event.clientY);
+    openChannelContextMenu(row, event.clientX, event.clientY, menuBtn);
   });
 
   card.addEventListener("touchstart", event => {
@@ -2464,6 +2745,11 @@ function buildWatermarkCard(row) {
   if (!row.is_sync_heartbeat && Number.isFinite(row.recent_24h_count)) {
     meta.append(element("span", `24h 入库 ${numberFormat.format(row.recent_24h_count)} 条`));
   }
+  if (manageable && row.tier === "high") {
+    const tierBadge = element("span", "★ 高价值", "channel-tier-badge");
+    tierBadge.dataset.tier = "high";
+    top.append(tierBadge);
+  }
   main.append(top, meta);
   if (row.error) main.append(element("p", row.error, "watermark-error"));
 
@@ -2474,7 +2760,10 @@ function buildWatermarkCard(row) {
   if (manageable) {
     menuBtn = createButton(null, "watermark-menu-btn");
     menuBtn.append(icon("ellipsis"));
-    menuBtn.setAttribute("aria-label", `管理 ${row.channel_name}`);
+    menuBtn.dataset.channelKey = sourceChannelKey(row);
+    menuBtn.setAttribute("aria-label", `管理 ${row.channel_name || row.channel_id}`);
+    menuBtn.setAttribute("aria-haspopup", isMobileViewport() ? "dialog" : "menu");
+    menuBtn.setAttribute("aria-expanded", "false");
     menuBtn.title = "更多操作";
     menuBtn.addEventListener("click", event => {
       event.stopPropagation();
@@ -2482,7 +2771,7 @@ function buildWatermarkCard(row) {
         openChannelActionSheet(row, menuBtn);
       } else {
         const rect = menuBtn.getBoundingClientRect();
-        openChannelContextMenu(row, rect.right - 230, rect.bottom + 6);
+        openChannelContextMenu(row, rect.right - 230, rect.bottom + 6, menuBtn);
       }
     });
     topRight.append(menuBtn);
@@ -2605,13 +2894,11 @@ function buildWatermarkGroup(source, sourceRows, blacklistedCount) {
   const grid = element("ul", null, "watermark-grid");
   const sortedRows = [...channelRows].sort((a, b) => watermarkPriority(a) - watermarkPriority(b));
 
-  const renderFiltered = queryText => {
-    const keyword = (queryText || "").trim().toLowerCase();
-    const filtered = keyword
-      ? sortedRows.filter(row =>
-        (row.channel_name || "").toLowerCase().includes(keyword)
-        || (row.channel_id || "").toLowerCase().includes(keyword))
-      : sortedRows;
+  const renderFiltered = () => {
+    const keyword = (watermarkGroupQueries.get(source) || "").trim().toLowerCase();
+    const filter = watermarkGroupFilters.get(source) || "";
+    const filtered = sortedRows.filter(row => matchesChannelSearch(row, keyword)
+      && (!filter || (filter === "high" ? row.tier === "high" : watermarkState(row)[1] === filter)));
     if (!filtered.length) {
       grid.replaceChildren(element("li", "没有匹配的群聊或通道。", "watermark-empty"));
       return;
@@ -2629,18 +2916,33 @@ function buildWatermarkGroup(source, sourceRows, blacklistedCount) {
       input.value = watermarkGroupQueries.get(source) || "";
       input.addEventListener("input", () => {
         watermarkGroupQueries.set(source, input.value);
-        renderFiltered(input.value);
+        renderFiltered();
       });
       toolbar.append(input);
     }
     if (showHint) {
-      toolbar.append(element("span", isMobileViewport() ? "长按或左滑群聊可屏蔽" : "右键或点 ⋯ 可屏蔽群聊", "watermark-hint"));
+      const filter = element("select", null, "watermark-status-filter");
+      filter.setAttribute("aria-label", `按等级或状态筛选${groupTitle}`);
+      for (const [value, label] of [["", "全部通道"], ["high", "只看高价值"], ["ok", "正常"],
+        ["neutral", "静默"], ["warn", "超时"], ["error", "异常"]]) {
+        const option = element("option", label);
+        option.value = value;
+        filter.append(option);
+      }
+      filter.value = watermarkGroupFilters.get(source) || "";
+      filter.addEventListener("change", () => {
+        watermarkGroupFilters.set(source, filter.value);
+        renderFiltered();
+      });
+      toolbar.append(filter, element("span",
+        isMobileViewport() ? "点 ⋯ 或长按可调整分级或屏蔽，左滑快速屏蔽" : "点 ⋯ 或右键可调整分级或屏蔽",
+        "watermark-hint"));
     }
     body.append(toolbar);
   }
 
   if (channelRows.length) {
-    renderFiltered(watermarkGroupQueries.get(source) || "");
+    renderFiltered();
     body.append(grid);
   } else {
     body.append(element("p", "暂无已同步的群聊明细。", "watermark-hint"));
@@ -2701,7 +3003,7 @@ function setRowValue(node, text, state) {
   node.dataset.state = state;
 }
 
-async function watermarks() {
+async function watermarks({focusChannel} = {}) {
   const container = $("#watermarks");
   const summaryValue = $("#health-summary");
   closeChannelMenus();
@@ -2769,6 +3071,12 @@ async function watermarks() {
   container.replaceChildren(...nodes);
   updateToggleAllButton();
   renderBlacklistDrawer(blacklisted);
+  if (focusChannel && currentView === "sources") {
+    const key = sourceChannelKey(focusChannel);
+    const button = [...container.querySelectorAll("[data-channel-key]")].find(node => node.dataset.channelKey === key);
+    const filter = renderedGroupDetails.find(node => node.dataset.source === focusChannel.source)?.querySelector("select");
+    (button || filter)?.focus({preventScroll: true});
+  }
 
   const blacklistSuffix = blacklisted.length ? ` · 屏蔽 ${numberFormat.format(blacklisted.length)}` : "";
   if (!rows.length) {
@@ -2831,9 +3139,90 @@ async function loadSources() {
   ]);
 }
 
+/* A-class transactional mail (separate from the daily reports) */
+let emailActionsShowResolved = false;
+let emailActionsLoadVersion = 0;
+const mailActionsList = $("#mail-actions-list");
+const mailActionsCount = $("#mail-actions-count");
+const mailActionsToggle = $("#mail-actions-toggle");
+
+function updateEmailActionsBadge(count) {
+  const total = Number.isFinite(count) ? Math.max(0, count) : 0;
+  for (const badge of document.querySelectorAll("[data-mail-actions-badge]")) {
+    badge.textContent = total > 99 ? "99+" : String(total);
+    badge.hidden = total === 0;
+  }
+  for (const tab of document.querySelectorAll('[data-view="mail-actions"]')) {
+    const label = total ? `事务邮件，${total} 封待处理` : "事务邮件";
+    tab.setAttribute("aria-label", label);
+  }
+}
+
+async function refreshEmailActionsBadge() {
+  const data = await api("/api/email/actions?limit=1");
+  if (signedIn()) updateEmailActionsBadge(data.pending_count);
+}
+
+function renderEmailActionCard(item, onChanged) {
+  const ev = reportEvent(item);
+  const card = renderEvent(ev, proxyImages(ev.images));
+  const resolved = Boolean(ev.email_meta?.resolved);
+  card.classList.add("mail-action-card");
+  card.classList.toggle("is-resolved", resolved);
+  const resolveBtn = createButton(resolved ? "恢复待处理" : "标记已处理", "mail-action-resolve-btn");
+  resolveBtn.dataset.resolved = String(resolved);
+  resolveBtn.addEventListener("click", async () => {
+    resolveBtn.disabled = true;
+    try {
+      await api(`/api/email/actions/${encodeURIComponent(ev.memory_id)}/resolve`, "POST", {resolved: !resolved});
+      notify(resolved ? "已恢复为待处理" : "已标记为已处理");
+      await onChanged();
+    } catch (error) {
+      status(error.message);
+      if (resolveBtn.isConnected) resolveBtn.disabled = false;
+    }
+  });
+  const actionsRow = card.querySelector(".event-actions");
+  (actionsRow || card).append(resolveBtn);
+  return card;
+}
+
+async function loadEmailActions() {
+  const loadVersion = ++emailActionsLoadVersion;
+  const showResolved = emailActionsShowResolved;
+  if (!mailActionsList.childElementCount) {
+    mailActionsList.replaceChildren(element("p", "正在读取事务邮件…", "report-note"));
+  }
+  const data = await api(`/api/email/actions?include_resolved=${showResolved ? "true" : "false"}`);
+  if (loadVersion !== emailActionsLoadVersion || currentView !== "mail-actions") return;
+  const pending = data.pending_count || 0;
+  const resolvedCount = data.resolved_count || 0;
+  updateEmailActionsBadge(pending);
+  mailActionsCount.textContent = `待处理 ${numberFormat.format(pending)} 封`;
+  mailActionsCount.className = `status-pill ${pending ? "warn" : "ok"}`;
+  mailActionsToggle.hidden = !(resolvedCount > 0 || showResolved);
+  mailActionsToggle.textContent = showResolved ? "仅看未处理" : `显示已处理（${numberFormat.format(resolvedCount)}）`;
+  mailActionsToggle.setAttribute("aria-pressed", String(showResolved));
+
+  const items = data.items || [];
+  if (!items.length) {
+    const empty = element("div", null, "report-overview");
+    empty.append(element("p", showResolved ? "暂无 A 类事务邮件记录。" : "暂无待处理的 A 类事务邮件。", "report-note"));
+    mailActionsList.replaceChildren(empty);
+    return;
+  }
+  const reload = () => loadEmailActions().catch(error => status(error.message));
+  mailActionsList.replaceChildren(...items.map(item => renderEmailActionCard(item, reload)));
+}
+
+mailActionsToggle.addEventListener("click", () => {
+  emailActionsShowResolved = !emailActionsShowResolved;
+  loadEmailActions().catch(error => status(error.message));
+});
+
 /* Navigation, nav bar & scroll edge appearance */
 let currentView = "reports";
-const viewTitles = {memory: "记忆", sources: "采集与设置"};
+const viewTitles = {"mail-actions": "事务邮件", memory: "记忆", sources: "采集与设置"};
 
 function updateNavTitle() {
   let title = viewTitles[currentView] || "日报";
@@ -2881,7 +3270,7 @@ async function show(view) {
   for (const tab of document.querySelectorAll("[data-view]")) {
     tab.setAttribute("aria-pressed", String(tab.dataset.view === view));
   }
-  for (const panelId of ["reports", "memory", "sources"]) {
+  for (const panelId of ["reports", "mail-actions", "memory", "sources"]) {
     $("#" + panelId).hidden = panelId !== view;
   }
   $("#sidebar-reports").hidden = view !== "reports";
@@ -2889,8 +3278,19 @@ async function show(view) {
   updateNavTitle();
   if (!sameView) window.scrollTo(0, 0);
   updateScrollState();
-  await {reports, memory, sources: loadSources}[view]();
+  await {reports, "mail-actions": loadEmailActions, memory, sources: loadSources}[view]();
   updateScrollState();
+}
+
+// 退出或登录失效时清掉上一会话的事务邮件与群聊分级数据。
+function clearSessionViews() {
+  emailActionsLoadVersion += 1;
+  emailActionsShowResolved = false;
+  mailActionsList.replaceChildren();
+  mailActionsCount.textContent = "";
+  mailActionsToggle.hidden = true;
+  updateEmailActionsBadge(0);
+  resetTierReview();
 }
 
 function showLogin() {
@@ -2924,6 +3324,7 @@ async function load() {
     updateScrollState();
     status("");
     announceStoredDrafts();
+    refreshEmailActionsBadge().catch(() => {});
   } catch (error) {
     clearReports();
     stashEditorDraft();
@@ -2944,6 +3345,7 @@ async function load() {
     if (!announceStoredDrafts()) {
       status(`日报加载失败：${error.message}`, {persist: true, actionLabel: "重试", onAction: retryReports});
     }
+    refreshEmailActionsBadge().catch(() => {});
   }
 }
 
@@ -2998,6 +3400,7 @@ $("#logout").addEventListener("click", async () => {
     }
   }
   clearReports();
+  clearSessionViews();
   resetMemoryEditor();
   sessionEpoch += 1; // 作废旧会话里尚未发出的保存
   docs.clear();

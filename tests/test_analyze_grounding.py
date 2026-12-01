@@ -8,7 +8,7 @@ from app.db import stable_id
 from app.memory.markdown_store import MarkdownStore
 from app.memory.retriever import MemoryHit, MemoryQuery, MemoryRetriever
 from app.pipeline.analyze import (BILIBILI_GUIDANCE, CHAT_GROUP_SYSTEM, REPORT_SYSTEM, SYSTEM, Analysis, Analyzer,
-                                  _local_analyze)
+                                  _local_analyze, _parse_json_object)
 from app.pipeline.chat_distill import CHAT_MAP_SYSTEM, ChatTopic, build_map_batches, map_chat_batches, reduce_chat_topics
 from app.pipeline.grounding import check_grounding, grounded_entities
 from app.pipeline.sanitize import llm_content
@@ -24,6 +24,18 @@ def _answer(title, summary, *, points=(), entities=()):
 @pytest.fixture
 def online(settings):
     return replace(settings, values={**settings.values, "MAGPIE_API_KEY": "test"})
+
+
+@pytest.mark.parametrize("wrapper", ["```json\n{}\n```", "```\r\n{}\r\n```", "结果如下\n{}\n完毕", "{}"])
+def test_structured_answer_recovers_trailing_commas_without_modifying_strings(wrapper):
+    payload = r'{"topics": [{"text": "保留 , }、, ] 和 \"引号\" 以及 \\ ,]",}, ], }'
+    assert _parse_json_object(wrapper.format(payload)) == {"topics": [{"text": '保留 , }、, ] 和 "引号" 以及 \\ ,]'}]}
+
+
+@pytest.mark.parametrize("payload", ['{"topics":[,]}', '{"topics":[1,,]}', '```json\n[{"topics":[]},]\n```'])
+def test_structured_answer_still_rejects_invalid_or_non_object_payload(payload):
+    with pytest.raises(ValueError):
+        _parse_json_object(payload)
 
 
 @pytest.mark.parametrize("channel,raw,foreign,answer,anchor", [
@@ -223,6 +235,15 @@ def test_analysis_accepts_equivalent_dates_prices_and_percentages_and_scrubs_wro
     ("门票为{}", "€80", "80欧元", "€99"),
     ("门票为{}", "£80", "80英镑", "£99"),
     ("门票为{}", "80美元", "$80", "99美元"),
+    ("门票为{}", "200刀", "200 美元", "201 美元"),
+    ("门票为{}", "200 刀", "200美元", "200元"),
+    ("门票为{}", "200美刀", "200 美元", "200欧元"),
+    ("门票为{}", "200美元", "200美刀", "201 刀"),
+    ("门票为{}", "200刀套餐", "200美元套餐", "201 美元套餐"),
+    ("门票为{}", "100刀赠金", "100美元赠金", "101 美元赠金"),
+    ("门票为{}", "80块钱", "80元", "80美元"),
+    ("门票为{}", "80 块", "80 RMB", "81 元"),
+    ("门票为{}", "50块一个月", "50元/月", "51元/月"),
     ("门票为{}", "$80", "80美元", "€80"),
     ("门票为{}", "$80", "USD 80", "USD 99"),
     ("门票为{}", "USD 80", "$80", "80 EUR"),
@@ -241,7 +262,8 @@ def test_analysis_accepts_equivalent_dates_prices_and_percentages_and_scrubs_wro
     ("定于{}举行", "2026年11月", "2026-11", "2026-12"),
     ("定于{}举行", "2026/11", "2026年11月", "2026/12"),
     ("定于{}举行", "2026-11-12", "2026/11", "2026年11月13日"),
-], ids=["dollar", "yuan", "euro", "pound", "chinese-currency", "changed-currency", "usd-prefix",
+], ids=["dollar", "yuan", "euro", "pound", "chinese-currency", "dao", "spaced-dao", "meidao", "to-meidao",
+        "dao-plan", "dao-credit", "kuaiqian", "spaced-kuai", "kuai-monthly", "changed-currency", "usd-prefix",
         "usd-to-symbol", "usd-suffix", "cny", "rmb", "eur", "gbp", "jpy", "hkd", "fullwidth-decimal",
         "grouped-decimals", "year-month", "less-precise-date", "hyphen-to-chinese", "chinese-to-hyphen",
         "slash-to-chinese", "full-date-to-month"])
@@ -255,6 +277,30 @@ def test_analysis_checks_currency_amounts_and_year_month(online, item, fact, ori
     result = analyzer.analyze(rows)
     assert result.summary == summary and result.score == 0.81
     assert analyzer.analyze(rows) == _local_analyze(rows)
+
+
+@pytest.mark.parametrize(("original", "converted"), [("备有200刀片", "售价200美元"), ("备有200块硬盘", "售价200元")])
+def test_grounding_does_not_treat_object_counts_as_currency(original, converted):
+    evidence = f"设备组统计库存，确认{original}。"
+    issue, _ = check_grounding(evidence, "设备组统计库存", [f"设备组确认库存中的设备{converted}。"], [])
+    assert issue == "summary unsupported date or measurement"
+
+
+@pytest.mark.parametrize(("summary", "issue"), [
+    ("新版固件修复待机耗电。测试报告已确认修复。", None),
+    ("新版固件修复待机耗电。值得进一步关注。", "summary lacks overlap with current material"),
+    ("整体来看，这为后续选型提供了参考。新版固件修复待机耗电。", "summary lacks overlap with current material"),
+    ("值得进一步关注。", "summary lacks overlap with current material"),
+    ("值得进一步关注。后续仍有待观察。", "summary lacks overlap with current material"),
+    ("新版固件修复待机耗电。总部停运。", "summary lacks overlap with current material"),
+    ("新版固件修复待机耗电。建议在11月12日关注。", "summary unsupported date or measurement"),
+    ("新版固件修复待机耗电。门票仅需200刀。", "summary unsupported date or measurement"),
+    ("新版固件修复待机耗电。可关注字幕。", "summary unsupported video terminology"),
+    ("新版固件修复待机耗电。可关注 BV1aa411A7Bz。", "summary unsupported video ID"),
+])
+def test_multisentence_summary_requires_grounding_for_each_sentence_by_default(summary, issue):
+    evidence = "测试报告确认新版固件修复待机耗电。"
+    assert check_grounding(evidence, "新版固件修复待机耗电", [summary], []) == (issue, [])
 
 
 @pytest.mark.parametrize("version", ["v2026-11", "2026.11", "2026-11.1", "2026-11-rc1", "2026-11+build.1"])
@@ -416,13 +462,14 @@ def test_chat_map_rejects_feedback_title_attached_to_a_valid_item(online, item):
     assert topic.analysis == Analysis(valid["title"], valid["summary"], 0.8, ("新版固件",), ("修复了待机耗电",))
 
 
-@pytest.mark.parametrize(("field", "claim"), [
-    ("summary", "新版固件修复了待机耗电。\n安塔利亚未通过两份气候草案。"),
-    ("key_points", ["修复了待机耗电\n安塔利亚未通过两份气候草案。"]),
-    ("entities", ["新版固件", "安塔利亚"]),
-    ("summary", "字幕称新版固件修复了待机耗电。"),
-], ids=["summary", "key-point", "entity", "video-feature"])
-def test_chat_map_rejects_unsupported_claims_from_uncited_items(online, item, field, claim):
+@pytest.mark.parametrize(("field", "claim", "kept"), [
+    ("summary", "新版固件修复了待机耗电。\n安塔利亚未通过两份气候草案。", True),
+    ("summary", "安塔利亚未通过两份气候草案。总部停运。", False),
+    ("key_points", ["修复了待机耗电\n安塔利亚未通过两份气候草案。"], True),
+    ("entities", ["新版固件", "安塔利亚"], True),
+    ("summary", "新版固件修复了待机耗电。字幕称安塔利亚未通过两份气候草案。", False),
+], ids=["summary-tail", "ungrounded-summary", "key-point", "entity", "video-feature"])
+def test_chat_map_requires_claims_to_be_grounded_in_cited_items(online, item, field, claim, kept):
     rows = [{**item, "source": "qq_group", "memory_id": "1-release", "content": "新版固件修复了待机耗电。"},
             {**item, "source": "qq_group", "memory_id": "2-other", "content": "字幕称安塔利亚未通过两份气候草案。"}]
     topic = {"source": "qq_group", "channel_id": item["channel_id"], "item_refs": ["I1"],
@@ -432,7 +479,15 @@ def test_chat_map_rejects_unsupported_claims_from_uncited_items(online, item, fi
     mapped = map_chat_batches(Analyzer(online, Mock(), send), build_map_batches(rows, online), "")
 
     assert mapped.reviewed_ids == {"1-release", "2-other"}
-    assert mapped.topics == []
+    if not kept:
+        assert mapped.topics == []
+        return
+    [mapped_topic] = mapped.topics
+    assert mapped_topic.analysis.summary == rows[0]["content"]
+    if field == "key_points":
+        assert mapped_topic.analysis.key_points == ()
+    if field == "entities":
+        assert mapped_topic.analysis.entities == ("新版固件",)
 
 
 @pytest.mark.parametrize("field", ["summary", "title"])

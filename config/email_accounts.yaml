@@ -18,24 +18,16 @@ accounts:
     use_proxy: false            # 若需走代理，在连接前由 proxychains/TUN 接管
     expected_interval_hours: 24
 
-# 本地硬过滤（命中即直接丢弃，0 Token 消耗、绝对不进 radar.db 记忆库）
+# Mac mini 本机 Apple Mail 只读采集（免二次登录 IMAP，直接读取 ~/Library/Mail/V*/MailData/Envelope Index 与 .emlx）
+# 使用前请给运行 collect 的终端 / Python / launchd 授予「完全磁盘访问权限」，并在 .env 设置 APPLE_MAIL_ENABLED=true
+apple_mail:
+  enabled: false
+  include_junk: true            # 一并扫描“垃圾邮件”，交给 LLM 复核捞回被传统规则误杀的重要邮件
+  initial_lookback_hours: 36    # 首次同步仅回看最近 36 小时邮件，不回溯历史存量
+  expected_interval_hours: 24
+
+# 可选本地前置过滤（默认留空：垃圾营销、EDM 与事务/资讯分流统一交由两阶段 LLM 邮件体系判别）
+# 如你不希望一次性验证码进入本地数据库，可按需手动追加到 skip_subject_keywords
 filters:
-  skip_subject_keywords:
-    - "验证码"
-    - "动态码"
-    - "登录验证"
-    - "安全提醒"
-    - "verification code"
-    - "one-time password"
-    - "OTP"
-    - "reset your password"
-  skip_sender_patterns:
-    - "no-reply@accounts."
-    - "marketing@"
-    - "edm@"
-  # 高优先级白名单（绕过长度阈值，直接送 LLM 摘要并按需推通知）
-  priority_senders:
-    - "github.com"
-    - "substack.com"
-    - "changelog@"
-    - "billing@"
+  skip_subject_keywords: []
+  skip_sender_patterns: []

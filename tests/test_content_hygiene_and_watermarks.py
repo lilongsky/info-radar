@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from app.collectors import rss
 from app.config import Settings
 from app.main import create_app
-from app.pipeline.sanitize import strip_media_player_noise
+from app.pipeline.sanitize import llm_content, strip_media_player_noise
 from app.schemas import IngestItem
 
 
@@ -21,6 +21,14 @@ PLAYER_LINES = (
     "1.5倍", "2.0倍", "超清", "高清", "流畅", "00:00", "00:12 / 01:30", "继续观看",
     "您的浏览器不支持 video 标签",
 )
+
+
+def test_llm_content_preserves_numbers_alongside_contact_details():
+    text = "发布批次 20261130，实测 1000000 tokens，第123456届，价格 800000 元。"
+    assert llm_content({
+        "source": "qq_group",
+        "content": f"{text}\nQQ 12345678；群号: 987654321；电话 13800138000；邮箱 user@example.test",
+    }) == f"{text}\nQQ [号码]；群号: [号码]；电话 [手机号]；邮箱 [邮箱]"
 
 
 @pytest.mark.parametrize("block", [
@@ -277,6 +285,7 @@ def test_watermarks_preserves_fields_and_counts_recent_receipts_by_channel(setti
         active_feed = key == ("wechat_mp", "wechat_mp_all")
         existing.pop("cursor")
         assert row == {**existing, "overdue": active_feed, "source_label": label, "recent_24h_count": count,
+                       "tier": "normal",
                        "is_sync_heartbeat": key == ("qq_group", "__offline_sync__"),
                        "is_passive_channel": key in {("wechat_mp", "shared"), ("wechat_mp", "other")},
                        "is_active_feed": active_feed}
