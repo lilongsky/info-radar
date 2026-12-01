@@ -28,8 +28,15 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest"]
+dev = [
+    "playwright>=1.65.2",
+    "pytest",
+    "pytest-playwright>=0.10.0",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+# 浏览器用例默认不跑（需要 Chromium）；用 scripts/run_browser_tests.sh 运行。
+addopts = "-m 'not browser'"
+markers = ["browser: 端到端浏览器测试（Playwright + Chromium），运行 scripts/run_browser_tests.sh"]

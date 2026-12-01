@@ -60,6 +60,14 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8787
 uv run pytest
 ```
 
+`uv run pytest` 只跑单元与集成测试。前端的端到端浏览器测试（`tests/browser/`，Playwright + Chromium）默认不跑，本地与 CI 统一用：
+
+```bash
+scripts/run_browser_tests.sh
+```
+
+脚本会先安装 Playwright 的 Chromium（CI 中附带系统依赖），再运行全部浏览器用例；额外参数原样传给 pytest（如 `-k memory --headed`）。每个用例使用独立的种子数据和服务实例，并通过请求门控精确控制请求到达服务端、响应回到页面的先后顺序，用来覆盖记忆编辑器的保存、读取与登录过期等时序。
+
 ### 5. macOS `launchd` 定时任务（可选）
 
 `launchd/*.plist` 提供了服务端、采集、日报与冷备的定时配置示例。使用前请将其中的 `/Users/YOUR_USER` 替换为你的实际用户目录（`plist` 不支持 `~` 缩写），再加载到 `~/Library/LaunchAgents/`。
@@ -171,7 +179,7 @@ Info Radar 的业务代码均为独立编写（仓库内未拷贝或内嵌第三
 - **Web 框架与数据校验**：[FastAPI](https://github.com/fastapi/fastapi)（`MIT`）、[Starlette](https://github.com/Kludex/starlette)（`BSD-3-Clause`）、[Uvicorn](https://github.com/Kludex/uvicorn)（`BSD-3-Clause`）、[Pydantic](https://github.com/pydantic/pydantic)（`MIT`）、[python-multipart](https://github.com/Kludex/python-multipart)（`Apache-2.0`）
 - **网络通信、订阅与网页/邮件解析**：[HTTPX](https://github.com/encode/httpx)（`BSD-3-Clause`）、[Requests](https://github.com/psf/requests)（`Apache-2.0`）、[feedparser](https://github.com/kurtmckee/feedparser)（`BSD-2-Clause`）、[imap-tools](https://github.com/ikvk/imap_tools)（`Apache-2.0`）、[trafilatura](https://github.com/adbar/trafilatura)（`Apache-2.0`）、[Playwright](https://github.com/microsoft/playwright-python)（`Apache-2.0`，可选无头浏览器渲染兜底）、[python-socks](https://github.com/romis2012/python-socks)（`Apache-2.0`）、[PyYAML](https://github.com/yaml/pyyaml)（`MIT`）、[python-dotenv](https://github.com/theskumar/python-dotenv)（`BSD-3-Clause`）
 - **图像处理、感知哈希与本地 OCR**：[Pillow](https://github.com/python-pillow/Pillow)（`MIT-CMU`）、[ImageHash](https://github.com/JohannesBuchner/imagehash)（`BSD-2-Clause`）、[PyObjC](https://github.com/ronaldoussoren/pyobjc)（`pyobjc-framework-Vision` / `pyobjc-framework-Quartz`，`MIT`，驱动 macOS Apple Vision 本地 OCR）
-- **Web Push 推送、全文检索与测试**：[pywebpush](https://github.com/web-push-libs/pywebpush)（`MPL-2.0`）、[py-vapid](https://github.com/mozilla-services/vapid)（`MPL-2.0`）、[SQLite & FTS5](https://www.sqlite.org/)（`Public Domain`）、[pytest](https://github.com/pytest-dev/pytest)（`MIT`）
+- **Web Push 推送、全文检索与测试**：[pywebpush](https://github.com/web-push-libs/pywebpush)（`MPL-2.0`）、[py-vapid](https://github.com/mozilla-services/vapid)（`MPL-2.0`）、[SQLite & FTS5](https://www.sqlite.org/)（`Public Domain`）、[pytest](https://github.com/pytest-dev/pytest)（`MIT`）、[Playwright](https://github.com/microsoft/playwright-python)（`Apache-2.0`，浏览器测试）
 
 ## 免责声明
 

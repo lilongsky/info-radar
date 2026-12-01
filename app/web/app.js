@@ -1,8 +1,12 @@
 const $ = selector => document.querySelector(selector);
 let tailnetAuth = false;
+const desktopQuery = window.matchMedia?.("(min-width: 900px)");
+const coarsePointer = window.matchMedia?.("(pointer: coarse)");
+const isDesktop = () => desktopQuery?.matches ?? window.innerWidth >= 900;
 
+/* Toast / HUD */
 let statusTimer;
-function status(text, {persist = false, duration = 3600, actionLabel, onAction} = {}) {
+function status(text, {persist = false, duration = 3200, actionLabel, onAction, keepOnAction = false} = {}) {
   clearTimeout(statusTimer);
   const node = $("#status");
   node.replaceChildren();
@@ -12,7 +16,8 @@ function status(text, {persist = false, duration = 3600, actionLabel, onAction} 
     const action = createButton(actionLabel, "status-action");
     action.addEventListener("click", event => {
       event.stopPropagation();
-      status("");
+      // keepOnAction：操作可能被用户取消（例如放弃确认），由操作成功后自行收起提示。
+      if (!keepOnAction) status("");
       Promise.resolve(onAction()).catch(error => status(error.message));
     });
     node.append(action);
@@ -28,7 +33,6 @@ $("#status").addEventListener("click", () => status(""));
 /* Theme Management (Auto / Light / Dark) */
 const themeStorageKey = "radar-theme";
 const themeOrder = ["auto", "light", "dark"];
-const themeLabels = new Map([["auto", "主题：自动"], ["light", "主题：浅色"], ["dark", "主题：深色"]]);
 const darkMedia = window.matchMedia?.("(prefers-color-scheme: dark)");
 let currentThemeMode = (() => {
   try {
@@ -44,16 +48,17 @@ function applyTheme(mode) {
   currentThemeMode = chosen;
   if (chosen === "auto") delete document.documentElement.dataset.theme;
   else document.documentElement.dataset.theme = chosen;
-  $("#theme-toggle").textContent = themeLabels.get(chosen);
+  for (const option of document.querySelectorAll("[data-theme-value]")) {
+    option.setAttribute("aria-checked", String(option.dataset.themeValue === chosen));
+  }
   const isDark = chosen === "dark" || (chosen === "auto" && darkMedia?.matches);
-  $("#theme-meta")?.setAttribute("content", isDark ? "#0b110f" : "#f6f5f1");
+  $("#theme-meta")?.setAttribute("content", isDark ? "#000000" : "#f2f2f7");
   try { localStorage.setItem(themeStorageKey, chosen); } catch {}
 }
 
-$("#theme-toggle").addEventListener("click", () => {
-  const next = themeOrder[(themeOrder.indexOf(currentThemeMode) + 1) % themeOrder.length];
-  applyTheme(next);
-});
+for (const option of document.querySelectorAll("[data-theme-value]")) {
+  option.addEventListener("click", () => applyTheme(option.dataset.themeValue));
+}
 darkMedia?.addEventListener?.("change", () => {
   if (currentThemeMode === "auto") applyTheme("auto");
 });
@@ -63,22 +68,15 @@ let handlingUnauthorized = false;
 function handleSessionExpired() {
   if (handlingUnauthorized) return;
   handlingUnauthorized = true;
+  sessionEpoch += 1;
   closeChannelMenus();
   clearReports();
-  selectedNote = undefined;
-  allMemoryNotes = [];
+  stashEditorDraft(); // 保住编辑框里的最新文字，重新登录后可继续编辑
+  resetMemoryEditor();
   memoryNotesExpanded = false;
-  $("#notes-search").value = "";
-  $("#notes-search").hidden = true;
-  $("#notes-toggle-more").hidden = true;
-  $("#note-form").hidden = true;
-  $("#note-empty").hidden = false;
-  $("#note-text").value = "";
-  $("#login").hidden = false;
-  $("#content").hidden = true;
-  $("#desktop-nav").hidden = true;
-  $("#logout").hidden = true;
-  updateEmailActionsBadge(0);
+  notesSearchInput.value = "";
+  clearSessionViews();
+  showLogin();
   status("登录状态已过期，请重新输入访问口令。", {persist: true});
 }
 
@@ -127,23 +125,44 @@ function createButton(text, className) {
   return button;
 }
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+function icon(name, className = "icon") {
+  if (typeof document.createElementNS !== "function") return element("span", null, className);
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", className);
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(SVG_NS, "use");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
+
 const sourceLabels = new Map([
   ["bilibili", "B站"], ["coolapk", "酷安"], ["xiaoheihe", "小黑盒"],
   ["wechat_mp", "公众号"], ["wechat_group", "微信"], ["qq_group", "QQ"],
   ["tg_group", "TG"], ["xiaohongshu", "小红书"], ["email", "邮件"], ["manual", "我的投喂"],
 ]);
-const sourceIcons = new Map([
-  ["bilibili", "📺"], ["coolapk", "📱"], ["xiaoheihe", "🎮"], ["wechat_mp", "📰"], ["manual", "📌"],
+const sourceGlyphs = new Map([
+  ["bilibili", "B"], ["coolapk", "酷"], ["xiaoheihe", "盒"], ["wechat_mp", "公"], ["wechat_group", "微"],
+  ["qq_group", "Q"], ["tg_group", "T"], ["xiaohongshu", "红"], ["email", "@"], ["manual", "投"],
 ]);
 const chatChannelLabels = new Map([
   ["wechat_group", "微信群"], ["qq_group", "QQ 群"], ["tg_group", "TG 群／频道"],
 ]);
 const memoryTypeLabels = new Map([
-  ["feedbacks", "反馈偏好"], ["entities", "实体记忆"], ["preferences", "偏好规则"], ["notes", "长期笔记"],
+  ["preferences", "偏好规则"], ["entities", "实体记忆"], ["topics", "主题笔记"], ["feedbacks", "反馈偏好"],
+  ["notes", "长期笔记"],
 ]);
 const sourceLabel = source => sourceLabels.get(source) || source || "其他来源";
 const numberFormat = new Intl.NumberFormat("zh-CN");
 const pad = value => String(value).padStart(2, "0");
+
+function sourceDot(source, className = "src-dot") {
+  const dot = element("span", sourceGlyphs.get(source) || (sourceLabel(source) || "·").slice(0, 1), className);
+  if (source) dot.dataset.source = source;
+  dot.setAttribute("aria-hidden", "true");
+  return dot;
+}
 
 function formatCompactCount(count) {
   if (!Number.isFinite(count)) return "";
@@ -166,6 +185,16 @@ function formatRelativeTime(iso) {
   const diffHour = Math.round(diffMin / 60);
   if (diffHour < 48) return `${diffHour} 小时前`;
   return `${Math.round(diffHour / 24)} 天前`;
+}
+
+function formatFeedTime(iso) {
+  const date = new Date(iso || NaN);
+  if (Number.isNaN(date.getTime())) return "";
+  const diffMin = Math.round((Date.now() - date.getTime()) / 60000);
+  if (diffMin >= 0 && diffMin < 1) return "刚刚";
+  if (diffMin >= 0 && diffMin < 60) return `${diffMin} 分钟前`;
+  if (diffMin >= 0 && diffMin < 24 * 60) return `${Math.round(diffMin / 60)} 小时前`;
+  return formatTimeStamp(iso);
 }
 
 function isHttpUrl(url) {
@@ -237,6 +266,7 @@ function renderSourceCoverage(event, displayedSource = null) {
 }
 
 function syncReportTierBadge(badge, event) {
+  if (!badge) return;
   const high = event.channel_tier === "high";
   badge.textContent = high ? "★ 高价值群" : event.normal_breakout ? "破格精选" : "普通群";
   badge.dataset.tier = high ? "high" : event.normal_breakout ? "breakout" : "normal";
@@ -260,27 +290,27 @@ function renderMeta(entry, video) {
   const emailMeta = entry.email_meta || entry.meta?.email;
   if (emailMeta?.category === "A") {
     const urgent = Boolean(emailMeta.action_required || emailMeta.urgency === "urgent");
-    bar.append(element("span", urgent ? "⚡ 需处理" : "📌 事务邮件", `email-badge ${urgent ? "action" : "notice"}`));
-    if (emailMeta.deadline) {
-      bar.append(element("span", `截止 ${emailMeta.deadline}`, "email-badge deadline"));
-    }
+    bar.append(element("span", urgent ? "需处理" : "事务邮件", `email-badge ${urgent ? "action" : "notice"}`));
+    if (emailMeta.deadline) bar.append(element("span", `截止 ${emailMeta.deadline}`, "email-badge deadline"));
+    if (emailMeta.resolved) bar.append(element("span", "已处理", "email-badge resolved"));
   } else if (emailMeta?.category === "B") {
-    bar.append(element("span", "📰 订阅资讯", "email-badge newsletter"));
+    bar.append(element("span", "订阅资讯", "email-badge newsletter"));
   }
   const bucket = entry.discovery_bucket || entry.extra?.discovery_bucket;
   if (bucket === "serendipity") {
-    bar.append(element("span", "🎲 破茧探索", "discovery-badge serendipity"));
+    bar.append(element("span", "破茧探索", "discovery-badge serendipity"));
   } else if (bucket === "follow_core") {
-    bar.append(element("span", "⭐ 核心关注", "discovery-badge core"));
+    bar.append(element("span", "核心关注", "discovery-badge core"));
   } else if (bucket === "follow_longtail") {
-    bar.append(element("span", "🌱 长尾唤醒", "discovery-badge longtail"));
+    bar.append(element("span", "长尾唤醒", "discovery-badge longtail"));
   }
-  if (entry.channel_name) bar.append(element("span", entry.channel_name));
-  if (entry.author && entry.author !== entry.channel_name) bar.append(element("span", entry.author));
-  const stamp = formatTimeStamp(entry.timestamp);
+  if (entry.channel_name) bar.append(element("span", entry.channel_name, "meta-text"));
+  if (entry.author && entry.author !== entry.channel_name) bar.append(element("span", entry.author, "meta-text"));
+  const stamp = formatFeedTime(entry.timestamp);
   if (stamp) {
     const time = element("time", stamp);
     time.dateTime = entry.timestamp;
+    time.title = formatTimeStamp(entry.timestamp);
     bar.append(time);
   }
   if (video) {
@@ -320,6 +350,7 @@ function showLightboxImage() {
   const current = element("img");
   current.id = lightboxImage.id;
   current.alt = image.caption || "图片";
+  current.draggable = false;
   current.addEventListener("error", () => {
     if (lightbox.open && lightboxImage === current) {
       current.src = mediaUrl(image.proxy_url, {width: 960});
@@ -331,7 +362,7 @@ function showLightboxImage() {
   current.src = image.proxy_url;
   lightboxCaption.textContent = image.caption || "";
   lightboxCaption.hidden = !image.caption;
-  $("#lightbox-counter").textContent = `${lightboxIndex + 1} / ${lightboxImages.length}`;
+  $("#lightbox-counter").textContent = lightboxImages.length > 1 ? `${lightboxIndex + 1} / ${lightboxImages.length}` : "";
 }
 
 function openLightbox(images, index, trigger) {
@@ -354,18 +385,52 @@ $("#lightbox-close").addEventListener("click", () => lightbox.close());
 $("#lightbox-prev").addEventListener("click", () => moveLightbox(-1));
 $("#lightbox-next").addEventListener("click", () => moveLightbox(1));
 lightbox.addEventListener("click", event => {
-  if (event.target === lightbox) lightbox.close();
+  if (event.target === lightbox || event.target.tagName === "FIGURE") lightbox.close();
 });
 lightbox.addEventListener("keydown", event => {
   if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
   event.preventDefault();
   moveLightbox(event.key === "ArrowLeft" ? -1 : 1);
 });
+{
+  let startX = 0;
+  let startY = 0;
+  let tracking = false;
+  const figure = lightbox.querySelector("figure");
+  figure.addEventListener("touchstart", event => {
+    if (event.touches.length !== 1) { tracking = false; return; }
+    tracking = true;
+    startX = event.touches[0].clientX;
+    startY = event.touches[0].clientY;
+  }, {passive: true});
+  figure.addEventListener("touchmove", event => {
+    if (!tracking || event.touches.length !== 1) return;
+    const dy = event.touches[0].clientY - startY;
+    const dx = event.touches[0].clientX - startX;
+    if (dy > 0 && Math.abs(dy) > Math.abs(dx)) {
+      lightboxImage.style.transform = `translateY(${dy}px) scale(${Math.max(0.85, 1 - dy / 1200)})`;
+    }
+  }, {passive: true});
+  figure.addEventListener("touchend", event => {
+    if (!tracking) return;
+    tracking = false;
+    const touch = event.changedTouches[0];
+    const dx = touch.clientX - startX;
+    const dy = touch.clientY - startY;
+    lightboxImage.style.transform = "";
+    if (dy > 110 && Math.abs(dy) > Math.abs(dx)) {
+      lightbox.close();
+    } else if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) {
+      moveLightbox(dx < 0 ? 1 : -1);
+    }
+  }, {passive: true});
+}
 lightbox.addEventListener("close", () => {
   if (lightbox.open) return;
   lightboxImages = [];
   lightboxImage.removeAttribute("src");
   lightboxImage.alt = "";
+  lightboxImage.style.transform = "";
   lightboxCaption.textContent = "";
   lightboxTrigger?.focus({preventScroll: true});
   lightboxTrigger = undefined;
@@ -382,11 +447,12 @@ function imageButton(images, index, options = {}) {
   thumbnail.loading = loading;
   if (fetchPriority) thumbnail.fetchPriority = fetchPriority;
   thumbnail.decoding = "async";
+  thumbnail.draggable = false;
   if (Number.isInteger(image.width) && image.width > 0 && Number.isInteger(image.height) && image.height > 0) {
     thumbnail.width = image.width;
     thumbnail.height = image.height;
   }
-  const retryBadge = element("span", "图片加载失败 · 点击重试", "image-retry");
+  const retryBadge = element("span", "图片加载失败 · 轻点重试", "image-retry");
   retryBadge.hidden = true;
   button.append(thumbnail, retryBadge);
 
@@ -422,7 +488,8 @@ function imageButton(images, index, options = {}) {
     retryBadge.hidden = true;
     button.setAttribute("aria-label", label);
   });
-  button.addEventListener("click", () => {
+  button.addEventListener("click", event => {
+    event.stopPropagation();
     if (retrying || retryTimer !== undefined) return;
     if (button.classList.contains("is-broken")) {
       thumbnail.loading = "eager";
@@ -460,14 +527,14 @@ function renderPreviewMedia(images, video, options) {
       fetchPriority: index === 0 ? options?.fetchPriority : undefined,
     });
     if (index === 3 && images.length > 4) {
-      button.append(element("span", `+${images.length - 4} 图`, "media-overlay"));
+      button.append(element("span", `+${images.length - 4}`, "media-overlay"));
     }
     grid.append(button);
   }
   return grid;
 }
 
-/* Reader Slide-Over / Bottom Sheet */
+/* Reader Sheet (iOS page sheet / macOS centered panel) */
 const readerDialog = $("#reader-dialog");
 const readerTitle = $("#reader-title");
 const readerMeta = $("#reader-meta");
@@ -475,6 +542,7 @@ const readerHeaderMeta = $("#reader-header-meta");
 const readerBody = $("#reader-body");
 const readerExternalLink = $("#reader-external-link");
 const readerScroll = $("#reader-scroll");
+const readerHeader = $("#reader-header");
 const eventDetailCache = new Map();
 let readerTrigger;
 let activeReaderId;
@@ -577,7 +645,7 @@ function renderVideoDetails(extra, cover) {
       const container = element("div");
       container.append(element("p", `${subtitleText.slice(0, 120)}…`, "transcript-preview"));
       const fold = element("details", null, "reader-transcript");
-      fold.append(element("summary", `展开完整视频字幕（共 ${numberFormat.format(subtitleText.length)} 字）`));
+      fold.append(element("summary", `展开完整字幕（共 ${numberFormat.format(subtitleText.length)} 字）`));
       const prose = renderProse(subtitleText);
       if (prose) fold.append(prose);
       container.append(fold);
@@ -615,9 +683,6 @@ function renderEventDetail(detail, eventTitle) {
     if (images.length) {
       const figures = element("div", null, "detail-images");
       for (const [position, image] of images.entries()) {
-        if (video && image.role === "cover" && items.length === 1 && position === 0) {
-          // Keep video cover clickable in detail only if no inline images, or show compactly
-        }
         const figure = element("figure");
         figure.append(imageButton(gallery, imageOffset + position, {width: 960}));
         const caption = element("figcaption", image.caption);
@@ -679,7 +744,7 @@ async function openReader(event, trigger) {
     : (event.sources || []).find(s => isHttpUrl(s.url))?.url;
   if (isHttpUrl(primary)) {
     readerExternalLink.href = primary;
-    readerExternalLink.textContent = event.video_meta ? "去 B 站看视频 ↗" : "查看原文 ↗";
+    readerExternalLink.textContent = event.video_meta ? "去 B 站 ↗" : "原文 ↗";
     readerExternalLink.hidden = false;
   } else {
     readerExternalLink.hidden = true;
@@ -689,8 +754,10 @@ async function openReader(event, trigger) {
   const loading = element("p", "正在加载全文…", "detail-status");
   loading.setAttribute("role", "status");
   readerBody.replaceChildren(loading);
+  readerDialog.style.transform = "";
   if (!readerDialog.open) readerDialog.showModal();
   readerScroll.scrollTop = 0;
+  readerHeader.classList.remove("is-scrolled");
 
   try {
     const detail = await fetchEventDetail(event.memory_id, request.signal);
@@ -699,7 +766,7 @@ async function openReader(event, trigger) {
   } catch (error) {
     if (request.signal.aborted || token !== readerSequence || !readerDialog.open) return;
     loading.textContent = error.status === 404 ? "这条信息的全文暂不可用。" : error.message;
-    const retry = createButton("重试", "expand-button");
+    const retry = createButton("重试", "btn-tinted");
     retry.addEventListener("click", () => openReader(event, trigger));
     readerBody.replaceChildren(loading, retry);
   } finally {
@@ -712,11 +779,16 @@ $("#reader-footer-close").addEventListener("click", () => readerDialog.close());
 readerDialog.addEventListener("click", event => {
   if (event.target === readerDialog) readerDialog.close();
 });
+readerScroll.addEventListener("scroll", () => {
+  readerHeader.classList.toggle("is-scrolled", readerScroll.scrollTop > 4);
+}, {passive: true});
 readerDialog.addEventListener("close", () => {
   if (readerDialog.open) return;
   readerRequest?.abort();
   readerRequest = undefined;
   activeReaderId = undefined;
+  readerDialog.classList.remove("is-dragging");
+  readerDialog.style.transform = "";
   const target = readerTrigger?.isConnected
     ? readerTrigger
     : ($(".expand-button") || $("#reports") || $("main"));
@@ -724,8 +796,67 @@ readerDialog.addEventListener("close", () => {
   target?.focus({preventScroll: true});
 });
 
+/* Swipe the sheet down to dismiss (touch only) */
+{
+  let startY = 0;
+  let offset = 0;
+  let startTime = 0;
+  let dragging = false;
+  const begin = event => {
+    if (isDesktop() || event.touches.length !== 1 || event.target.closest("a, button")) return;
+    dragging = true;
+    offset = 0;
+    startY = event.touches[0].clientY;
+    startTime = performance.now();
+    readerDialog.classList.add("is-dragging");
+  };
+  const move = event => {
+    if (!dragging) return;
+    offset = Math.max(0, event.touches[0].clientY - startY);
+    readerDialog.style.transform = `translateY(${offset}px)`;
+  };
+  const end = () => {
+    if (!dragging) return;
+    dragging = false;
+    readerDialog.classList.remove("is-dragging");
+    const velocity = offset / Math.max(1, performance.now() - startTime);
+    if (offset > 140 || (offset > 40 && velocity > 0.6)) {
+      readerDialog.style.transform = "";
+      readerDialog.close();
+    } else {
+      readerDialog.style.transform = "";
+    }
+  };
+  for (const zone of [readerHeader, readerDialog.querySelector(".sheet-grabber")]) {
+    zone.addEventListener("touchstart", begin, {passive: true});
+    zone.addEventListener("touchmove", move, {passive: true});
+    zone.addEventListener("touchend", end, {passive: true});
+    zone.addEventListener("touchcancel", end, {passive: true});
+  }
+}
+
 /* Event Card Actions & Feedback */
 const feedbackState = new Map();
+// 每次提交反馈的序号（全局递增，退出登录不重置）。成功应答在没有更新的提交时生效：
+// 新会话若已提交过更新的反馈，旧应答被丢弃；若还没有，旧应答就是服务端现状的最新消息，照常采用，
+// 否则下一次只改投票会把空批注写回去。
+let feedbackSeq = 0;
+// 每条内容一条串行反馈队列，按条目存放、退出登录不清空：同一条内容跨会话也按提交顺序写入，
+// 较早的请求不会在服务端覆盖之后的批注。
+const feedbackQueues = new Map();
+// 反馈状态只同步到仍在页面上的卡片（日报、事务邮件等任意列表）。每张卡片的反馈区带
+// data-feedback-id，刷新函数以该节点为键存进 WeakMap：不需要按视图登记或清空，某个列表
+// 重建时不会抹掉其他列表的卡片，被替换掉的卡片离开 DOM 后也不再被任何地方引用，可以回收。
+const feedbackAppliers = new WeakMap();
+
+function notifyFeedback(eventId) {
+  const id = String(eventId);
+  for (const node of document.querySelectorAll("[data-feedback-id]")) {
+    if (node.dataset.feedbackId === id) feedbackAppliers.get(node)?.();
+  }
+}
+
+/* Chat channel value tiers (shared by report cards, memory weekly review and channel management) */
 const pendingChannelTiers = new Set();
 
 function channelTierAction(row, suffix = "群") {
@@ -734,7 +865,7 @@ function channelTierAction(row, suffix = "群") {
 
 async function toggleChannelTier(row) {
   const key = sourceChannelKey(row);
-  if (pendingChannelTiers.has(key)) return;
+  if (pendingChannelTiers.has(key)) return undefined;
   pendingChannelTiers.add(key);
   try {
     const updated = await api("/api/channels/tiers", "PUT", {
@@ -744,7 +875,7 @@ async function toggleChannelTier(row) {
       tier: row.tier === "high" ? "normal" : "high",
     });
     updateReportChannelTier(updated);
-    status(`「${updated.channel_name || updated.channel_id}」已设为${updated.tier === "high" ? "高价值群聊" : "普通群聊"}。`);
+    notify(`「${updated.channel_name || updated.channel_id}」已设为${updated.tier === "high" ? "高价值群聊" : "普通群聊"}`);
     return updated;
   } finally {
     pendingChannelTiers.delete(key);
@@ -756,10 +887,11 @@ function syncChannelTierButton(button, row) {
   const name = row.channel_name || row.channel_id;
   button.textContent = button.dataset.showChannelName === "true" ? `${action} · ${name}` : action;
   button.setAttribute("aria-label", `${action}（${name}）`);
+  button.dataset.tier = row.tier === "high" ? "high" : "normal";
 }
 
 function channelTierButton(row, showChannelName = false, onChange) {
-  const button = createButton(null, "ghost-pill channel-tier-button");
+  const button = createButton(null, "channel-tier-button");
   button.dataset.channelTierKey = sourceChannelKey(row);
   button.dataset.showChannelName = String(showChannelName);
   syncChannelTierButton(button, row);
@@ -771,7 +903,7 @@ function channelTierButton(row, showChannelName = false, onChange) {
       if (updated) {
         row.tier = updated.tier;
         syncChannelTierButton(button, row);
-        onChange?.();
+        onChange?.(updated);
       }
     } catch (error) {
       status(error.message);
@@ -843,17 +975,22 @@ function renderEventFooter(event, video) {
   noteBar.hidden = !currentNote;
   const noteInput = element("input");
   noteInput.type = "text";
-  noteInput.placeholder = "写下批注，回车或点击保存…";
+  noteInput.placeholder = "写下批注…";
+  noteInput.enterKeyHint = "done";
   noteInput.setAttribute("aria-label", "批注");
   noteInput.value = currentNote;
-  const noteSave = element("button", "保存批注", "primary");
+  // 用户在这个输入框里改过内容后，外部同步不再覆盖它，避免吞掉正在写的批注。
+  let noteEdited = false;
+  noteInput.addEventListener("input", () => { noteEdited = true; });
+  const noteSave = element("button", "保存", "primary");
   noteSave.type = "submit";
   noteBar.append(noteInput, noteSave);
 
-  const noteToggle = hasFullContent
-    ? createButton(currentNote ? "✎ 已批注" : "✎ 批注", "note-toggle-btn")
-    : null;
+  const noteToggle = hasFullContent ? createButton(null, "note-toggle-btn") : null;
   if (noteToggle) {
+    noteToggle.append(icon("pencil"));
+    noteToggle.setAttribute("aria-label", currentNote ? "已批注" : "批注");
+    noteToggle.title = currentNote ? "已批注" : "批注";
     noteToggle.setAttribute("aria-expanded", String(!noteBar.hidden));
     noteToggle.dataset.hasNote = String(Boolean(currentNote.trim()));
     noteToggle.addEventListener("click", () => {
@@ -865,51 +1002,69 @@ function renderEventFooter(event, video) {
   }
 
   const voteButtons = [];
-  function syncDisabled(disabled) {
-    for (const peer of [...voteButtons, noteSave]) peer.disabled = disabled;
+  function applyFeedbackState() {
+    const state = feedbackState.get(event.memory_id);
+    const vote = state ? state.vote : event.vote;
+    voteButtons.forEach((peer, index) => {
+      peer.setAttribute("aria-pressed", String((index === 0 ? 1 : -1) === vote));
+    });
+    for (const peer of [...voteButtons, noteSave]) peer.disabled = Boolean(state?.pending);
+    // 同步批注正文：刷新后的新卡片也要拿到刚保存的批注，否则下一次投票会提交空批注。
+    const note = state ? state.note : (event.note || "");
+    if (!noteEdited) noteInput.value = note;
+    if (noteToggle) {
+      const hasNote = Boolean((note || "").trim());
+      noteToggle.dataset.hasNote = String(hasNote);
+      noteToggle.setAttribute("aria-label", hasNote ? "已批注" : "批注");
+      noteToggle.title = hasNote ? "已批注" : "批注";
+    }
   }
 
   async function submitFeedback(voteValue) {
     const existing = feedbackState.get(event.memory_id);
     if (existing?.pending) return;
     const submittedNote = noteInput.value;
-    feedbackState.set(event.memory_id, {
+    const previous = {
       vote: existing ? existing.vote : event.vote,
       note: existing ? existing.note : (event.note || ""),
-      pending: true,
-    });
-    syncDisabled(true);
+      pending: false,
+    };
+    const seq = ++feedbackSeq;
+    const id = event.memory_id;
+    const noNewer = () => { const state = feedbackState.get(id); return !state || state.seq <= seq; };
+    const isOwn = () => feedbackState.get(id)?.seq === seq;
+    // 提交期间批注按已提交的正文显示；这期间重新渲染出的卡片因此也带着这段批注。
+    feedbackState.set(id, {...previous, note: submittedNote, pending: true, seq});
+    notifyFeedback(id);
+    const request = (feedbackQueues.get(id) || Promise.resolve())
+      .then(() => api("/api/feedback", "POST", {event_id: id, vote: voteValue, note: submittedNote}));
+    feedbackQueues.set(id, request.catch(() => {}));
     try {
-      await api("/api/feedback", "POST", {event_id: event.memory_id, vote: voteValue, note: submittedNote});
+      await request;
+      if (!noNewer()) return; // 已有更新的提交：以它为准，不改状态、不提示
       event.vote = voteValue;
       event.note = submittedNote;
-      feedbackState.set(event.memory_id, {vote: voteValue, note: submittedNote, pending: false});
-      voteButtons.forEach((peer, index) => {
-        const peerVote = index === 0 ? 1 : -1;
-        peer.setAttribute("aria-pressed", String(peerVote === voteValue));
-      });
+      feedbackState.set(event.memory_id, {vote: voteValue, note: submittedNote, pending: false, seq});
+      if (noteInput.value === submittedNote) noteEdited = false;
       const hasNote = Boolean(submittedNote.trim());
-      if (noteToggle) {
-        noteToggle.dataset.hasNote = String(hasNote);
-        noteToggle.textContent = hasNote ? "✎ 已批注" : "✎ 批注";
-      }
-      status(hasNote ? "反馈与批注已保存。" : "反馈已保存。");
+      // 普通确认：不挤掉仍有效的草稿提醒；登录页上不提示。
+      if (signedIn()) notify(hasNote ? "反馈与批注已保存" : (voteValue === 1 ? "将多推荐此类内容" : "将减少此类内容"));
+      notifyFeedback(id);
     } catch (error) {
-      feedbackState.set(event.memory_id, {
-        vote: existing ? existing.vote : event.vote,
-        note: existing ? existing.note : (event.note || ""),
-        pending: false,
-      });
+      // 失败只回退本会话里这次提交留下的状态；退出登录后，新会话已从服务端读到现状，不必再动。
+      if (!isOwn()) return;
+      feedbackState.set(id, {...previous, seq});
       status(error.message);
-    } finally {
-      syncDisabled(false);
+      notifyFeedback(id);
     }
   }
 
   if (hasFullContent) {
-    for (const [vote, icon, label] of [[1, "👍", "多关注"], [-1, "👎", "降低频率"]]) {
-      const button = createButton(icon, "vote-btn");
+    for (const [vote, glyph, label] of [[1, "thumbs-up", "多关注"], [-1, "thumbs-down", "降低频率"]]) {
+      const button = createButton(null, "vote-btn");
+      button.append(icon(glyph));
       button.setAttribute("aria-label", label);
+      button.title = label;
       button.setAttribute("aria-pressed", String(vote === currentVote));
       button.addEventListener("click", () => submitFeedback(vote));
       voteButtons.push(button);
@@ -921,24 +1076,31 @@ function renderEventFooter(event, video) {
     const state = feedbackState.get(event.memory_id);
     const activeVote = state ? state.vote : event.vote;
     if (!noteInput.value.trim() && activeVote !== 1 && activeVote !== -1) {
-      status("请输入批注内容，或直接点击 👍 / 👎。");
+      status("请输入批注内容，或直接点赞 / 点踩。");
       noteInput.focus();
       return;
     }
     submitFeedback(activeVote === -1 ? -1 : 1);
   });
 
-  if (storedState?.pending) syncDisabled(true);
+  if (hasFullContent) {
+    wrapper.dataset.feedbackId = String(event.memory_id);
+    feedbackAppliers.set(wrapper, applyFeedbackState);
+    if (storedState?.pending) applyFeedbackState();
+  }
 
   curate.append(...voteButtons);
   if (noteToggle) curate.append(noteToggle);
-  for (const channel of event.chat_channels || []) {
-    curate.append(channelTierButton(channel, event.chat_channels.length > 1));
-  }
 
   footer.append(actions, curate);
   wrapper.append(footer);
   if (hasFullContent) wrapper.append(noteBar);
+  const chatChannels = Array.isArray(event.chat_channels) ? event.chat_channels : [];
+  if (chatChannels.length) {
+    const tierRow = element("div", null, "event-tier-row");
+    for (const channel of chatChannels) tierRow.append(channelTierButton(channel, chatChannels.length > 1));
+    wrapper.append(tierRow);
+  }
   return wrapper;
 }
 
@@ -955,13 +1117,13 @@ function reportEvent(event) {
   };
 }
 
+const interactiveSelector = "a, button, input, textarea, select, label, summary, form, details, .image-button";
+
 function renderEvent(event, images, mediaOptions) {
   const card = element("article", null, "event-card");
   const video = event.video_meta;
   const title = element("h3", null, "event-title");
-  const titleLink = externalLink(event.title, event.primary_url);
-  if (titleLink) title.append(titleLink);
-  else title.textContent = event.title;
+  title.textContent = event.title;
   card.append(renderMeta(event, video), title);
 
   const preview = element("div", null, "event-preview");
@@ -986,16 +1148,36 @@ function renderEvent(event, images, mediaOptions) {
   if (preview.childElementCount) card.append(preview);
 
   card.append(renderEventFooter(event, video));
+
+  if (event.has_full_content !== false) {
+    // 整张卡片可点开阅读（与 Apple News 一致），内部链接与按钮保持各自行为。
+    card.classList.add("is-tappable");
+    const isPlain = target => {
+      const hit = target.closest(interactiveSelector);
+      return !hit || !card.contains(hit);
+    };
+    card.addEventListener("click", clickEvent => {
+      if (!isPlain(clickEvent.target)) return;
+      if (String(window.getSelection?.() || "").trim()) return;
+      openReader(event, card.querySelector(".expand-button") || card);
+    });
+    card.addEventListener("pointerdown", pointerEvent => {
+      if (pointerEvent.pointerType === "touch" && isPlain(pointerEvent.target)) card.classList.add("is-pressed");
+    });
+    for (const type of ["pointerup", "pointercancel", "pointerleave"]) {
+      card.addEventListener(type, () => card.classList.remove("is-pressed"));
+    }
+  }
   return card;
 }
 
-/* Reports View (Single Active Edition + Dual-Column Rail on Desktop) */
+/* Reports View */
 let latestReports = [];
 let activeReportIndex = 0;
 
+// 群聊分级改动后，同步所有已加载日报里引用该群的条目，并就地更新当前渲染的卡片。
 function updateReportChannelTier(updated) {
   const key = sourceChannelKey(updated);
-  const active = latestReports[activeReportIndex];
   const affected = new Map();
   for (const report of latestReports) {
     for (const event of report.content?.events || []) {
@@ -1003,64 +1185,66 @@ function updateReportChannelTier(updated) {
       if (!channel) continue;
       channel.tier = updated.tier;
       event.channel_tier = event.chat_channels.some(row => row.tier === "high") ? "high" : "normal";
-      if (report === active) affected.set(event.memory_id, {event, channel});
+      if (!affected.has(event.memory_id)) affected.set(event.memory_id, []);
+      affected.get(event.memory_id).push({event, channel});
     }
   }
-  for (const card of $("#reports").querySelectorAll("[data-report-event-id]")) {
-    const match = affected.get(card.dataset.reportEventId);
-    if (!match) continue;
-    const {event, channel} = match;
-    syncReportTierBadge(card.querySelector(".report-tier-badge"), event);
-    for (const button of card.querySelectorAll("[data-channel-tier-key]")) {
-      if (button.dataset.channelTierKey === key) syncChannelTierButton(button, channel);
+  for (const card of document.querySelectorAll("[data-report-event-id]")) {
+    for (const {event, channel} of affected.get(card.dataset.reportEventId) || []) {
+      syncReportTierBadge(card.querySelector(".report-tier-badge"), event);
+      for (const button of card.querySelectorAll("[data-channel-tier-key]")) {
+        if (button.dataset.channelTierKey === key) syncChannelTierButton(button, channel);
+      }
     }
   }
+}
+const weekdayNames = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+
+function editionName(row) {
+  return row.edition === "am" ? "早报" : row.edition === "pm" ? "晚报" : (row.content?.headline || "日报");
 }
 
 function editionShortLabel(row) {
   const day = (row.day || "").slice(5) || row.day;
-  const ed = row.edition === "am" ? "早报" : row.edition === "pm" ? "晚报" : (row.content?.headline || "");
-  return `${day} ${ed}`.trim();
+  return `${day} ${editionName(row)}`.trim();
 }
 
-function renderOverview(row, content, groups, jumpToSource) {
+function formatReportDay(day) {
+  const date = new Date(`${day}T00:00:00`);
+  if (Number.isNaN(date.getTime())) return day || "";
+  const today = new Date();
+  const sameDay = date.toDateString() === today.toDateString();
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  const prefix = sameDay ? "今天 · " : date.toDateString() === yesterday.toDateString() ? "昨天 · " : "";
+  const year = date.getFullYear() === today.getFullYear() ? "" : `${date.getFullYear()}年`;
+  return `${prefix}${year}${date.getMonth() + 1}月${date.getDate()}日 ${weekdayNames[date.getDay()]}`;
+}
+
+function renderOverview(content, groups, jumpToSource) {
   const overview = element("section", null, "report-overview");
   const top = element("div", null, "overview-top");
-  const heading = element("div", null, "overview-heading");
-  const allEvents = content.events || [];
-  const highlightedCount = allEvents.filter(event => event.highlighted).length;
-  const regularCount = allEvents.length - highlightedCount;
-  const countLabel = highlightedCount
-    ? `主报 ${numberFormat.format(regularCount)} 条 · 投喂 ${numberFormat.format(highlightedCount)} 条`
-    : `共 ${numberFormat.format(allEvents.length)} 条`;
-  heading.append(
-    element("h2", `${row.day} ${content.headline}`),
-    element("span", countLabel, "count-chip"),
-  );
-  top.append(heading);
-  if (content.llm_enabled === false) {
-    top.append(element("span", "本地规则摘要模式", "status-pill neutral"));
-  }
+  top.append(element("h3", "本期要点"));
   overview.append(top);
 
   const highlights = textList(content.overview?.highlights, "overview-highlights");
   overview.append(highlights.childElementCount ? highlights : element("p", "暂无要点摘要。", "report-note"));
   if (content.overview?.email_digest_note) {
-    overview.append(element("p", content.overview.email_digest_note, "report-note"));
+    overview.append(element("p", content.overview.email_digest_note, "report-note email-digest-note"));
   }
 
   if (groups.size) {
     const drawer = element("details", null, "overview-drawer");
-    const summaryText = [...groups.values()]
-      .map(g => `${g.label} ${g.overview?.count ?? g.events.length}`)
-      .join(" · ");
-    drawer.append(element("summary", `各来源速览（${summaryText}）`));
+    const summary = element("summary");
+    summary.append(element("span", `各来源速览 · ${numberFormat.format(groups.size)} 个来源`), icon("chevron-down"));
+    drawer.append(summary);
     const grid = element("div", null, "source-overviews");
     for (const group of groups.values()) {
       const info = group.overview;
       const button = createButton(null, "source-overview");
       const cardHeading = element("span", null, "source-overview-heading");
       cardHeading.append(
+        sourceDot(group.source),
         element("span", group.label),
         element("span", `${info?.count ?? group.events.length} 条`, "source-overview-count"),
       );
@@ -1083,28 +1267,43 @@ function renderOverview(row, content, groups, jumpToSource) {
   }
   if (content.llm_enabled === false) {
     overview.append(element("p",
-      "提示：配置 MAGPIE_API_KEY 可开启 LLM 深度综合与封面解读。",
+      "当前为本地规则摘要。配置 MAGPIE_API_KEY 可开启 LLM 深度综合与封面解读。",
       "report-note llm-note"));
   }
   return overview;
 }
 
+function scrollToElement(target) {
+  if (!target) return;
+  const navBottom = $("#navbar").getBoundingClientRect().bottom;
+  const filters = $("#reports .report-filters");
+  const filterHeight = filters && !isDesktop() ? filters.offsetHeight : 0;
+  const top = target.getBoundingClientRect().top + window.scrollY - navBottom - filterHeight - 8;
+  if (window.scrollY > top || isDesktop()) window.scrollTo({top: Math.max(0, top), behavior: "smooth"});
+}
+
+function renderReportsEmpty() {
+  const container = $("#reports");
+  const head = element("div", null, "large-title-block");
+  head.append(element("h2", "日报", "large-title"), element("p", "新的早晚报生成后会出现在这里。", "large-subtitle"));
+  const empty = element("div", null, "report-overview");
+  empty.append(element("p", "暂无日报。可前往「采集与设置」立即采集并生成。", "report-note"));
+  container.replaceChildren(head, empty);
+  $("#sidebar-reports").replaceChildren();
+}
+
 function renderActiveReport(focusTarget) {
   const container = $("#reports");
-  const badge = $("#active-edition-badge");
   if (!latestReports.length) {
-    badge.hidden = true;
-    const panel = element("div", null, "panel");
-    panel.append(element("p", "暂无日报。", "report-empty"));
-    container.replaceChildren(panel);
+    renderReportsEmpty();
+    updateNavTitle();
     return;
   }
 
   activeReportIndex = Math.max(0, Math.min(activeReportIndex, latestReports.length - 1));
   const row = latestReports[activeReportIndex];
   const content = row.content;
-  badge.textContent = editionShortLabel(row);
-  badge.hidden = currentView !== "reports";
+  updateNavTitle();
 
   const groups = new Map();
   for (const info of content.overview?.by_source || []) {
@@ -1118,52 +1317,60 @@ function renderActiveReport(focusTarget) {
     if (!groups.has(bucket)) groups.set(bucket, {source: bucket, label: bucketLabel, events: []});
     groups.get(bucket).events.push(event);
   }
+  for (const [key, group] of groups) {
+    if (!group.events.length) groups.delete(key);
+  }
 
   const workspace = element("div", null, "reports-workspace");
-  const rail = element("aside", null, "reports-rail");
-  rail.setAttribute("aria-label", "期刊与来源目录");
-  const main = element("div", null, "reports-main");
+  const sidebar = document.createDocumentFragment();
 
-  /* Mobile Edition Strip */
+  /* Hero (large title) */
+  const hero = element("header", null, "large-title-block report-hero");
+  const highlightedCount = events.filter(event => event.highlighted).length;
+  const regularCount = events.length - highlightedCount;
+  const countLabel = highlightedCount
+    ? `主报 ${numberFormat.format(regularCount)} 条 · 投喂 ${numberFormat.format(highlightedCount)} 条`
+    : `共 ${numberFormat.format(events.length)} 条`;
+  const meta = element("p", null, "hero-meta");
+  meta.append(element("span", countLabel));
+  if (content.llm_enabled === false) meta.append(element("span", "本地规则摘要", "status-pill"));
+  hero.append(element("p", formatReportDay(row.day), "hero-date"), element("h2", content.headline || editionName(row), "large-title"), meta);
+
+  /* Editions: chips on phone, sidebar on desktop */
   const editionStrip = element("div", null, "edition-strip");
   editionStrip.setAttribute("role", "group");
   editionStrip.setAttribute("aria-label", "切换期刊");
-
-  /* Desktop Rail Edition Card */
   const railEditionCard = element("section", null, "rail-card");
   railEditionCard.append(element("h3", "近期日报"));
   const railEditionList = element("div", null, "rail-list");
-
   let nextStripFocus;
   let nextRailFocus;
 
+  const selectEdition = (idx, focus) => {
+    activeReportIndex = idx;
+    renderActiveReport(focus);
+    window.scrollTo({top: 0, behavior: "smooth"});
+  };
   latestReports.forEach((rep, idx) => {
     const label = editionShortLabel(rep);
     const count = (rep.content?.events || []).length;
     const stripBtn = createButton(label, "edition-chip");
     stripBtn.setAttribute("aria-pressed", String(idx === activeReportIndex));
-    stripBtn.addEventListener("click", () => {
-      activeReportIndex = idx;
-      renderActiveReport("strip");
-      window.scrollTo({top: 0, behavior: "smooth"});
-    });
+    stripBtn.addEventListener("click", () => selectEdition(idx, "strip"));
     if (idx === activeReportIndex) nextStripFocus = stripBtn;
     editionStrip.append(stripBtn);
 
     const railBtn = createButton(null, "rail-btn");
     railBtn.setAttribute("aria-pressed", String(idx === activeReportIndex));
     railBtn.append(element("span", label), element("span", String(count), "rail-count"));
-    railBtn.addEventListener("click", () => {
-      activeReportIndex = idx;
-      renderActiveReport("rail");
-      window.scrollTo({top: 0, behavior: "smooth"});
-    });
+    railBtn.addEventListener("click", () => selectEdition(idx, "rail"));
     if (idx === activeReportIndex) nextRailFocus = railBtn;
     railEditionList.append(railBtn);
   });
   railEditionCard.append(railEditionList);
+  editionStrip.hidden = latestReports.length <= 1;
 
-  /* Sticky Mobile Source Filter Bar & Desktop Rail Source Card */
+  /* Source filters: sticky chips on phone, sidebar on desktop */
   const filters = element("div", null, "report-filters");
   const sourceBar = element("div", null, "source-filters");
   sourceBar.setAttribute("role", "group");
@@ -1172,10 +1379,9 @@ function renderActiveReport(focusTarget) {
   channelBar.setAttribute("role", "group");
   channelBar.setAttribute("aria-label", "按频道筛选");
   filters.append(sourceBar, channelBar);
-  filters.hidden = !groups.size;
 
   const railSourceCard = element("section", null, "rail-card");
-  railSourceCard.append(element("h3", "按来源筛选"));
+  railSourceCard.append(element("h3", "来源"));
   const railSourceList = element("div", null, "rail-list");
   const railChannelList = element("div", null, "rail-channels");
   railChannelList.hidden = true;
@@ -1195,11 +1401,10 @@ function renderActiveReport(focusTarget) {
   function selectSource(tabIndex, selectedGroup) {
     syncPressed(sourceTabButtons, tabIndex);
     syncPressed(railSourceButtons, tabIndex);
+    sourceTabButtons[tabIndex]?.scrollIntoView?.({block: "nearest", inline: "nearest"});
     for (const group of groups.values()) {
       group.section.hidden = !group.events.length || Boolean(selectedGroup && group !== selectedGroup);
-      if (selectedGroup === group || tabIndex === 1) {
-        group.section.open = true;
-      }
+      if (selectedGroup === group) group.section.open = true;
       group.cards.forEach(card => { card.hidden = false; });
     }
     empty.hidden = selectedGroup ? Boolean(selectedGroup.events.length) : Boolean(events.length);
@@ -1207,20 +1412,22 @@ function renderActiveReport(focusTarget) {
 
     channelBar.replaceChildren();
     railChannelList.replaceChildren();
-    const showChannels = Boolean(selectedGroup && selectedGroup.channels.size > 1);
+    // 只有一个来源时，「全部」就等于该来源：始终提供它的频道筛选。
+    const channelGroup = selectedGroup || (groups.size === 1 ? groups.values().next().value : null);
+    const showChannels = Boolean(channelGroup && channelGroup.channels.size > 1);
     channelBar.hidden = !showChannels;
     railChannelList.hidden = !showChannels;
     if (!showChannels) return;
 
-    const channelNames = [null, ...selectedGroup.channels];
+    const channelNames = [null, ...channelGroup.channels];
     const mobileChannelBtns = [];
     const railChannelBtns = [];
 
     function selectChannel(chIdx, name) {
       syncPressed(mobileChannelBtns, chIdx);
       syncPressed(railChannelBtns, chIdx);
-      selectedGroup.cards.forEach((card, index) => {
-        card.hidden = name !== null && selectedGroup.events[index].channel_name !== name;
+      channelGroup.cards.forEach((card, index) => {
+        card.hidden = name !== null && channelGroup.events[index].channel_name !== name;
       });
     }
 
@@ -1240,26 +1447,40 @@ function renderActiveReport(focusTarget) {
     });
   }
 
-  function addSourceOption(label, countText, group, className = "filter-pill") {
+  function addSourceOption(label, countText, group) {
     const idx = sourceTabButtons.length;
-    const mBtn = createButton(countText ? `${label} (${countText})` : label, className);
+    const mBtn = createButton(null, "filter-pill");
+    mBtn.append(element("span", label));
+    if (countText) mBtn.append(element("span", countText, "pill-count"));
     mBtn.setAttribute("aria-pressed", "false");
-    mBtn.addEventListener("click", () => selectSource(idx, group));
+    mBtn.addEventListener("click", () => {
+      selectSource(idx, group);
+      scrollToElement(sections);
+    });
     sourceTabButtons.push(mBtn);
     sourceBar.append(mBtn);
 
     const rBtn = createButton(null, "rail-btn");
     rBtn.setAttribute("aria-pressed", "false");
+    if (group) {
+      rBtn.append(sourceDot(group.source));
+    } else {
+      const all = element("span", null, "src-dot is-all");
+      all.append(icon("tray"));
+      rBtn.append(all);
+    }
     rBtn.append(element("span", label));
     if (countText) rBtn.append(element("span", countText, "rail-count"));
-    rBtn.addEventListener("click", () => selectSource(idx, group));
+    rBtn.addEventListener("click", () => {
+      selectSource(idx, group);
+      window.scrollTo({top: 0, behavior: "smooth"});
+    });
     railSourceButtons.push(rBtn);
     railSourceList.append(rBtn);
     return idx;
   }
 
-  addSourceOption("按来源分组", "", null, "filter-pill grouped-filter");
-  addSourceOption("全部展开", String(events.length), null);
+  addSourceOption("全部", String(events.length), null);
 
   let eagerCards = 0;
   for (const [source, group] of groups) {
@@ -1282,24 +1503,19 @@ function renderActiveReport(focusTarget) {
 
     const summary = element("summary", null, "source-section-summary");
     const heading = element("span", null, "source-section-title");
-    const icon = sourceIcons.get(source);
-    if (icon) {
-      const symbol = element("span", icon, "source-icon");
-      symbol.setAttribute("aria-hidden", "true");
-      heading.append(symbol);
-    }
-    heading.append(element("span", `${group.label} · ${countStr} 条`));
-    const toggleLabel = element("span", "", "source-section-toggle");
+    heading.append(sourceDot(source), element("span", group.label), element("span", countStr, "source-section-count"));
+    const toggleLabel = element("span", null, "source-section-toggle");
     toggleLabel.setAttribute("aria-hidden", "true");
+    toggleLabel.append(icon("chevron-down"));
     summary.append(heading, toggleLabel);
 
     const cardsWrap = element("div", null, "source-section-cards");
     cardsWrap.append(...group.cards);
     if (group.cards.length >= 5) {
-      const collapseBtn = createButton(`收起「${group.label}」▴`, "ghost-pill source-section-collapse");
+      const collapseBtn = createButton(`收起「${group.label}」`, "source-section-collapse");
       collapseBtn.addEventListener("click", () => {
         group.section.open = false;
-        group.section.scrollIntoView({block: "nearest", behavior: "smooth"});
+        scrollToElement(group.section);
       });
       cardsWrap.append(collapseBtn);
     }
@@ -1307,31 +1523,46 @@ function renderActiveReport(focusTarget) {
     sections.append(group.section);
   }
 
+  // 多来源可按来源筛选；即使只有一个来源，只要它包含多个频道也要保留筛选栏。
+  const singleGroup = groups.size === 1 ? groups.values().next().value : null;
+  filters.hidden = !(groups.size > 1 || singleGroup?.channels.size > 1);
+  // 单来源时来源胶囊没有意义（「全部」即该来源），只显示频道筛选。
+  sourceBar.hidden = groups.size < 2;
   selectSource(0, null);
-  const overview = renderOverview(row, content, groups, group => {
+  const overview = renderOverview(content, groups, group => {
     selectSource(group.tabIndex, group);
-    if (window.innerWidth < 1040) {
-      filters.scrollIntoView({block: "start", behavior: "smooth"});
-    } else {
-      sections.scrollIntoView({block: "start", behavior: "smooth"});
-    }
+    scrollToElement(sections);
   });
 
-  rail.append(railEditionCard, railSourceCard);
-  main.append(editionStrip, overview, filters, empty, sections);
-  workspace.append(rail, main);
+  sidebar.append(railEditionCard, railSourceCard);
+  workspace.append(hero, editionStrip, overview, filters, empty, sections);
   container.replaceChildren(workspace);
+  $("#sidebar-reports").replaceChildren(sidebar);
+  $("#sidebar-reports").hidden = currentView !== "reports";
   if (focusTarget === "strip") nextStripFocus?.focus({preventScroll: true});
   else if (focusTarget === "rail") nextRailFocus?.focus({preventScroll: true});
+  updateScrollState();
 }
 
-let reportsRequestVersion = 0;
+let reportsRequestVersion = 0; // clearReports 也会递增，用于丢弃进行中的成功结果
+let reportsCallSeq = 0; // 只在发起新的日报请求时递增，用于判断失败是否已被更新的请求取代
 async function reports() {
   const version = ++reportsRequestVersion;
-  const data = await api("/api/reports/latest");
-  if (version !== reportsRequestVersion) return;
+  const call = ++reportsCallSeq;
+  let data;
+  try {
+    data = await api("/api/reports/latest");
+  } catch (error) {
+    // 已有更新的日报请求时，较早的失败不再生效；登录失效等其他情况照常抛出。
+    if (call !== reportsCallSeq) return false;
+    throw error;
+  }
+  if (version !== reportsRequestVersion) return false;
   latestReports = data;
   renderActiveReport();
+  // 日报成功渲染后，之前的加载失败提示已不再成立。
+  if ($("#status .status-text")?.textContent?.startsWith("日报加载失败")) status("");
+  return true; // 本次结果已生效
 }
 
 function clearReports() {
@@ -1342,57 +1573,386 @@ function clearReports() {
   activeReportIndex = 0;
   if (lightbox.open) lightbox.close();
   if (readerDialog.open) readerDialog.close();
-  $("#active-edition-badge").hidden = true;
   $("#reports").replaceChildren();
+  $("#sidebar-reports").replaceChildren();
 }
 
-/* Memory View */
-let selectedNote;
+const reloadButton = $("#reload-reports");
+reloadButton.addEventListener("click", async () => {
+  if (reloadButton.getAttribute("aria-busy") === "true") return;
+  reloadButton.setAttribute("aria-busy", "true");
+  try {
+    eventDetailCache.clear();
+    // 被后续请求取代时结果并未生效，不显示成功提示。
+    if (await reports()) notify("日报已是最新");
+  } catch (error) {
+    status(error.message);
+  } finally {
+    reloadButton.removeAttribute("aria-busy");
+  }
+});
+
+/* Memory View (Notes-style list + editor)
+ *
+ * 每份文档（宪法 / 每条笔记）各自保存状态，编辑器只是其中一份的视图：
+ *   confirmed  已确认的服务端正文（null 表示尚未读到，此时禁止打开，避免用空白覆盖原文）
+ *   revision   每次提交写入、写入完成都会递增；读取结果只在发起后 revision 未变且无进行中的保存时才采用
+ *   pending    最近一次已提交、尚未确认的保存 {text, seq}；草稿判断以它为基准
+ *   draft      保存失败时若该文档不在编辑器中，保留失败的正文，直到重试成功或用户主动放弃
+ * 所有保存进入同一个串行队列，服务端按提交顺序收到，页面按提交顺序处理响应。
+ */
 let noteSelectVersion = 0;
 let allMemoryNotes = [];
 let memoryNotesExpanded = false;
-const memoryInitialVisible = 6;
+let editorTarget = null;
+let saveSeq = 0;
+// 每份文档一条串行保存队列，按文档键存放、退出登录也不清空：同一文档跨会话仍按提交顺序写入
+// （旧会话已发出的写入完成前，新会话对同一文档的保存会等它），不同文档互不阻塞。
+const saveQueues = new Map();
+// 会话代次：主动退出或登录过期时递增。队列里尚未发出的保存若属于旧会话，就不再自动发送，
+// 避免重新登录后用旧内容覆盖在别处保存的新稿；登录过期时这些正文转为草稿，由用户决定是否再存。
+let sessionEpoch = 0;
+let memoryListScroll = 0;
+const docs = new Map();
+const CONSTITUTION = {kind: "constitution"};
+const constitutionMeta = {
+  title: "个人兴趣宪法",
+  type: "constitution",
+  description: "用于指导日报筛选、评分权重与破茧探索方向。",
+};
+const memoryInitialVisible = 12;
+const memoryTypeOrder = ["preferences", "entities", "topics", "feedbacks"];
 const notesSearchInput = $("#notes-search");
 const notesToggleMore = $("#notes-toggle-more");
+const noteForm = $("#note-form");
+const noteText = $("#note-text");
+const noteSave = $("#note-save");
+const noteDirty = $("#note-dirty");
+const constitutionRow = $("#constitution-row");
 
-async function selectMemoryNote(note, button, {auto = false} = {}) {
+const docKey = target => (target.kind === "constitution" ? "constitution" : `note:${target.id}`);
+
+/* 服务端保存笔记时会去掉正文首尾空白（宪法原样保存）；判断是否有未保存修改时按同样规则比较，
+   避免末尾换行之类的差异被当成「未保存」。 */
+const PY_WHITESPACE = "\t\n\x0b\x0c\r\x1c-\x1f \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000";
+const PY_STRIP = new RegExp(`^[${PY_WHITESPACE}]+|[${PY_WHITESPACE}]+$`, "g");
+const pyStrip = text => text.replace(PY_STRIP, ""); // 与 Python str.strip() 相同；JS trim() 还会去掉 BOM
+
+function sameText(target, a, b) {
+  if (a == null || b == null) return a === b;
+  return target.kind === "note" ? pyStrip(a) === pyStrip(b) : a === b;
+}
+
+function docState(target) {
+  const key = docKey(target);
+  if (!docs.has(key)) {
+    docs.set(key, {
+      target, confirmed: null, revision: 0, readSeq: 0, appliedRead: 0, appliedMeta: 0,
+      pending: null, draft: null, failed: false,
+      meta: target.kind === "constitution" ? constitutionMeta : null,
+    });
+  }
+  return docs.get(key);
+}
+
+function sameEditorTarget(a, b) {
+  return Boolean(a && b) && docKey(a) === docKey(b);
+}
+
+const isEditing = target => sameEditorTarget(editorTarget, target);
+const hasDraft = target => docs.get(docKey(target))?.draft != null;
+
+function editorBaseline() {
+  if (!editorTarget) return "";
+  const doc = docState(editorTarget);
+  return doc.pending ? doc.pending.text : (doc.confirmed ?? "");
+}
+
+function editorIsDirty() {
+  return Boolean(editorTarget) && !sameText(editorTarget, noteText.value, editorBaseline());
+}
+
+function hasUnsavedMemory() {
+  return editorIsDirty() || [...docs.values()].some(doc => doc.pending || doc.draft != null);
+}
+
+function confirmDiscard() {
+  return !editorIsDirty() || window.confirm("当前修改尚未保存，确定放弃吗？");
+}
+
+function syncEditorState(message) {
+  const dirty = editorIsDirty();
+  const doc = editorTarget && docState(editorTarget);
+  noteSave.disabled = !dirty;
+  noteDirty.classList.toggle("is-dirty", dirty);
+  noteDirty.textContent = dirty
+    ? (doc?.failed ? "未保存 · 上次保存失败" : "未保存")
+    : doc?.pending ? "正在保存…" : (message || "");
+}
+
+/* 只有登录状态下、编辑器可见时才允许把草稿取进编辑器；登录页上一律不动草稿。 */
+const signedIn = () => !$("#content").hidden;
+
+function docTitle(target) {
+  return docState(target).meta?.title || (target.kind === "constitution" ? "个人兴趣宪法" : "记忆");
+}
+
+/* 草稿提醒与草稿绑定：草稿被取回编辑器、保存或放弃后，提醒随之更新或收起。 */
+let draftToast = null; // {message, kind: "single" | "stored", target}
+
+function showDraftToast(message, kind, target) {
+  // 草稿被取回编辑器后提醒会自动收起；若用户在放弃确认中取消，提醒和「返回编辑」保持不变。
+  status(message, {persist: true, keepOnAction: true, actionLabel: "返回编辑", onAction: () => reopenDocument(target)});
+  draftToast = {message, kind, target};
+}
+
+function draftsInStore() {
+  return [...docs.values()].filter(doc => doc.draft != null);
+}
+
+function refreshDraftToast() {
+  if (!draftToast) return;
+  if ($("#status .status-text")?.textContent !== draftToast.message) {
+    draftToast = null; // 已被别的提示替换
+    return;
+  }
+  if (draftToast.kind === "single") {
+    if (hasDraft(draftToast.target)) return;
+    draftToast = null;
+    // 这一篇已解决；其他文档若仍有草稿，换成汇总提醒，保留「返回编辑」入口。
+    if (!announceStoredDrafts()) status("");
+    return;
+  }
+  const remaining = draftsInStore();
+  if (!remaining.length) {
+    draftToast = null;
+    status("");
+  } else if (!hasDraft(draftToast.target) || draftToast.message !== storedDraftsMessage(remaining)) {
+    announceStoredDrafts();
+  }
+}
+
+/* 普通确认（「已保存」等）不挤掉仍有效、需要用户处理的草稿提醒。 */
+function notify(message) {
+  if (draftToast && $("#status .status-text")?.textContent === draftToast.message) return;
+  status(message);
+}
+
+/* 告知某份文档留有草稿；登录状态下附带「返回编辑」，登录页上只说明登录后可继续。 */
+function announceDraft(target, message) {
+  if (!signedIn()) {
+    draftToast = null;
+    status(`${message}，重新登录后可在「记忆」中继续编辑`, {persist: true});
+    return;
+  }
+  showDraftToast(message, "single", target);
+}
+
+/* 宪法入口是否可用只由文档状态决定：读到过正文或有本地草稿即可打开，与哪次加载成功无关。 */
+function syncConstitutionRow({failed = false} = {}) {
+  const doc = docState(CONSTITUTION);
+  const ready = doc.confirmed !== null || doc.draft != null;
+  constitutionRow.disabled = !ready;
+  constitutionRow.setAttribute("aria-busy", String(!ready && !failed));
+  constitutionRow.querySelector(".row-subtitle").textContent = ready
+    ? "指导日报筛选、评分权重与破茧探索方向"
+    : failed ? "加载失败，再次轻点「记忆」重试" : "正在加载…";
+}
+
+/* 编辑器在非用户主动的情况下被切走或清空时（登录过期、保存失败后切换），把未保存的正文转存为草稿。 */
+function stashEditorDraft() {
+  if (!editorIsDirty()) return;
+  const doc = docState(editorTarget);
+  doc.draft = noteText.value;
+  updateDraftIndicators();
+}
+
+function renderEditorHeader() {
+  if (!editorTarget) return;
+  const meta = docState(editorTarget).meta || {};
+  const badge = $("#note-type-badge");
+  badge.textContent = memoryTypeLabels.get(meta.type) || (meta.type === "constitution" ? "兴趣宪法" : meta.type) || "";
+  badge.dataset.tone = meta.type || "";
+  badge.hidden = !badge.textContent;
+  $("#note-title").textContent = meta.title || "";
+  $("#note-desc").textContent = meta.description || "";
+  $("#note-desc").hidden = !meta.description;
+}
+
+function markCurrentRow() {
+  for (const peer of document.querySelectorAll("#memory .memory-note-btn")) {
+    const current = editorTarget?.kind === "constitution"
+      ? peer === constitutionRow
+      : editorTarget?.kind === "note" && peer.dataset.memoryId === editorTarget.id;
+    if (current) peer.setAttribute("aria-current", "true");
+    else peer.removeAttribute("aria-current");
+  }
+}
+
+function enterEditingView() {
+  if (isDesktop() || $("#memory").classList.contains("is-editing")) return;
+  memoryListScroll = window.scrollY;
+  $("#memory").classList.add("is-editing");
+  document.body.classList.add("memory-editing");
+  window.scrollTo(0, 0);
+  updateScrollState();
+}
+
+/* 读取：只在发起后没有新的写入时才采用结果，避免过期读取盖过刚保存的正文。 */
+async function readDocument(target) {
+  const doc = docState(target);
+  const revision = doc.revision;
+  const readId = ++doc.readSeq;
+  const data = target.kind === "constitution"
+    ? await api("/api/constitution")
+    : await api("/api/memory/notes/" + encodeURIComponent(target.id));
+  // 主动退出会替换全部文档状态：退出前发出的读取不属于当前文档实例，结果一律丢弃。
+  if (docs.get(docKey(target)) !== doc) return docState(target);
+  // 笔记信息只取最新发起的那次读取（我们不写它，所以只需按读取顺序判断）；
+  // 正文还要额外让位于读取发起后的写入，见下方 fresh。
+  if (target.kind === "note" && readId > doc.appliedMeta) {
+    doc.meta = {title: data.title, type: data.type, description: data.description};
+    doc.appliedMeta = readId;
+    if (isEditing(target)) renderEditorHeader();
+  }
+  const fresh = doc.revision === revision && !doc.pending && readId > doc.appliedRead;
+  if (fresh || doc.confirmed === null) {
+    // 必须在更新已确认正文之前判断编辑框是否干净，否则旧正文会被误判为草稿。
+    const editorWasClean = isEditing(target) && !editorIsDirty();
+    doc.confirmed = typeof data.text === "string" ? data.text : "";
+    doc.appliedRead = readId;
+    if (editorWasClean && !sameText(target, noteText.value, doc.confirmed)) {
+      noteText.value = doc.confirmed;
+      syncEditorState();
+    }
+  }
+  if (target.kind === "constitution") syncConstitutionRow();
+  return doc;
+}
+
+/* 编辑器干净时，把文档的最新已确认正文同步进编辑框。 */
+function refreshEditorFrom(target) {
+  if (!isEditing(target) || editorIsDirty()) return;
+  const doc = docState(target);
+  if (doc.pending || doc.confirmed === null) return;
+  if (!sameText(target, noteText.value, doc.confirmed)) noteText.value = doc.confirmed;
+  syncEditorState();
+}
+
+function openEditor(target, {auto = false} = {}) {
+  if (!signedIn()) return false; // 登录页上不打开，草稿留在文档状态里
+  const doc = docState(target);
+  editorTarget = target;
+  renderEditorHeader();
+  // 保存失败留下的草稿优先，其次是进行中的保存，最后是已确认正文。
+  noteText.value = doc.draft ?? (doc.pending ? doc.pending.text : (doc.confirmed ?? ""));
+  doc.draft = null; // 草稿已回到编辑框，之后按普通未保存内容对待
+  noteText.placeholder = target.kind === "constitution" ? "描述你关注与排除的主题、评分偏好与破茧方向…" : "";
+  $("#note-empty").hidden = true;
+  noteForm.hidden = false;
+  syncEditorState();
+  markCurrentRow();
+  updateDraftIndicators();
+  if (!auto) enterEditingView();
+  return true;
+}
+
+function resetMemoryEditor() {
+  noteSelectVersion += 1;
+  editorTarget = null;
+  noteText.value = "";
+  noteForm.hidden = true;
+  $("#note-empty").hidden = false;
+  $("#memory").classList.remove("is-editing");
+  document.body.classList.remove("memory-editing");
+  markCurrentRow();
+}
+
+function closeEditor() {
+  if (!confirmDiscard()) return;
+  const restore = memoryListScroll;
+  resetMemoryEditor();
+  window.scrollTo(0, restore);
+  updateScrollState();
+}
+$("#note-close").addEventListener("click", closeEditor);
+
+function updateDraftIndicators() {
+  constitutionRow.dataset.draft = String(hasDraft(CONSTITUTION));
+  for (const row of document.querySelectorAll("#notes .memory-note-btn")) {
+    row.dataset.draft = String(hasDraft({kind: "note", id: row.dataset.memoryId}));
+  }
+  refreshDraftToast();
+}
+
+function selectConstitution(options = {}) {
+  // 任何新的选择都作废尚在加载中的笔记请求，避免其晚到后覆盖当前编辑内容。
+  noteSelectVersion += 1;
+  if (isEditing(CONSTITUTION)) {
+    // 重选当前项：保留草稿，只在手机上进入编辑视图。
+    if (!options.auto) enterEditingView();
+    markCurrentRow();
+    return;
+  }
+  const doc = docState(CONSTITUTION);
+  if (doc.confirmed === null && doc.draft == null) return;
+  if (!confirmDiscard()) return;
+  openEditor(CONSTITUTION, options);
+}
+constitutionRow.addEventListener("click", () => selectConstitution());
+
+async function selectMemoryNote(note, {auto = false} = {}) {
+  const target = {kind: "note", id: note.memory_id};
+  const doc = docState(target);
+  if (!doc.meta && note.title) doc.meta = {title: note.title, type: note.type, description: note.description};
+  if (isEditing(target)) {
+    noteSelectVersion += 1;
+    if (!auto) enterEditingView();
+    // 重选当前笔记且没有草稿：重新读取，拿到其他设备上的修改与最新的笔记信息。
+    if (!editorIsDirty() && !doc.pending) {
+      try {
+        await readDocument(target);
+      } catch (error) {
+        status(error.message);
+      }
+    }
+    return;
+  }
+  if (!confirmDiscard()) return;
+  // 本地已有该笔记的草稿或进行中的保存：直接打开（断网时也可用），不必先读网络。
+  if (doc.meta && (doc.draft != null || doc.pending)) {
+    noteSelectVersion += 1;
+    openEditor(target, {auto});
+    return;
+  }
   const version = ++noteSelectVersion;
+  const targetAtRequest = editorTarget;
+  const textAtRequest = noteText.value;
+  const dirtyAtRequest = editorIsDirty(); // 为真说明用户刚刚已确认放弃这段文字
   try {
-    const data = await api("/api/memory/notes/" + encodeURIComponent(note.memory_id));
-    if (version !== noteSelectVersion || currentView !== "memory") return;
-    selectedNote = note.memory_id;
-    for (const peer of $("#notes").querySelectorAll(".memory-note-btn")) {
-      if (peer === button) peer.setAttribute("aria-current", "true");
-      else peer.removeAttribute("aria-current");
+    await readDocument(target);
+    // 回填前核对：期间没有发生新的选择，且当前视图仍是记忆。
+    if (version !== noteSelectVersion || currentView !== "memory" || editorTarget !== targetAtRequest) return;
+    // 切换前重新检查当前文档：等待期间它可能刚变为未保存（例如保存失败），或用户又改了内容。
+    if (editorIsDirty() && !(dirtyAtRequest && noteText.value === textAtRequest)) {
+      if (noteText.value === textAtRequest) {
+        // 用户没再输入，是保存失败让它变成了未保存：保留为草稿后照常切换，不让用户为此做选择。
+        const previous = editorTarget;
+        stashEditorDraft();
+        if (openEditor(target, {auto})) announceDraft(previous, `「${docTitle(previous)}」保存失败，草稿已保留`);
+        return;
+      } else if (!confirmDiscard()) {
+        return;
+      }
     }
-    const badge = $("#note-type-badge");
-    const typeLabel = memoryTypeLabels.get(data.type || note.type) || data.type || note.type || "";
-    badge.textContent = typeLabel;
-    badge.hidden = !typeLabel;
-    $("#note-title").textContent = data.title;
-    $("#note-text").value = data.text;
-    $("#note-empty").hidden = true;
-    $("#note-form").hidden = false;
-    if (!auto && window.innerWidth < 860) {
-      $("#note-form").scrollIntoView({behavior: "smooth", block: "nearest"});
-    }
+    openEditor(target, {auto});
   } catch (error) {
     if (version === noteSelectVersion) status(error.message);
   }
 }
 
-$("#note-close").addEventListener("click", () => {
-  noteSelectVersion += 1;
-  selectedNote = undefined;
-  $("#note-form").hidden = true;
-  $("#note-empty").hidden = false;
-  for (const peer of $("#notes").querySelectorAll(".memory-note-btn")) {
-    peer.removeAttribute("aria-current");
-  }
-});
-
-async function renderMemoryNotes({autoSelectDesktop = false} = {}) {
-  const list = $("#notes");
+function renderMemoryNotes() {
+  const host = $("#notes");
   const keyword = notesSearchInput.value.trim().toLowerCase();
   const filtered = keyword
     ? allMemoryNotes.filter(note => {
@@ -1404,55 +1964,89 @@ async function renderMemoryNotes({autoSelectDesktop = false} = {}) {
 
   const limitActive = !keyword && !memoryNotesExpanded && filtered.length > memoryInitialVisible;
   const visible = limitActive ? filtered.slice(0, memoryInitialVisible) : filtered;
+  constitutionRow.closest(".memory-pinned").hidden = Boolean(keyword) && !"个人兴趣宪法".includes(keyword);
 
-  list.replaceChildren();
-  const buttons = [];
+  const byType = new Map();
   for (const note of visible) {
-    const li = element("li");
-    const button = createButton(null, "memory-note-btn");
-    if (note.memory_id === selectedNote) button.setAttribute("aria-current", "true");
-    button.append(element("span", note.title, "memory-note-title"));
-    const metaParts = [memoryTypeLabels.get(note.type) || note.type, note.description].filter(Boolean);
-    if (metaParts.length) {
-      button.append(element("span", metaParts.join(" · "), "memory-note-meta"));
+    const key = note.type || "other";
+    if (!byType.has(key)) byType.set(key, []);
+    byType.get(key).push(note);
+  }
+  const orderedTypes = [...byType.keys()].sort((a, b) => {
+    const ia = memoryTypeOrder.indexOf(a);
+    const ib = memoryTypeOrder.indexOf(b);
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+  });
+
+  const nodes = [];
+  for (const type of orderedTypes) {
+    const group = element("section", null, "memory-group");
+    const header = element("h4", null, "group-header");
+    header.append(element("span", memoryTypeLabels.get(type) || type), element("span", String(byType.get(type).length)));
+    const list = element("ul", null, "list-group");
+    for (const note of byType.get(type)) {
+      const li = element("li");
+      const button = createButton(null, "list-row memory-note-btn");
+      button.dataset.memoryId = note.memory_id;
+      button.dataset.draft = String(hasDraft({kind: "note", id: note.memory_id}));
+      const dot = element("span", null, "memory-type-dot");
+      dot.dataset.tone = type;
+      const text = element("span", null, "row-text");
+      text.append(element("span", note.title, "row-title"));
+      if (note.description) text.append(element("span", note.description, "row-subtitle"));
+      button.append(dot, text, icon("chevron-right", "icon row-chevron"));
+      button.addEventListener("click", () => selectMemoryNote(note));
+      li.append(button);
+      list.append(li);
     }
-    button.addEventListener("click", () => selectMemoryNote(note, button));
-    buttons.push({note, button});
-    li.append(button);
-    list.append(li);
+    group.append(header, list);
+    nodes.push(group);
   }
 
   if (!allMemoryNotes.length) {
-    list.append(element("li", "暂无长期记忆。", "panel"));
+    const empty = element("div", null, "list-group");
+    empty.append(element("p", "暂无长期记忆。反馈与每周反思会逐渐沉淀到这里。", "memory-empty-row"));
+    nodes.push(empty);
     notesToggleMore.hidden = true;
   } else if (!filtered.length) {
-    list.append(element("li", "没有匹配的长期记忆。", "panel"));
+    const empty = element("div", null, "list-group");
+    empty.append(element("p", "没有匹配的长期记忆。", "memory-empty-row"));
+    nodes.push(empty);
     notesToggleMore.hidden = true;
   } else if (!keyword && filtered.length > memoryInitialVisible) {
     notesToggleMore.hidden = false;
     notesToggleMore.textContent = memoryNotesExpanded
-      ? `收起至前 ${memoryInitialVisible} 条 ▴`
-      : `展开全部 ${numberFormat.format(filtered.length)} 条记忆 ▾`;
+      ? "只显示前 " + memoryInitialVisible + " 条"
+      : `显示全部 ${numberFormat.format(filtered.length)} 条`;
   } else {
     notesToggleMore.hidden = true;
   }
-
-  if (autoSelectDesktop && buttons.length && window.innerWidth >= 860) {
-    await selectMemoryNote(buttons[0].note, buttons[0].button, {auto: true});
-  }
+  host.replaceChildren(...nodes);
+  markCurrentRow();
+  constitutionRow.dataset.draft = String(hasDraft(CONSTITUTION));
 }
 
-notesSearchInput.addEventListener("input", () => {
-  renderMemoryNotes();
-});
-
+notesSearchInput.addEventListener("input", () => renderMemoryNotes());
 notesToggleMore.addEventListener("click", () => {
   memoryNotesExpanded = !memoryNotesExpanded;
   renderMemoryNotes();
 });
 
-let memoryLoadVersion = 0;
+noteText.addEventListener("input", () => syncEditorState());
+noteText.addEventListener("keydown", event => {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+    event.preventDefault();
+    noteForm.requestSubmit();
+  }
+});
+window.addEventListener("beforeunload", event => {
+  if (hasUnsavedMemory()) event.preventDefault();
+});
+
+/* Weekly channel tier review (inside the memory view) */
 let reviewChannels = [];
+const tierReview = $("#tier-review");
+const tierReviewOverview = $("#channel-tier-overview");
 const tierReviewSearch = $("#channel-tier-search");
 const tierReviewList = $("#channel-tier-list");
 const tierReviewStatus = $("#channel-tier-status");
@@ -1469,6 +2063,13 @@ function matchesChannelSearch(row, keyword) {
     || (row.channel_id || "").toLowerCase().includes(keyword);
 }
 
+function syncTierReviewOverview() {
+  const high = reviewChannels.filter(row => row.tier === "high").length;
+  tierReviewOverview.textContent = reviewChannels.length
+    ? `周度复盘 · ${numberFormat.format(high)} 个高价值 / ${numberFormat.format(reviewChannels.length)} 个群`
+    : "周度复盘：高价值群优先提炼";
+}
+
 function renderTierReview() {
   const keyword = tierReviewSearch.value.trim().toLowerCase();
   const sections = [];
@@ -1476,52 +2077,59 @@ function renderTierReview() {
     if (tierReviewSource && source !== tierReviewSource) continue;
     const rows = reviewChannels.filter(row => row.source === source && matchesChannelSearch(row, keyword));
     if (!rows.length) continue;
-    const group = element("div", null, "channel-tier-group");
-    const list = element("ul");
+    const group = element("section", null, "channel-tier-group");
+    const list = element("ul", null, "list-group");
     for (const row of rows) {
       const item = element("li", null, "channel-tier-row");
       const info = element("div", null, "channel-tier-info");
+      const name = element("strong", row.channel_name || row.channel_id);
+      name.title = `ID：${row.channel_id}`;
       const activity = `近 7 天 ${numberFormat.format(row.recent_7d_count || 0)} 条消息 · ${numberFormat.format(row.recent_7d_topic_count || 0)} 个话题`;
-      info.append(element("strong", row.channel_name || row.channel_id), element("span", activity));
+      info.append(name, element("span", activity));
       const actions = element("div", null, "channel-tier-actions");
       const badge = element("span", null, "channel-tier-badge");
       const syncBadge = () => {
         badge.dataset.tier = row.tier;
         badge.textContent = row.tier === "high" ? "★ 高价值" : "普通";
+        syncTierReviewOverview();
       };
       syncBadge();
       actions.append(badge, channelTierButton(row, false, syncBadge));
       item.append(info, actions);
       list.append(item);
     }
-    group.append(element("h4", label), list);
+    group.append(element("h4", label, "group-header"), list);
     sections.push(group);
   }
   tierReviewList.replaceChildren(...sections);
   tierReviewList.hidden = !sections.length;
-  displayTierReviewStatus(sections.length ? "" : "没有匹配的群聊。");
+  displayTierReviewStatus(sections.length ? "" : reviewChannels.length ? "没有匹配的群聊。" : "近 7 天暂无活跃群聊。");
 }
 
 async function loadTierReview(version) {
-  reviewChannels = [];
   tierReviewSearch.disabled = true;
   tierReviewFilters.forEach(button => { button.disabled = true; });
-  tierReviewList.hidden = true;
-  displayTierReviewStatus("正在读取群聊…");
+  if (!reviewChannels.length) {
+    tierReviewList.hidden = true;
+    displayTierReviewStatus("正在读取群聊…");
+  }
+  const current = () => version === memoryLoadVersion && currentView === "memory";
   try {
     const payload = await api("/api/channels/tiers");
-    if (version !== memoryLoadVersion || currentView !== "memory") return;
-    const channels = new Map(payload.active_channels.map(row => [sourceChannelKey(row), row]));
-    for (const row of payload.items) {
+    if (!current()) return;
+    const channels = new Map((payload.active_channels || []).map(row => [sourceChannelKey(row), row]));
+    for (const row of payload.items || []) {
       const key = sourceChannelKey(row);
       if (!channels.has(key)) channels.set(key, row);
     }
     reviewChannels = [...channels.values()];
+    syncTierReviewOverview();
     renderTierReview();
   } catch (error) {
-    if (version === memoryLoadVersion && currentView === "memory") displayTierReviewStatus(error.message);
+    // 分级读取失败不影响宪法与记忆加载（登录失效由 api() 统一处理）。
+    if (current()) displayTierReviewStatus(error.message);
   } finally {
-    if (version === memoryLoadVersion && currentView === "memory") {
+    if (current()) {
       tierReviewSearch.disabled = false;
       tierReviewFilters.forEach(button => { button.disabled = false; });
     }
@@ -1537,75 +2145,166 @@ for (const button of tierReviewFilters) {
 }
 tierReviewSearch.addEventListener("input", renderTierReview);
 
+function resetTierReview() {
+  reviewChannels = [];
+  tierReviewList.replaceChildren();
+  tierReviewList.hidden = true;
+  displayTierReviewStatus("");
+  syncTierReviewOverview();
+}
+
+let memoryLoadVersion = 0;
 async function memory() {
   const loadVersion = ++memoryLoadVersion;
-  noteSelectVersion += 1;
-  const [rules, index] = await Promise.all([api("/api/constitution"), api("/api/memory/index"), loadTierReview(loadVersion)]);
-  if (loadVersion !== memoryLoadVersion || currentView !== "memory") return;
-  $("#constitution").value = rules.text;
-  selectedNote = undefined;
-  $("#note-form").hidden = true;
-  $("#note-empty").hidden = false;
+  const firstLoad = !allMemoryNotes.length;
+  syncConstitutionRow();
+  loadTierReview(loadVersion);
+  // 正在编辑一条没有草稿的笔记时，一并重新读取，拿到其他设备上的修改。
+  const openNote = editorTarget?.kind === "note" ? editorTarget : null;
+  let index;
+  try {
+    [, index] = await Promise.all([
+      readDocument(CONSTITUTION),
+      api("/api/memory/index"),
+      openNote ? readDocument(openNote) : null,
+    ]);
+  } catch (error) {
+    if (loadVersion === memoryLoadVersion) syncConstitutionRow({failed: true});
+    throw error;
+  }
+  if (loadVersion !== memoryLoadVersion || currentView !== "memory" || !signedIn()) return;
   allMemoryNotes = index.notes || [];
-  memoryNotesExpanded = false;
-  notesSearchInput.value = "";
-  notesSearchInput.hidden = allMemoryNotes.length <= memoryInitialVisible;
+  if (firstLoad) memoryNotesExpanded = false;
   $("#notes-count").textContent = `${numberFormat.format(allMemoryNotes.length)} 条`;
-  await renderMemoryNotes({autoSelectDesktop: true});
-}
-
-/* Sources Health Drawer & Manual Refresh */
-const sourcePanelsStorageKey = "radar-source-panels-open-v2";
-const platformPanels = {
-  health: $("#health-channels-drawer"),
-};
-const sourcePanelsDefault = {health: false};
-
-function hasSavedHealthPanelState() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(sourcePanelsStorageKey) || "{}");
-    return typeof saved?.health === "boolean";
-  } catch {
-    return false;
+  renderMemoryNotes();
+  // 只在回包这一刻判断：编辑器为空时才自动选中；干净的编辑器同步为最新正文；有草稿则原样保留。
+  if (!editorTarget) {
+    if (isDesktop()) selectConstitution({auto: true});
+  } else {
+    refreshEditorFrom(editorTarget);
   }
 }
 
-function loadSourcePanelsState() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(sourcePanelsStorageKey) || "{}");
-    return {
-      health: typeof saved?.health === "boolean" ? saved.health : sourcePanelsDefault.health,
-    };
-  } catch {
-    return {...sourcePanelsDefault};
+function saveDocument(target, text) {
+  const key = docKey(target);
+  const doc = docState(target);
+  const seq = ++saveSeq;
+  const epoch = sessionEpoch;
+  doc.pending = {text, seq};
+  doc.failed = false;
+  doc.revision += 1;
+  const isLatest = () => doc.pending?.seq === seq;
+  const attached = () => docs.get(key) === doc; // 主动退出会清空文档状态
+  // 同一文档串行执行，保证服务端按提交顺序收到、页面按提交顺序处理响应。
+  const queued = (saveQueues.get(key) || Promise.resolve()).then(async () => {
+    if (epoch !== sessionEpoch) {
+      // 会话在发送前就结束了：不再发送。登录过期时把正文留作草稿；主动退出时本地状态已清空。
+      if (attached() && isLatest()) {
+        doc.pending = null;
+        if (isEditing(target)) {
+          // 文档正开在编辑器里：用户的最新正文就在编辑框中，标为未保存即可，不另存草稿。
+          doc.failed = true;
+          syncEditorState();
+        } else {
+          // 不在编辑器里：保留这份未发出的正文，直到用户保存了更新的版本或明确放弃。
+          // （用户若之后提交了更新的版本，这里就不是最新一次，不会走到这里。）
+          if (doc.draft == null) doc.draft = text;
+          if (sameText(target, doc.draft, doc.confirmed)) {
+            doc.draft = null; // 与服务端已确认的正文相同，没有需要再保存的内容
+          } else {
+            doc.failed = true;
+            announceDraft(target, `「${docTitle(target)}」在登录过期前未能保存，草稿已保留`);
+          }
+          updateDraftIndicators();
+        }
+      }
+      return;
+    }
+    try {
+      let saved = text;
+      if (target.kind === "constitution") {
+        await api("/api/constitution", "PUT", {text});
+      } else {
+        const result = await api("/api/memory/notes/" + encodeURIComponent(target.id), "PUT", {text});
+        if (typeof result?.text === "string") saved = result.text; // 以服务端实际保存的正文为准
+      }
+      if (!attached()) return;
+      doc.confirmed = saved;
+      doc.revision += 1;
+      if (!isLatest()) return; // 之后还有更新的版本在排队，由它来收尾；较早的应答不碰草稿
+      doc.pending = null;
+      if (doc.draft != null && sameText(target, doc.draft, saved)) doc.draft = null;
+      updateDraftIndicators();
+      if (isEditing(target)) syncEditorState("已保存");
+      if (!signedIn()) return; // 在登录页上：数据照常记录，但不弹提示
+      if (doc.draft != null) {
+        // 保存的是较早的版本，最新修改仍是草稿：如实告知，不说「已保存」。
+        announceDraft(target, `「${docTitle(target)}」已保存较早的版本，最新修改仍是草稿`);
+      } else if (isEditing(target) && editorIsDirty()) {
+        notify(`「${docTitle(target)}」已保存较早的版本，编辑框里的最新修改尚未保存`);
+      } else {
+        notify(target.kind === "constitution" ? "兴趣宪法已保存" : "记忆已保存");
+      }
+    } catch (error) {
+      if (!attached()) return;
+      doc.revision += 1;
+      if (!isLatest()) return;
+      doc.pending = null;
+      if (isEditing(target)) {
+        // 正文仍在编辑框里，显示为未保存即可重试。
+        doc.failed = true;
+        syncEditorState();
+        if (signedIn()) status(`保存失败：${error.message}`, {persist: true});
+      } else {
+        // 已离开该文档：保留失败的正文，直到重试成功或用户主动放弃。
+        // 若离开时已转存了更新的草稿（例如登录过期时编辑框里的最新文字），以那份为准。
+        if (doc.draft == null) doc.draft = text;
+        doc.failed = true;
+        updateDraftIndicators();
+        announceDraft(target, `「${docTitle(target)}」保存失败，草稿已保留`);
+      }
+    }
+  });
+  saveQueues.set(key, queued);
+}
+
+async function reopenDocument(target) {
+  if (!signedIn()) {
+    status("请先登录，登录后可在「记忆」中继续编辑草稿。", {persist: true});
+    return;
   }
-}
-
-function saveSourcePanelsState() {
-  try {
-    localStorage.setItem(sourcePanelsStorageKey, JSON.stringify({
-      health: Boolean(platformPanels.health?.open),
-    }));
-  } catch {}
-}
-
-{
-  const initialPanels = loadSourcePanelsState();
-  if (platformPanels.health) {
-    platformPanels.health.open = initialPanels.health;
-    platformPanels.health.addEventListener("toggle", saveSourcePanelsState);
+  const doc = docState(target);
+  const hasLocal = doc.draft != null || doc.pending || doc.confirmed !== null;
+  // 切到记忆页并在后台刷新，但不等它：本地已有内容就立即打开。
+  const loading = currentView !== "memory"
+    ? show("memory").catch(error => status(error.message))
+    : null;
+  if (currentView !== "memory") return; // 用户在确认框里取消了离开
+  if (hasLocal && doc.meta) {
+    if (target.kind === "constitution") selectConstitution();
+    else selectMemoryNote({memory_id: target.id, ...doc.meta});
+    return;
   }
+  // 本地没有内容才等待加载；期间用户若已选了别的文档，就不再替他切换。
+  const selectionAtStart = noteSelectVersion;
+  await loading;
+  if (currentView !== "memory" || noteSelectVersion !== selectionAtStart) return;
+  if (target.kind === "constitution") selectConstitution();
+  else selectMemoryNote(allMemoryNotes.find(note => note.memory_id === target.id) || {memory_id: target.id});
 }
 
-$("#health-drawer-collapse")?.addEventListener("click", () => {
-  if (!platformPanels.health) return;
-  platformPanels.health.open = false;
-  platformPanels.health.scrollIntoView({block: "nearest", behavior: "smooth"});
+noteForm.addEventListener("submit", event => {
+  event.preventDefault();
+  if (!editorIsDirty()) return;
+  saveDocument(editorTarget, noteText.value);
+  syncEditorState();
 });
 
+/* Collect & Refresh */
 const collectRefresh = $("#collect-refresh");
-collectRefresh?.addEventListener("click", async () => {
+collectRefresh.addEventListener("click", async () => {
   collectRefresh.disabled = true;
+  collectRefresh.setAttribute("aria-busy", "true");
   status("正在采集并重新生成日报…", {persist: true});
   try {
     const result = await api("/api/collect/refresh", "POST");
@@ -1615,15 +2314,16 @@ collectRefresh?.addEventListener("click", async () => {
     }
     eventDetailCache.clear();
     await Promise.all([reports(), loadSources()]);
-    status("采集完成，日报已更新。");
+    status("采集完成，日报已更新");
   } catch (error) {
     status(error.message);
   } finally {
     collectRefresh.disabled = false;
+    collectRefresh.removeAttribute("aria-busy");
   }
 });
 
-/* Watermarks Health Dashboard, Collapsible Groups & Local Blacklist */
+/* Watermarks Health, Collapsible Groups & Local Blacklist */
 const watermarkGroupsStorageKey = "radar-watermark-groups-open";
 const collapsibleWatermarkSources = new Set(["wechat_group", "qq_group", "wechat_mp", "tg_group", "email"]);
 const blacklistableSources = new Set(chatChannelLabels.keys());
@@ -1667,15 +2367,16 @@ const ctxMenuBadge = $("#ctx-menu-badge");
 const ctxMenuTitle = $("#ctx-menu-title");
 const ctxMenuSub = $("#ctx-menu-sub");
 const ctxMenuBlacklist = $("#ctx-menu-blacklist");
-const ctxMenuTier = $("#ctx-menu-tier");
 const ctxMenuCopy = $("#ctx-menu-copy");
+const ctxMenuTier = $("#ctx-menu-tier");
+const ctxMenuTierLabel = $("#ctx-menu-tier-label");
 const channelActionSheet = $("#channel-action-sheet");
 const actionSheetBadge = $("#action-sheet-badge");
 const actionSheetTitle = $("#action-sheet-title");
 const actionSheetMeta = $("#action-sheet-meta");
 const actionSheetBlacklist = $("#action-sheet-blacklist");
-const actionSheetTier = $("#action-sheet-tier");
 const actionSheetCopy = $("#action-sheet-copy");
+const actionSheetTier = $("#action-sheet-tier");
 const actionSheetCancel = $("#action-sheet-cancel");
 
 let activeContextRow;
@@ -1687,12 +2388,23 @@ let blacklistMutationBusy = false;
 let renderedGroupDetails = [];
 
 function isMobileViewport() {
-  return window.matchMedia?.("(max-width: 767px)").matches ?? false;
+  return window.matchMedia?.("(max-width: 767px)").matches || coarsePointer?.matches || false;
+}
+
+function setSwipeActionsEnabled(item, enabled) {
+  const actions = item?.querySelector(".watermark-swipe-actions");
+  if (!actions) return;
+  actions.inert = !enabled;
+  if (enabled) actions.removeAttribute("aria-hidden");
+  else actions.setAttribute("aria-hidden", "true");
+  const button = actions.querySelector(".watermark-swipe-btn");
+  if (button) button.tabIndex = enabled ? 0 : -1;
 }
 
 function closeSwipeItem(item = activeSwipedItem) {
   if (!item) return;
   item.classList.remove("is-swiped", "is-swiping");
+  setSwipeActionsEnabled(item, false);
   const card = item.querySelector(".watermark-card");
   if (card) {
     card.classList.remove("is-swiping");
@@ -1705,7 +2417,7 @@ function closeChannelContextMenu(restoreFocus = false) {
   if (!channelContextMenu || channelContextMenu.hidden) return;
   channelContextMenu.hidden = true;
   activeContextTrigger?.setAttribute("aria-expanded", "false");
-  if (restoreFocus === true) activeContextTrigger?.focus({preventScroll: true});
+  if (restoreFocus === true && activeContextTrigger?.isConnected) activeContextTrigger.focus({preventScroll: true});
   activeContextTrigger = undefined;
   activeContextRow = undefined;
 }
@@ -1726,7 +2438,7 @@ function populateChannelDialogMeta(badgeEl, titleEl, metaEl, row) {
   if (row.source) badgeEl.dataset.source = row.source;
   else delete badgeEl.dataset.source;
   titleEl.textContent = row.channel_name;
-  metaEl.textContent = `ID: ${row.channel_id}`;
+  metaEl.textContent = `ID：${row.channel_id}`;
 }
 
 function openChannelContextMenu(row, clientX, clientY, trigger) {
@@ -1735,9 +2447,9 @@ function openChannelContextMenu(row, clientX, clientY, trigger) {
   closeChannelContextMenu();
   activeContextRow = row;
   activeContextTrigger = trigger;
-  trigger.setAttribute("aria-expanded", "true");
+  trigger?.setAttribute("aria-expanded", "true");
   populateChannelDialogMeta(ctxMenuBadge, ctxMenuTitle, ctxMenuSub, row);
-  ctxMenuTier.textContent = channelTierAction(row, "群聊");
+  ctxMenuTierLabel.textContent = channelTierAction(row, "群聊");
   channelContextMenu.hidden = false;
   channelContextMenu.style.left = "0px";
   channelContextMenu.style.top = "0px";
@@ -1747,7 +2459,7 @@ function openChannelContextMenu(row, clientX, clientY, trigger) {
   const y = Math.max(margin, Math.min(clientY, window.innerHeight - rect.height - margin));
   channelContextMenu.style.left = `${Math.round(x)}px`;
   channelContextMenu.style.top = `${Math.round(y)}px`;
-  ctxMenuBlacklist.focus({preventScroll: true});
+  ctxMenuCopy.focus({preventScroll: true});
 }
 
 function openChannelActionSheet(row, trigger) {
@@ -1755,7 +2467,7 @@ function openChannelActionSheet(row, trigger) {
   closeChannelContextMenu();
   activeSheetRow = row;
   activeSheetTrigger = trigger;
-  trigger.setAttribute("aria-expanded", "true");
+  trigger?.setAttribute("aria-expanded", "true");
   populateChannelDialogMeta(actionSheetBadge, actionSheetTitle, actionSheetMeta, row);
   actionSheetTier.textContent = channelTierAction(row, "群聊");
   if (!channelActionSheet.open) channelActionSheet.showModal();
@@ -1794,7 +2506,7 @@ async function blacklistChannel(row) {
       channel_name: row.channel_name || "",
     });
     await watermarks();
-    status(`已将「${row.channel_name}」放入本地黑名单（仅限 Mac mini）。`, {
+    status(`已屏蔽「${row.channel_name}」`, {
       duration: 6500,
       actionLabel: "撤销",
       onAction: () => restoreBlacklistedChannel(row),
@@ -1813,7 +2525,7 @@ async function restoreBlacklistedChannel(row) {
     const params = new URLSearchParams({source: row.source, channel_id: row.channel_id});
     await api(`/api/channels/blacklist?${params.toString()}`, "DELETE");
     await watermarks();
-    status(`已恢复「${row.channel_name || row.channel_id}」的本地采集。`);
+    status(`已恢复「${row.channel_name || row.channel_id}」的采集`);
   } catch (error) {
     status(error.message);
   } finally {
@@ -1826,15 +2538,27 @@ ctxMenuBlacklist.addEventListener("click", () => {
   closeChannelContextMenu();
   blacklistChannel(target);
 });
+ctxMenuCopy.addEventListener("click", () => {
+  const target = activeContextRow;
+  closeChannelContextMenu(true);
+  copyChannelId(target);
+});
 ctxMenuTier.addEventListener("click", () => {
   const target = activeContextRow;
   closeChannelContextMenu(true);
   changeWatermarkTier(target);
 });
-ctxMenuCopy.addEventListener("click", () => {
-  const target = activeContextRow;
-  closeChannelContextMenu(true);
-  copyChannelId(target);
+channelContextMenu.addEventListener("keydown", event => {
+  if (event.key === "Tab") {
+    closeChannelContextMenu(true);
+    return;
+  }
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  event.preventDefault();
+  const items = [...channelContextMenu.querySelectorAll(".context-menu-item")];
+  const index = items.indexOf(document.activeElement);
+  const next = items[(index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length];
+  next?.focus();
 });
 actionSheetBlacklist.addEventListener("click", () => {
   const target = activeSheetRow;
@@ -1858,22 +2582,8 @@ channelActionSheet.addEventListener("click", event => {
 channelActionSheet.addEventListener("close", () => {
   activeSheetRow = undefined;
   activeSheetTrigger?.setAttribute("aria-expanded", "false");
-  activeSheetTrigger?.focus({preventScroll: true});
+  if (activeSheetTrigger?.isConnected) activeSheetTrigger.focus({preventScroll: true});
   activeSheetTrigger = undefined;
-});
-
-channelContextMenu.addEventListener("keydown", event => {
-  if (event.key === "Tab") {
-    closeChannelContextMenu(true);
-    return;
-  }
-  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-  const items = [...channelContextMenu.querySelectorAll("[role=menuitem]")];
-  const index = items.indexOf(document.activeElement);
-  const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
-    : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
-  event.preventDefault();
-  items[next].focus();
 });
 
 document.addEventListener("pointerdown", event => {
@@ -1896,7 +2606,7 @@ window.addEventListener("scroll", closeChannelContextMenu, {passive: true});
 function attachManageableGestures(swipeItem, card, row, menuBtn) {
   const swipeWidth = 88;
   const openThreshold = 44;
-  const maxDrag = 96;
+  const maxDrag = 110;
   let tracking = false;
   let axis = null;
   let startX = 0;
@@ -1904,7 +2614,6 @@ function attachManageableGestures(swipeItem, card, row, menuBtn) {
   let wasOpen = false;
   let currentOffset = 0;
   let longPressTimer;
-  let longPressTriggered = false;
   let suppressClickUntil = 0;
 
   const clearLongPress = () => {
@@ -1914,8 +2623,11 @@ function attachManageableGestures(swipeItem, card, row, menuBtn) {
 
   card.addEventListener("contextmenu", event => {
     event.preventDefault();
-    if (isMobileViewport()) openChannelActionSheet(row, menuBtn);
-    else openChannelContextMenu(row, event.clientX, event.clientY, menuBtn);
+    if (isMobileViewport() && !event.button) {
+      openChannelActionSheet(row, menuBtn);
+      return;
+    }
+    openChannelContextMenu(row, event.clientX, event.clientY, menuBtn);
   });
 
   card.addEventListener("touchstart", event => {
@@ -1927,17 +2639,15 @@ function attachManageableGestures(swipeItem, card, row, menuBtn) {
     startY = touch.clientY;
     wasOpen = swipeItem.classList.contains("is-swiped");
     currentOffset = wasOpen ? -swipeWidth : 0;
-    longPressTriggered = false;
     if (activeSwipedItem && activeSwipedItem !== swipeItem) closeSwipeItem();
     clearLongPress();
     if (!wasOpen) {
       longPressTimer = setTimeout(() => {
         longPressTimer = undefined;
         if (!tracking || axis !== null) return;
-        longPressTriggered = true;
         tracking = false;
         suppressClickUntil = Date.now() + 400;
-        navigator.vibrate?.(15);
+        navigator.vibrate?.(12);
         openChannelActionSheet(row, menuBtn);
       }, 480);
     }
@@ -1963,7 +2673,10 @@ function attachManageableGestures(swipeItem, card, row, menuBtn) {
     if (axis === "x") {
       event.preventDefault();
       const base = wasOpen ? -swipeWidth : 0;
-      currentOffset = Math.max(-maxDrag, Math.min(0, base + dx));
+      const raw = base + dx;
+      // 超出操作宽度后加入橡皮筋阻尼
+      currentOffset = raw < -swipeWidth ? -swipeWidth + (raw + swipeWidth) * 0.3 : Math.min(0, raw);
+      currentOffset = Math.max(-maxDrag, currentOffset);
       card.style.transform = `translateX(${currentOffset}px)`;
     }
   }, {passive: false});
@@ -1979,6 +2692,7 @@ function attachManageableGestures(swipeItem, card, row, menuBtn) {
       card.style.transform = "";
       if (currentOffset <= -openThreshold) {
         swipeItem.classList.add("is-swiped");
+        setSwipeActionsEnabled(swipeItem, true);
         activeSwipedItem = swipeItem;
       } else {
         closeSwipeItem(swipeItem);
@@ -2002,29 +2716,53 @@ function attachManageableGestures(swipeItem, card, row, menuBtn) {
 }
 
 function watermarkState(row) {
-  if (row.error) return ["error", "异常"];
-  if (row.overdue) return ["warn", "超时"];
-  if (row.is_passive_channel && row.recent_24h_count === 0) return ["neutral", "静默"];
-  return ["ok", "正常"];
+  if (row.error) return ["异常", "error"];
+  if (row.overdue) return ["超时", "warn"];
+  if (row.is_passive_channel && row.recent_24h_count === 0) return ["静默", "neutral"];
+  return ["正常", "ok"];
 }
 
 function buildWatermarkCard(row) {
   const manageable = blacklistableSources.has(row.source) && !row.is_sync_heartbeat;
   const card = element(manageable ? "div" : "li", null, manageable ? "watermark-card is-manageable" : "watermark-card");
-  const top = element("div", null, "watermark-top");
-  const name = element("div", null, "watermark-name");
-  const badge = element("span", row.source_label || sourceLabel(row.source), "source-badge");
-  if (row.source) badge.dataset.source = row.source;
-  const titleSpan = element("span", row.channel_name);
-  titleSpan.title = row.channel_name;
-  name.append(badge, titleSpan);
 
-  const [stateClass, stateText] = watermarkState(row);
+  const glyph = element("span", sourceGlyphs.get(row.source) || "·", "row-icon is-source");
+  glyph.dataset.source = row.source || "";
+  glyph.setAttribute("aria-hidden", "true");
+
+  const main = element("div", null, "watermark-main");
+  const top = element("div", null, "watermark-top");
+  const name = element("span", row.channel_name, "watermark-name");
+  name.title = row.channel_name;
+  top.append(name);
+
+  const meta = element("div", null, "watermark-meta");
+  const rel = formatRelativeTime(row.last_success);
+  const exact = formatTimeStamp(row.last_success);
+  const prefix = row.is_sync_heartbeat ? "最近同步 " : row.is_passive_channel ? "最近入库 " : "";
+  const lastSuccess = exact ? rel : prefix ? "暂无记录" : rel;
+  const timeNode = element("span", prefix + lastSuccess);
+  if (exact) timeNode.title = exact;
+  meta.append(timeNode);
+  if (row.is_active_feed) meta.append(element("span", "we-mp-rss 主动拉取"));
+  if (!row.is_sync_heartbeat && Number.isFinite(row.recent_24h_count)) {
+    meta.append(element("span", `24h 入库 ${numberFormat.format(row.recent_24h_count)} 条`));
+  }
+  if (manageable && row.tier === "high") {
+    const tierBadge = element("span", "★ 高价值", "channel-tier-badge");
+    tierBadge.dataset.tier = "high";
+    top.append(tierBadge);
+  }
+  main.append(top, meta);
+  if (row.error) main.append(element("p", row.error, "watermark-error"));
+
+  const [stateText, stateClass] = watermarkState(row);
   const topRight = element("div", null, "watermark-top-right");
-  topRight.append(element("span", stateText, `status-pill ${stateClass}`));
+  if (stateClass !== "ok") topRight.append(element("span", stateText, `status-pill ${stateClass}`));
   let menuBtn;
   if (manageable) {
-    menuBtn = createButton("⋯", "watermark-menu-btn");
+    menuBtn = createButton(null, "watermark-menu-btn");
+    menuBtn.append(icon("ellipsis"));
     menuBtn.dataset.channelKey = sourceChannelKey(row);
     menuBtn.setAttribute("aria-label", `管理 ${row.channel_name || row.channel_id}`);
     menuBtn.setAttribute("aria-haspopup", isMobileViewport() ? "dialog" : "menu");
@@ -2036,39 +2774,26 @@ function buildWatermarkCard(row) {
         openChannelActionSheet(row, menuBtn);
       } else {
         const rect = menuBtn.getBoundingClientRect();
-        openChannelContextMenu(row, rect.left, rect.bottom + 6, menuBtn);
+        openChannelContextMenu(row, rect.right - 230, rect.bottom + 6, menuBtn);
       }
     });
     topRight.append(menuBtn);
   }
-  top.append(name, topRight);
-
-  const meta = element("div", null, "watermark-meta");
-  const rel = formatRelativeTime(row.last_success);
-  const exact = formatTimeStamp(row.last_success);
-  const prefix = row.is_sync_heartbeat ? "最近同步 " : row.is_passive_channel ? "最近入库 " : "";
-  const lastSuccess = exact ? `${rel} (${exact})` : prefix ? "暂无记录" : rel;
-  meta.append(element("span", prefix + lastSuccess));
-  if (row.is_active_feed) meta.append(element("span", "we-mp-rss 主动拉取"));
-  if (!row.is_sync_heartbeat && Number.isFinite(row.recent_24h_count)) {
-    meta.append(element("span", `近 24h 入库 ${numberFormat.format(row.recent_24h_count)} 条`));
-  }
-  if (manageable && row.tier === "high") {
-    const tierBadge = element("span", "★ 高价值", "channel-tier-badge");
-    tierBadge.dataset.tier = "high";
-    meta.append(tierBadge);
-  }
-  card.append(top, meta);
-  if (row.error) card.append(element("p", row.error, "watermark-error"));
+  card.append(glyph, main, topRight);
 
   if (!manageable) return card;
 
   const swipeItem = element("li", null, "watermark-swipe-item");
   const swipeActions = element("div", null, "watermark-swipe-actions");
-  const swipeBtn = createButton("拉黑", "watermark-swipe-btn");
-  swipeBtn.setAttribute("aria-label", `将 ${row.channel_name} 放入黑名单`);
+  const swipeBtn = createButton("屏蔽", "watermark-swipe-btn");
+  swipeBtn.setAttribute("aria-label", `将 ${row.channel_name} 加入黑名单`);
+  // 该按钮被卡片遮住，仅在左滑露出后才可聚焦与触发；键盘用户使用 ⋯ 菜单。
+  swipeBtn.tabIndex = -1;
+  swipeActions.setAttribute("aria-hidden", "true");
+  swipeActions.inert = true;
   swipeBtn.addEventListener("click", event => {
     event.stopPropagation();
+    if (!swipeItem.classList.contains("is-swiped")) return;
     blacklistChannel(row);
   });
   swipeActions.append(swipeBtn);
@@ -2078,13 +2803,13 @@ function buildWatermarkCard(row) {
 }
 
 function updateToggleAllButton() {
-  if (!renderedGroupDetails.length) {
+  if (renderedGroupDetails.length < 2) {
     watermarkToggleAllBtn.hidden = true;
     return;
   }
   watermarkToggleAllBtn.hidden = false;
   const allOpen = renderedGroupDetails.every(details => details.open);
-  watermarkToggleAllBtn.textContent = allOpen ? "折叠全部群组" : "展开全部群组";
+  watermarkToggleAllBtn.textContent = allOpen ? "全部折叠" : "全部展开";
 }
 
 watermarkToggleAllBtn.addEventListener("click", () => {
@@ -2114,18 +2839,18 @@ function buildWatermarkGroup(source, sourceRows, blacklistedCount) {
   details.open = openWatermarkGroups.has(source);
 
   const summary = element("summary", null, "watermark-group-summary");
-  const titleWrap = element("div", null, "watermark-group-title");
-  const badge = element("span", sourceRows[0]?.source_label || sourceLabel(source), "source-badge");
-  badge.dataset.source = source;
+  const glyph = element("span", sourceGlyphs.get(source) || "·", "row-icon is-source");
+  glyph.dataset.source = source;
+  glyph.setAttribute("aria-hidden", "true");
   const groupTitle = watermarkGroupTitles.get(source) || sourceLabel(source);
   const unit = watermarkGroupUnits.get(source) || "个通道";
   const heartbeatRows = sourceRows.filter(row => row.is_sync_heartbeat);
   const channelRows = sourceRows.filter(row => !row.is_sync_heartbeat);
   const channelCount = channelRows.length;
-  titleWrap.append(badge, element("span", groupTitle), element("span", `${numberFormat.format(channelCount)} ${unit}`, "count-chip"));
-  if (blacklistedCount > 0) {
-    titleWrap.append(element("span", `已屏蔽 ${numberFormat.format(blacklistedCount)}`, "count-chip"));
-  }
+
+  const textWrap = element("div", null, "row-text");
+  const titleWrap = element("div", null, "watermark-group-title");
+  titleWrap.append(element("span", groupTitle));
 
   let errorCount = 0;
   let warnCount = 0;
@@ -2136,44 +2861,36 @@ function buildWatermarkGroup(source, sourceRows, blacklistedCount) {
     if (Number.isFinite(row.recent_24h_count)) total24h += row.recent_24h_count;
   }
   const summaryMeta = element("div", null, "watermark-group-summary-meta");
+  summaryMeta.append(element("span", `${numberFormat.format(channelCount)} ${unit}`));
+  if (blacklistedCount > 0) summaryMeta.append(element("span", `已屏蔽 ${numberFormat.format(blacklistedCount)}`));
   if (heartbeatRows.length) {
     const hb = heartbeatRows[0];
     const hbRel = formatRelativeTime(hb.last_success);
     const hbExact = formatTimeStamp(hb.last_success);
-    const hbLabel = hb.error
-      ? "MacBook 同步异常"
-      : hb.overdue
-        ? "MacBook 同步超时"
-        : `MacBook 同步 ${hbRel}`;
-    const hbClass = hb.error
-      ? "watermark-sync-meta is-error"
-      : hb.overdue
-        ? "watermark-sync-meta is-warn"
-        : "watermark-sync-meta";
+    const hbLabel = hb.error ? "MacBook 同步异常" : hb.overdue ? "MacBook 同步超时" : `MacBook ${hbRel}`;
+    const hbClass = hb.error ? "watermark-sync-meta is-error" : hb.overdue ? "watermark-sync-meta is-warn" : "watermark-sync-meta";
     const hbNode = element("span", hbLabel, hbClass);
     hbNode.title = hb.error
       ? hb.error
-      : hbExact
-        ? `MacBook 离线同步 · 最近成功 ${hbExact}`
-        : "MacBook 离线同步 · 暂无记录";
+      : hbExact ? `MacBook 离线同步 · 最近成功 ${hbExact}` : "MacBook 离线同步 · 暂无记录";
     summaryMeta.append(hbNode);
   }
-  summaryMeta.append(element("span", `近 24h ${numberFormat.format(total24h)} 条`));
+  summaryMeta.append(element("span", `24h ${numberFormat.format(total24h)} 条`));
+  textWrap.append(titleWrap, summaryMeta);
+
   const statusWrap = element("div", null, "watermark-group-status");
   if (errorCount || warnCount) {
-    const issues = [errorCount && `${errorCount} 异常`, warnCount && `${warnCount} 超时`].filter(Boolean).join(" / ");
+    const issues = [errorCount && `${errorCount} 异常`, warnCount && `${warnCount} 超时`].filter(Boolean).join(" · ");
     statusWrap.append(element("span", issues, `status-pill ${errorCount ? "error" : "warn"}`));
   } else {
-    statusWrap.append(element("span", "全部正常", "status-pill ok"));
+    statusWrap.append(element("span", "正常", "status-pill ok"));
   }
-  statusWrap.append(element("span", "▾", "watermark-group-chevron"));
-  summary.append(titleWrap, summaryMeta, statusWrap);
+  statusWrap.append(icon("chevron-right", "icon watermark-group-chevron"));
+  summary.append(glyph, textWrap, statusWrap);
 
   const body = element("div", null, "watermark-group-body");
   for (const hb of heartbeatRows) {
-    if (hb.error) {
-      body.append(element("p", `MacBook 同步异常：${hb.error}`, "watermark-sync-alert"));
-    }
+    if (hb.error) body.append(element("p", `MacBook 同步异常：${hb.error}`, "watermark-sync-alert"));
   }
   const showSearch = channelRows.length > 5;
   const showHint = blacklistableSources.has(source) && channelCount > 0;
@@ -2184,7 +2901,7 @@ function buildWatermarkGroup(source, sourceRows, blacklistedCount) {
     const keyword = (watermarkGroupQueries.get(source) || "").trim().toLowerCase();
     const filter = watermarkGroupFilters.get(source) || "";
     const filtered = sortedRows.filter(row => matchesChannelSearch(row, keyword)
-      && (!filter || (filter === "high" ? row.tier === "high" : watermarkState(row)[0] === filter)));
+      && (!filter || (filter === "high" ? row.tier === "high" : watermarkState(row)[1] === filter)));
     if (!filtered.length) {
       grid.replaceChildren(element("li", "没有匹配的群聊或通道。", "watermark-empty"));
       return;
@@ -2197,7 +2914,7 @@ function buildWatermarkGroup(source, sourceRows, blacklistedCount) {
     if (showSearch) {
       const input = element("input", null, "watermark-filter-input");
       input.type = "search";
-      input.placeholder = `筛选${groupTitle}名称或 ID…`;
+      input.placeholder = `搜索${groupTitle}名称或 ID`;
       input.setAttribute("aria-label", `筛选${groupTitle}`);
       input.value = watermarkGroupQueries.get(source) || "";
       input.addEventListener("input", () => {
@@ -2220,7 +2937,9 @@ function buildWatermarkGroup(source, sourceRows, blacklistedCount) {
         watermarkGroupFilters.set(source, filter.value);
         renderFiltered();
       });
-      toolbar.append(filter, element("span", "点 ⋯、右键或长按可调整分级或拉黑", "watermark-hint"));
+      toolbar.append(filter, element("span",
+        isMobileViewport() ? "点 ⋯ 或长按可调整分级或屏蔽，左滑快速屏蔽" : "点 ⋯ 或右键可调整分级或屏蔽",
+        "watermark-hint"));
     }
     body.append(toolbar);
   }
@@ -2232,7 +2951,7 @@ function buildWatermarkGroup(source, sourceRows, blacklistedCount) {
     body.append(element("p", "暂无已同步的群聊明细。", "watermark-hint"));
   }
   if (channelRows.length > 8) {
-    const collapseBtn = createButton(`收起「${groupTitle}」▴`, "ghost-pill watermark-group-collapse");
+    const collapseBtn = createButton(`收起「${groupTitle}」`, "watermark-group-collapse");
     collapseBtn.addEventListener("click", () => {
       details.open = false;
       details.scrollIntoView({block: "nearest", behavior: "smooth"});
@@ -2253,65 +2972,43 @@ function renderBlacklistDrawer(items) {
   const group = $("#sources-group-blacklist");
   const host = $("#channel-blacklist-host");
   if (!items.length) {
-    if (group) group.hidden = true;
+    group.hidden = true;
     host.hidden = true;
     host.replaceChildren();
     return;
   }
-  if (group) group.hidden = false;
+  group.hidden = false;
   host.hidden = false;
-  const details = element("details", null, "panel watermark-group blacklist-drawer");
-  details.open = openWatermarkGroups.has("__blacklist__");
-
-  const summary = element("summary", null, "watermark-group-summary");
-  const titleWrap = element("div", null, "watermark-group-title");
-  titleWrap.append(
-    element("span", "本地黑名单"),
-    element("span", `${numberFormat.format(items.length)} 个已屏蔽`, "count-chip"),
-    element("span", "仅 Mac mini 本地生效", "blacklist-local-badge"),
-  );
-  const summaryMeta = element("div", null, "watermark-group-summary-meta");
-  summaryMeta.append(element("span", "不同步 MacBook"));
-  const statusWrap = element("div", null, "watermark-group-status");
-  statusWrap.append(element("span", "▾", "watermark-group-chevron"));
-  summary.append(titleWrap, summaryMeta, statusWrap);
-
-  const body = element("div", null, "watermark-group-body");
-  body.append(element("p", "黑名单中的群将跳过本地入库、OCR/视觉识别、超时告警与日报生成；MacBook 侧本地采集不受影响。", "blacklist-note"));
-
-  const list = element("ul", null, "blacklist-list");
-  for (const entry of items) {
-    const li = element("li", null, "blacklist-row");
+  host.classList.add("list-group");
+  const rows = items.map(entry => {
+    const li = element("div", null, "blacklist-row");
+    const glyph = element("span", sourceGlyphs.get(entry.source) || "·", "row-icon is-source");
+    glyph.dataset.source = entry.source || "";
+    glyph.setAttribute("aria-hidden", "true");
     const info = element("div", null, "blacklist-row-info");
-    const title = element("div", null, "blacklist-row-title");
-    const badge = element("span", entry.source_label || sourceLabel(entry.source), "source-badge");
-    if (entry.source) badge.dataset.source = entry.source;
-    const nameEl = element("span", entry.channel_name || entry.channel_id);
-    nameEl.title = entry.channel_name || entry.channel_id;
-    title.append(badge, nameEl);
-
+    const title = element("span", entry.channel_name || entry.channel_id, "blacklist-row-title");
+    title.title = entry.channel_name || entry.channel_id;
     const exact = formatTimeStamp(entry.created_at);
-    const metaText = [`ID: ${entry.channel_id}`, exact ? `屏蔽于 ${exact}` : ""].filter(Boolean).join(" · ");
-    info.append(title, element("div", metaText, "blacklist-row-meta"));
-
-    const restoreBtn = createButton("恢复采集", "blacklist-restore-btn");
+    const metaText = [entry.source_label || sourceLabel(entry.source), `ID ${entry.channel_id}`, exact ? `屏蔽于 ${exact}` : ""]
+      .filter(Boolean).join(" · ");
+    info.append(title, element("span", metaText, "blacklist-row-meta"));
+    const restoreBtn = createButton("恢复", "blacklist-restore-btn");
+    restoreBtn.setAttribute("aria-label", `恢复采集 ${entry.channel_name || entry.channel_id}`);
     restoreBtn.addEventListener("click", () => restoreBlacklistedChannel(entry));
-    li.append(info, restoreBtn);
-    list.append(li);
-  }
-  body.append(list);
-  details.append(summary, body);
-  details.addEventListener("toggle", () => {
-    if (details.open) openWatermarkGroups.add("__blacklist__");
-    else openWatermarkGroups.delete("__blacklist__");
-    saveOpenWatermarkGroups();
+    li.append(glyph, info, restoreBtn);
+    return li;
   });
-  host.replaceChildren(details);
+  host.replaceChildren(...rows);
+}
+
+function setRowValue(node, text, state) {
+  node.textContent = text;
+  node.dataset.state = state;
 }
 
 async function watermarks({focusChannel} = {}) {
   const container = $("#watermarks");
-  const summaryPill = $("#health-summary");
+  const summaryValue = $("#health-summary");
   closeChannelMenus();
   const [rows, blacklistPayload] = await Promise.all([
     api("/api/watermarks"),
@@ -2353,12 +3050,7 @@ async function watermarks({focusChannel} = {}) {
   const nodes = [];
   if (flatRows.length) {
     const flatSection = element("div", null, "watermark-section");
-    if (groupedSources.length) {
-      const head = element("div", null, "watermark-subhead");
-      head.append(element("span", "直连信息源"), element("span", `${numberFormat.format(flatRows.length)} 个`, "count-chip"));
-      flatSection.append(head);
-    }
-    const flatGrid = element("ul", null, "watermark-grid");
+    const flatGrid = element("ul", null, "list-group watermark-grid");
     flatGrid.append(...flatRows.map(buildWatermarkCard));
     flatSection.append(flatGrid);
     nodes.push(flatSection);
@@ -2367,88 +3059,70 @@ async function watermarks({focusChannel} = {}) {
     buildWatermarkGroup(source, bySource.get(source) || [], blacklistCounts.get(source) || 0));
   if (renderedGroupDetails.length) {
     const groupSection = element("div", null, "watermark-section");
-    if (flatRows.length) {
-      const head = element("div", null, "watermark-subhead");
-      head.append(element("span", "群组与多通道源"), element("span", `${numberFormat.format(renderedGroupDetails.length)} 类`, "count-chip"));
-      groupSection.append(head);
-    }
-    const groupStack = element("div", null, "watermark-group-stack");
+    const groupStack = element("div", null, "list-group watermark-group-stack");
     groupStack.append(...renderedGroupDetails);
     groupSection.append(groupStack);
     nodes.push(groupSection);
   }
 
   if (!nodes.length) {
-    const emptyGrid = element("ul", null, "watermark-grid");
+    const emptyGrid = element("ul", null, "list-group watermark-grid");
     const msg = blacklisted.length ? "当前所有已入库通道均已在本地黑名单中。" : "采集尚未运行。";
-    emptyGrid.append(element("li", msg, "watermark-card"));
+    emptyGrid.append(element("li", msg, "watermark-empty"));
     nodes.push(emptyGrid);
   }
   container.replaceChildren(...nodes);
+  updateToggleAllButton();
+  renderBlacklistDrawer(blacklisted);
   if (focusChannel && currentView === "sources") {
     const key = sourceChannelKey(focusChannel);
     const button = [...container.querySelectorAll("[data-channel-key]")].find(node => node.dataset.channelKey === key);
     const filter = renderedGroupDetails.find(node => node.dataset.source === focusChannel.source)?.querySelector("select");
     (button || filter)?.focus({preventScroll: true});
   }
-  const drawerCounts = $("#health-drawer-counts");
-  if (drawerCounts) {
-    const countParts = [
-      flatRows.length ? `${numberFormat.format(flatRows.length)} 个直连` : "",
-      renderedGroupDetails.length ? `${numberFormat.format(renderedGroupDetails.length)} 个群组源` : "",
-    ].filter(Boolean);
-    drawerCounts.textContent = countParts.length ? countParts.join(" · ") : "暂无明细";
-  }
-  if ((errorCount > 0 || warnCount > 0) && !hasSavedHealthPanelState() && platformPanels.health) {
-    platformPanels.health.open = true;
-  }
-  updateToggleAllButton();
-  renderBlacklistDrawer(blacklisted);
 
-  const blacklistSuffix = blacklisted.length ? ` · 已屏蔽 ${numberFormat.format(blacklisted.length)}` : "";
+  const blacklistSuffix = blacklisted.length ? ` · 屏蔽 ${numberFormat.format(blacklisted.length)}` : "";
   if (!rows.length) {
-    summaryPill.textContent = blacklisted.length ? `0 个活跃通道${blacklistSuffix}` : "尚未运行";
-    summaryPill.className = "status-pill neutral";
+    setRowValue(summaryValue, blacklisted.length ? `无活跃通道${blacklistSuffix}` : "尚未运行", "neutral");
   } else if (errorCount || warnCount) {
-    const issues = [errorCount && `${errorCount} 异常`, warnCount && `${warnCount} 超时`].filter(Boolean).join(" / ");
-    summaryPill.textContent = `${numberFormat.format(rows.length)} 个通道 · ${issues}${blacklistSuffix}`;
-    summaryPill.className = `status-pill ${errorCount ? "error" : "warn"}`;
+    const issues = [errorCount && `${errorCount} 异常`, warnCount && `${warnCount} 超时`].filter(Boolean).join(" · ");
+    setRowValue(summaryValue, `${issues}`, errorCount ? "error" : "warn");
+    summaryValue.title = `${numberFormat.format(rows.length)} 个通道${blacklistSuffix}`;
   } else {
-    summaryPill.textContent = `${numberFormat.format(rows.length)} 个通道全部正常${blacklistSuffix}`;
-    summaryPill.className = "status-pill ok";
+    setRowValue(summaryValue, `${numberFormat.format(rows.length)} 个通道正常`, "ok");
+    summaryValue.title = blacklistSuffix.replace(/^ · /, "");
   }
 }
 
 async function refreshPushStatus() {
-  const pill = $("#push-status");
+  const value = $("#push-status");
+  const subscribeBtn = $("#subscribe");
+  const testBtn = $("#push-test");
+  const resubBtn = $("#resubscribe");
+  const showSubscribed = subscribed => {
+    subscribeBtn.hidden = subscribed;
+    testBtn.hidden = !subscribed;
+    resubBtn.hidden = !subscribed;
+  };
   if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
-    pill.textContent = "需从 iPhone 主屏幕或桌面浏览器开启";
-    pill.className = "status-pill neutral";
+    setRowValue(value, "需添加到主屏幕", "neutral");
+    showSubscribed(false);
     return;
   }
   if (Notification.permission === "denied") {
-    pill.textContent = "浏览器通知权限已拒绝";
-    pill.className = "status-pill warn";
+    setRowValue(value, "通知权限已拒绝", "warn");
+    showSubscribed(false);
     return;
   }
   try {
     await ensureServiceWorker();
     const reg = await navigator.serviceWorker.ready;
     const sub = await reg.pushManager.getSubscription();
-    if (sub) {
-      pill.textContent = "当前设备已订阅";
-      pill.className = "status-pill ok";
-      $("#subscribe").classList.remove("primary");
-      $("#push-test").classList.add("primary");
-    } else {
-      pill.textContent = "当前设备未订阅";
-      pill.className = "status-pill neutral";
-      $("#subscribe").classList.add("primary");
-      $("#push-test").classList.remove("primary");
-    }
+    setRowValue(value, sub ? "已开启" : "未开启", sub ? "ok" : "neutral");
+    showSubscribed(Boolean(sub));
   } catch {
-    pill.textContent = "推送状态未知";
-    pill.className = "status-pill neutral";
+    setRowValue(value, "状态未知", "neutral");
+    showSubscribed(false);
   }
 }
 
@@ -2457,153 +3131,269 @@ async function loadSources() {
     watermarks().catch(error => {
       renderedGroupDetails = [];
       updateToggleAllButton();
-      const blacklistGroup = $("#sources-group-blacklist");
-      if (blacklistGroup) blacklistGroup.hidden = true;
+      $("#sources-group-blacklist").hidden = true;
       $("#channel-blacklist-host").hidden = true;
-      const drawerCounts = $("#health-drawer-counts");
-      if (drawerCounts) drawerCounts.textContent = "加载失败";
-      if (platformPanels.health) platformPanels.health.open = true;
-      $("#health-summary").textContent = "加载失败";
-      $("#health-summary").className = "status-pill error";
-      const grid = element("ul", null, "watermark-grid");
-      grid.append(element("li", error.message, "watermark-card"));
+      setRowValue($("#health-summary"), "加载失败", "error");
+      const grid = element("ul", null, "list-group watermark-grid");
+      grid.append(element("li", error.message, "watermark-empty"));
       $("#watermarks").replaceChildren(grid);
     }),
     refreshPushStatus(),
   ]);
 }
 
+/* A-class transactional mail (separate from the daily reports) */
 let emailActionsShowResolved = false;
 let emailActionsLoadVersion = 0;
+const mailActionsList = $("#mail-actions-list");
+const mailActionsCount = $("#mail-actions-count");
+const mailActionsToggle = $("#mail-actions-toggle");
 
 function updateEmailActionsBadge(count) {
-  const badge = $("#mail-actions-nav-badge");
-  if (!badge) return;
   const total = Number.isFinite(count) ? Math.max(0, count) : 0;
-  badge.textContent = total > 99 ? "99+" : String(total);
-  badge.hidden = total === 0;
+  for (const badge of document.querySelectorAll("[data-mail-actions-badge]")) {
+    badge.textContent = total > 99 ? "99+" : String(total);
+    badge.hidden = total === 0;
+  }
+  for (const tab of document.querySelectorAll('[data-view="mail-actions"]')) {
+    const label = total ? `事务邮件，${total} 封待处理` : "事务邮件";
+    tab.setAttribute("aria-label", label);
+  }
 }
 
 async function refreshEmailActionsBadge() {
   const data = await api("/api/email/actions?limit=1");
-  updateEmailActionsBadge(data.pending_count);
+  if (signedIn()) updateEmailActionsBadge(data.pending_count);
+}
+
+function renderEmailActionCard(item, onChanged) {
+  const ev = reportEvent(item);
+  const card = renderEvent(ev, proxyImages(ev.images));
+  const resolved = Boolean(ev.email_meta?.resolved);
+  card.classList.add("mail-action-card");
+  card.classList.toggle("is-resolved", resolved);
+  const resolveBtn = createButton(resolved ? "恢复待处理" : "标记已处理", "mail-action-resolve-btn");
+  resolveBtn.dataset.resolved = String(resolved);
+  resolveBtn.addEventListener("click", async () => {
+    resolveBtn.disabled = true;
+    try {
+      await api(`/api/email/actions/${encodeURIComponent(ev.memory_id)}/resolve`, "POST", {resolved: !resolved});
+      notify(resolved ? "已恢复为待处理" : "已标记为已处理");
+      await onChanged();
+    } catch (error) {
+      status(error.message);
+      if (resolveBtn.isConnected) resolveBtn.disabled = false;
+    }
+  });
+  const actionsRow = card.querySelector(".event-actions");
+  (actionsRow || card).append(resolveBtn);
+  return card;
 }
 
 async function loadEmailActions() {
   const loadVersion = ++emailActionsLoadVersion;
-  const container = $("#mail-actions");
-  const data = await api(`/api/email/actions?include_resolved=${emailActionsShowResolved ? "true" : "false"}`);
-  if (loadVersion !== emailActionsLoadVersion || currentView !== "mail-actions") return;
-  updateEmailActionsBadge(data.pending_count);
-
-  const intro = element("div", null, "section-intro mail-actions-header");
-  const titleWrap = element("div");
-  const headingRow = element("div", null, "title-with-pill");
-  headingRow.append(
-    element("h2", "事务邮件"),
-    element("span", `待处理 ${numberFormat.format(data.pending_count || 0)} 封`, "count-chip"),
-  );
-  titleWrap.append(
-    headingRow,
-    element("p", "A 类事务、账单、安全与真人来信独立汇总于此，不与每日资讯混排。", "panel-subtitle"),
-  );
-  intro.append(titleWrap);
-  if ((data.resolved_count || 0) > 0 || emailActionsShowResolved) {
-    const toggleBtn = createButton(
-      emailActionsShowResolved ? "仅看未处理" : `显示已处理 (${numberFormat.format(data.resolved_count || 0)})`,
-      "ghost-pill",
-    );
-    toggleBtn.addEventListener("click", () => {
-      emailActionsShowResolved = !emailActionsShowResolved;
-      loadEmailActions().catch(error => status(error.message));
-    });
-    intro.append(toggleBtn);
+  const showResolved = emailActionsShowResolved;
+  if (!mailActionsList.childElementCount) {
+    mailActionsList.replaceChildren(element("p", "正在读取事务邮件…", "report-note"));
   }
+  const data = await api(`/api/email/actions?include_resolved=${showResolved ? "true" : "false"}`);
+  if (loadVersion !== emailActionsLoadVersion || currentView !== "mail-actions") return;
+  const pending = data.pending_count || 0;
+  const resolvedCount = data.resolved_count || 0;
+  updateEmailActionsBadge(pending);
+  mailActionsCount.textContent = `待处理 ${numberFormat.format(pending)} 封`;
+  mailActionsCount.className = `status-pill ${pending ? "warn" : "ok"}`;
+  mailActionsToggle.hidden = !(resolvedCount > 0 || showResolved);
+  mailActionsToggle.textContent = showResolved ? "仅看未处理" : `显示已处理（${numberFormat.format(resolvedCount)}）`;
+  mailActionsToggle.setAttribute("aria-pressed", String(showResolved));
 
   const items = data.items || [];
   if (!items.length) {
-    const empty = element("div", null, "panel");
-    empty.append(element("p", emailActionsShowResolved ? "暂无 A 类事务邮件记录。" : "暂无待处理的 A 类事务邮件。", "report-empty"));
-    container.replaceChildren(intro, empty);
+    const empty = element("div", null, "report-overview");
+    empty.append(element("p", showResolved ? "暂无 A 类事务邮件记录。" : "暂无待处理的 A 类事务邮件。", "report-note"));
+    mailActionsList.replaceChildren(empty);
     return;
   }
-
-  const list = element("div", null, "mail-actions-list");
-  for (const item of items) {
-    const ev = reportEvent(item);
-    const card = renderEvent(ev, proxyImages(ev.images), {});
-    const isResolved = Boolean(ev.email_meta?.resolved);
-    if (isResolved) card.classList.add("is-resolved");
-    const resolveBtn = createButton(isResolved ? "恢复待处理" : "✓ 标记已处理", "mail-action-resolve-btn");
-    resolveBtn.addEventListener("click", async () => {
-      resolveBtn.disabled = true;
-      try {
-        await api(`/api/email/actions/${encodeURIComponent(ev.memory_id)}/resolve`, "POST", {resolved: !isResolved});
-        status(isResolved ? "已恢复为待处理。" : "已标记为已处理。");
-        await loadEmailActions();
-      } catch (error) {
-        status(error.message);
-        resolveBtn.disabled = false;
-      }
-    });
-    const actionsRow = card.querySelector(".event-actions");
-    if (actionsRow) actionsRow.append(resolveBtn);
-    else card.append(resolveBtn);
-    list.append(card);
-  }
-  container.replaceChildren(intro, list);
+  const reload = () => loadEmailActions().catch(error => status(error.message));
+  mailActionsList.replaceChildren(...items.map(item => renderEmailActionCard(item, reload)));
 }
 
+mailActionsToggle.addEventListener("click", () => {
+  emailActionsShowResolved = !emailActionsShowResolved;
+  loadEmailActions().catch(error => status(error.message));
+});
+
+/* Navigation, nav bar & scroll edge appearance */
 let currentView = "reports";
+const viewTitles = {"mail-actions": "事务邮件", memory: "记忆", sources: "采集与设置"};
+
+function updateNavTitle() {
+  let title = viewTitles[currentView] || "日报";
+  if (currentView === "reports" && latestReports.length) {
+    title = editionShortLabel(latestReports[activeReportIndex]);
+  }
+  $("#navbar-title").textContent = title;
+  document.title = currentView === "reports" ? `${title} · 信息雷达` : `${title} · 信息雷达`;
+}
+
+let scrollFrame = 0;
+function updateScrollState() {
+  scrollFrame = 0;
+  const view = $("#" + currentView);
+  if (!view || $("#content").hidden) return;
+  const navBottom = $("#navbar").getBoundingClientRect().bottom;
+  const title = [...view.querySelectorAll(".large-title")].find(node => node.offsetParent !== null);
+  const scrolled = title ? title.getBoundingClientRect().bottom < navBottom + 2 : window.scrollY > 4;
+  document.body.classList.toggle("is-scrolled", scrolled);
+  const filters = view.querySelector(".report-filters");
+  if (filters && !filters.hidden) {
+    filters.classList.toggle("is-stuck", window.scrollY > 0 && filters.getBoundingClientRect().top <= navBottom + 0.5);
+  }
+}
+window.addEventListener("scroll", () => {
+  if (!scrollFrame) scrollFrame = requestAnimationFrame(updateScrollState);
+}, {passive: true});
+window.addEventListener("resize", () => {
+  if (!scrollFrame) scrollFrame = requestAnimationFrame(updateScrollState);
+});
+
 async function show(view) {
+  if (view !== currentView && currentView === "memory") {
+    if (!confirmDiscard()) return;
+    // 已确认放弃：真正清掉草稿状态，避免之后刷新页面仍提示未保存。
+    resetMemoryEditor();
+  }
+  const sameView = view === currentView && !$("#content").hidden;
   currentView = view;
-  if (view !== "sources") {
-    closeChannelMenus();
+  if (view !== "sources") closeChannelMenus();
+  if (view !== "memory") {
+    $("#memory").classList.remove("is-editing");
+    document.body.classList.remove("memory-editing");
   }
   for (const tab of document.querySelectorAll("[data-view]")) {
-    const active = tab.dataset.view === view;
-    tab.setAttribute("aria-pressed", String(active));
+    tab.setAttribute("aria-pressed", String(tab.dataset.view === view));
   }
   for (const panelId of ["reports", "mail-actions", "memory", "sources"]) {
     $("#" + panelId).hidden = panelId !== view;
   }
-  $("#active-edition-badge").hidden = view !== "reports" || !latestReports.length;
+  $("#sidebar-reports").hidden = view !== "reports";
+  reloadButton.hidden = view !== "reports";
+  updateNavTitle();
+  if (!sameView) window.scrollTo(0, 0);
+  updateScrollState();
   await {reports, "mail-actions": loadEmailActions, memory, sources: loadSources}[view]();
+  updateScrollState();
+}
+
+// 退出或登录失效时清掉上一会话的事务邮件与群聊分级数据。
+function clearSessionViews() {
+  emailActionsLoadVersion += 1;
+  emailActionsShowResolved = false;
+  mailActionsList.replaceChildren();
+  mailActionsCount.textContent = "";
+  mailActionsToggle.hidden = true;
+  updateEmailActionsBadge(0);
+  resetTierReview();
+}
+
+function showLogin() {
+  $("#login").hidden = false;
+  $("#content").hidden = true;
+  document.body.classList.remove("is-scrolled", "memory-editing");
+}
+
+function storedDraftsMessage(withDraft) {
+  return withDraft.length === 1
+    ? `「${docTitle(withDraft[0].target)}」有未保存的草稿`
+    : `有 ${withDraft.length} 份记忆草稿尚未保存`;
+}
+
+function announceStoredDrafts() {
+  const withDraft = draftsInStore();
+  if (!withDraft.length) return false;
+  showDraftToast(storedDraftsMessage(withDraft), "stored", withDraft[0].target);
+  return true;
 }
 
 async function load() {
+  // 登录前后的切换不能让编辑器里残留内容触发「放弃修改」确认，先转存为草稿。
+  stashEditorDraft();
+  resetMemoryEditor();
   try {
     await show("reports");
     $("#login").hidden = true;
     $("#content").hidden = false;
-    $("#desktop-nav").hidden = false;
-    $("#logout").hidden = tailnetAuth;
+    $("#logout-group").hidden = tailnetAuth;
+    updateScrollState();
     status("");
+    announceStoredDrafts();
     refreshEmailActionsBadge().catch(() => {});
   } catch (error) {
     clearReports();
-    selectedNote = undefined;
-    $("#note-form").hidden = true;
-    $("#note-empty").hidden = false;
-    $("#note-text").value = "";
-    $("#login").hidden = error.status !== 401;
-    $("#content").hidden = true;
-    $("#desktop-nav").hidden = true;
-    $("#logout").hidden = true;
-    status(error.status === 401 ? "" : error.message, {persist: true});
+    stashEditorDraft();
+    resetMemoryEditor();
+    if (error.status === 401) {
+      showLogin();
+      $("#token").focus({preventScroll: true});
+      status("");
+      return;
+    }
+    // 不是鉴权问题（网络中断、服务暂时出错）：保留主界面，日报处给出重试，
+    // 草稿仍可从「记忆」或提示里的「返回编辑」找回，不必刷新页面。
+    $("#login").hidden = true;
+    $("#content").hidden = false;
+    $("#logout-group").hidden = tailnetAuth;
+    renderReportsError(error);
+    updateScrollState();
+    if (!announceStoredDrafts()) {
+      status(`日报加载失败：${error.message}`, {persist: true, actionLabel: "重试", onAction: retryReports});
+    }
+    refreshEmailActionsBadge().catch(() => {});
+  }
+}
+
+function renderReportsError(error) {
+  const head = element("div", null, "large-title-block");
+  head.append(element("h2", "日报", "large-title"), element("p", "暂时无法加载日报。", "large-subtitle"));
+  const card = element("div", null, "report-overview report-error");
+  const retry = createButton("重试", "btn-tinted");
+  retry.addEventListener("click", retryReports);
+  card.append(element("p", error.message || "加载失败，请检查网络连接。", "report-note"), retry);
+  $("#reports").replaceChildren(head, card);
+  $("#sidebar-reports").replaceChildren();
+}
+
+async function retryReports() {
+  try {
+    if (!(await reports())) return; // 被后续请求取代，由那一次来收尾
+    if (!announceStoredDrafts()) status("");
+  } catch (error) {
+    if (error.status === 401 || !signedIn()) return; // 交给登录流程
+    renderReportsError(error);
+    if (!announceStoredDrafts()) {
+      status(`日报加载失败：${error.message}`, {persist: true, actionLabel: "重试", onAction: retryReports});
+    }
   }
 }
 
 $("#login").addEventListener("submit", async event => {
   event.preventDefault();
+  const submit = event.currentTarget.querySelector("button[type=submit]");
+  submit.disabled = true;
   try {
     await api("/api/auth/login", "POST", {token: $("#token").value});
     $("#token").value = "";
+    $("#token").blur();
     await load();
-  } catch (error) { status(error.message); }
+  } catch (error) {
+    status(error.message);
+  } finally {
+    submit.disabled = false;
+  }
 });
 
 $("#logout").addEventListener("click", async () => {
+  if (hasUnsavedMemory() && !window.confirm("有未保存或正在保存的记忆，退出后将丢失。确定退出吗？")) return;
   try {
     await api("/api/auth/logout", "POST");
   } catch (error) {
@@ -2613,29 +3403,38 @@ $("#logout").addEventListener("click", async () => {
     }
   }
   clearReports();
+  clearSessionViews();
+  resetMemoryEditor();
+  sessionEpoch += 1; // 作废旧会话里尚未发出的保存
+  docs.clear();
   await load();
 });
 
 document.querySelectorAll("[data-view]").forEach(button =>
-  button.addEventListener("click", () => show(button.dataset.view).catch(error => status(error.message))));
+  button.addEventListener("click", () => {
+    const sameView = button.dataset.view === currentView && !$("#content").hidden;
+    // 手机上编辑记忆时再次轻点「记忆」：返回列表（有草稿会先确认），与 iOS 导航栈一致。
+    if (sameView && currentView === "memory" && $("#memory").classList.contains("is-editing")) {
+      closeEditor();
+      return;
+    }
+    // 再次轻点当前标签：回到顶部（iOS 行为）
+    if (sameView && window.scrollY > 0) {
+      window.scrollTo({top: 0, behavior: "smooth"});
+      return;
+    }
+    show(button.dataset.view).catch(error => status(error.message));
+  }));
 
-$("#constitution-form").addEventListener("submit", async event => {
-  event.preventDefault();
-  try {
-    await api("/api/constitution", "PUT", {text: $("#constitution").value});
-    status("兴趣宪法已保存。");
-  } catch (error) { status(error.message); }
+/* Hide the tab bar while the on-screen keyboard is up */
+document.addEventListener("focusin", event => {
+  if (coarsePointer?.matches && event.target.matches?.("input:not([type=button]):not([type=submit]), textarea")) {
+    document.body.classList.add("keyboard-open");
+  }
 });
+document.addEventListener("focusout", () => document.body.classList.remove("keyboard-open"));
 
-$("#note-form").addEventListener("submit", async event => {
-  event.preventDefault();
-  if (!selectedNote) return;
-  try {
-    await api("/api/memory/notes/" + encodeURIComponent(selectedNote), "PUT", {text: $("#note-text").value});
-    status("记忆已保存。");
-  } catch (error) { status(error.message); }
-});
-
+/* Web Push */
 function decodeKey(key) {
   const data = atob(key.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - key.length % 4) % 4));
   return Uint8Array.from(data, char => char.charCodeAt(0));
@@ -2653,7 +3452,7 @@ function ensureServiceWorker() {
 
 async function subscribe(replace) {
   if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
-    status("请在支持 Web Push 的浏览器中打开。iPhone 上需先添加到主屏幕。");
+    status("请在支持 Web Push 的浏览器中打开。iPhone 需先添加到主屏幕。");
     return;
   }
   try {
@@ -2676,7 +3475,7 @@ async function subscribe(replace) {
     }
     sub ||= await registration.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: decodeKey(key)});
     await api("/api/push/subscribe", "POST", sub.toJSON());
-    status("推送已订阅。");
+    status("推送已开启");
     await refreshPushStatus();
   } catch (error) { status(error.message); }
 }
@@ -2686,7 +3485,7 @@ $("#resubscribe").addEventListener("click", () => subscribe(true));
 $("#push-test").addEventListener("click", async () => {
   try {
     const response = await api("/api/push/test", "POST");
-    status(response.delivered ? "测试推送已发送。" : "没有可用的推送订阅。");
+    status(response.delivered ? "测试推送已发送" : "没有可用的推送订阅");
   } catch (error) { status(error.message); }
 });
 if ("serviceWorker" in navigator) ensureServiceWorker().catch(() => {});
