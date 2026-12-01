@@ -844,11 +844,16 @@ let feedbackSeq = 0;
 // 每条内容一条串行反馈队列，按条目存放、退出登录不清空：同一条内容跨会话也按提交顺序写入，
 // 较早的请求不会在服务端覆盖之后的批注。
 const feedbackQueues = new Map();
-// 每条内容当前渲染出的卡片都会登记一个刷新函数；日报重新渲染后，进行中的反馈完成时也能更新新卡片。
-const feedbackViews = new Map();
+// 反馈状态只同步到仍在页面上的卡片（日报、事务邮件等任意列表）。每张卡片的反馈区带
+// data-feedback-id，刷新函数以该节点为键存进 WeakMap：不需要按视图登记或清空，某个列表
+// 重建时不会抹掉其他列表的卡片，被替换掉的卡片离开 DOM 后也不再被任何地方引用，可以回收。
+const feedbackAppliers = new WeakMap();
 
 function notifyFeedback(eventId) {
-  for (const apply of feedbackViews.get(eventId) || []) apply();
+  const id = String(eventId);
+  for (const node of document.querySelectorAll("[data-feedback-id]")) {
+    if (node.dataset.feedbackId === id) feedbackAppliers.get(node)?.();
+  }
 }
 
 /* Chat channel value tiers (shared by report cards, memory weekly review and channel management) */
@@ -1079,8 +1084,8 @@ function renderEventFooter(event, video) {
   });
 
   if (hasFullContent) {
-    if (!feedbackViews.has(event.memory_id)) feedbackViews.set(event.memory_id, new Set());
-    feedbackViews.get(event.memory_id).add(applyFeedbackState);
+    wrapper.dataset.feedbackId = String(event.memory_id);
+    feedbackAppliers.set(wrapper, applyFeedbackState);
     if (storedState?.pending) applyFeedbackState();
   }
 
@@ -1289,7 +1294,6 @@ function renderReportsEmpty() {
 
 function renderActiveReport(focusTarget) {
   const container = $("#reports");
-  feedbackViews.clear(); // 旧卡片即将被替换，新卡片渲染时会重新登记
   if (!latestReports.length) {
     renderReportsEmpty();
     updateNavTitle();
@@ -1565,7 +1569,6 @@ function clearReports() {
   reportsRequestVersion += 1;
   eventDetailCache.clear();
   feedbackState.clear();
-  feedbackViews.clear();
   latestReports = [];
   activeReportIndex = 0;
   if (lightbox.open) lightbox.close();

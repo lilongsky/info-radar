@@ -167,6 +167,11 @@ class Gate:
         else:
             item.route.continue_()
 
+    def succeed(self, body, index: int = 0):
+        """Answer a held (not yet served) request with a 200 JSON body instead of the server."""
+        self._take(index).route.fulfill(status=200, content_type="application/json",
+                                        body=json.dumps(body, ensure_ascii=False))
+
     def fail(self, index: int = 0, status: int = 422):
         self._take(index).route.fulfill(status=status, content_type="application/json",
                                         body=json.dumps({"detail": "测试模拟的写入失败"}))
