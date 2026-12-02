@@ -8,7 +8,7 @@ import time
 from collections import Counter, deque
 from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from itertools import chain, islice
 
@@ -21,10 +21,12 @@ from ..memory.markdown_store import MarkdownStore, atomic_text
 from ..memory.reflect import LOCAL_ZONE, constitution
 from ..memory.reflect import weekly_reflection as weekly_reflection
 from ..memory.retriever import MemoryRetriever
-from ..pipeline.analyze import Analyzer, _local_analyze
+from ..memory.source_profiles import ensure_source_profiles
+from ..memory.topics import link_events_to_topics
+from ..pipeline.analyze import Analyzer, _local_analyze, _text_key
 from ..pipeline.chat_distill import (build_map_batches, map_chat_batches, reduce_chat_topics,
                                      screen_wechat_mp_groups, select_vision_rows)
-from ..pipeline.consolidate import consolidate_events
+from ..pipeline.consolidate import consolidate_events, extract_consolidation_blocks
 from ..pipeline.email_triage import triage_and_evaluate_emails
 from ..pipeline.image_reader import image_budget_for_item, inline_image_refs
 from ..pipeline.ocr import COVER_VISION_PROMPT, OCR, OCRUnavailable, VISION_PROMPT, describe_image_vision
@@ -35,6 +37,7 @@ from ..pipeline.sanitize import (CHAT_GROUP_SOURCES, SHORTCUT_UNAVAILABLE, STAT_
 from ..pipeline.shortcut_url import enrich_shortcut_url, needs_url_enrichment
 from ..push.webpush import notify
 from ..schemas import CHANNEL_TIER_SOURCES, OFFLINE_SYNC_CHANNEL_ID, CollectedItem
+from ..search.probe import probe_digest_events
 from ..vector_store import VectorStore
 
 log = logging.getLogger(__name__)
@@ -142,6 +145,28 @@ def _report_chat_fields(event: dict, metadata: dict, sources: list[dict], meta: 
     high = any(channel["tier"] == "high" for channel in channels.values())
     return {"channel_tier": "high" if high else "normal", "chat_channels": list(channels.values()),
             "normal_breakout": not high and bool(event.get("normal_breakout"))}
+
+
+def _report_analysis_fields(meta: dict) -> dict:
+    blocks = extract_consolidation_blocks(meta)
+    story_link = json_value(meta.get("story_link"), {})
+    probe = json_value(meta.get("probe"), {})
+    story_fields = {}
+    if story_link:
+        for key in ("topic_id", "topic_slug", "topic_title", "prev_context", "delta", "shift"):
+            value = story_link.get(key)
+            story_fields[key] = value.strip() if isinstance(value, str) else None
+    verification = blocks["verification"]
+    return {
+        "story_link": story_fields if any(story_fields.values()) else None,
+        "has_verification": bool(verification),
+        "has_comparison": bool(blocks["comparison"]),
+        "conflict_count": len(json_value((verification or {}).get("conflicts"), [])),
+        "perspectives_count": len(blocks["perspectives"]),
+        "has_probe": bool(probe.get("probed_at")),
+        "probe_counts": json_value(probe.get("counts"), {}),
+        "probe_summary": _text(probe.get("summary")).strip(),
+    }
 
 
 def hydrate_report_event(event: dict, items: list[dict], *, has_full_content: bool = True,
@@ -253,6 +278,7 @@ def hydrate_report_event(event: dict, items: list[dict], *, has_full_content: bo
         "email_meta": json_value(meta.get("email"), {}) or None,
         "source_summary": _source_summary(event, sources, source, meta),
         "classification": meta.get("classification", event.get("classification")),
+        **_report_analysis_fields(meta),
         **_report_chat_fields(event, metadata, sources, meta, channel_tiers or {}),
     }
 
@@ -348,6 +374,21 @@ def _report_markdown(date: str, headline: str, overview: dict, grouped_events: d
         parts.extend([f"### {source['label']}（{source['count']} 条）", "", source["summary"], ""])
         for event in grouped_events[source["source"]]:
             parts.extend(["#### " + event["title"], "", event["summary"], ""])
+            story_link = event.get("story_link") or {}
+            if topic_title := story_link.get("topic_title"):
+                parts.extend([f"> 专题跟进：{topic_title}", ""])
+                delta = " ".join(_text(story_link.get("delta")).split())
+                delta_key = _text_key(delta)
+                summary_key = _text_key(" ".join(event["summary"].split()))
+                clipped_summary = delta.endswith("…") and summary_key.startswith(delta_key)
+                if delta_key and delta_key != summary_key and not clipped_summary:
+                    parts.extend([f"> 今日增量：{delta}", ""])
+            if shift := story_link.get("shift"):
+                parts.extend([f"> 风向变化：{shift}", ""])
+            if (conflict_count := event.get("conflict_count", 0)) > 0:
+                parts.extend([f"> 交叉核验：存在 {conflict_count} 处信源表述分歧（详见 Web 端多源研判）", ""])
+            if probe_summary := " ".join(_text(event.get("probe_summary")).split()):
+                parts.extend([f"> 主动深挖补充：{probe_summary}", ""])
             if event.get("channel_tier") == "high":
                 parts.extend(["> ★ 高价值群", ""])
             elif event.get("normal_breakout"):
@@ -445,19 +486,30 @@ def _linked_shortcuts(db: Database, cutoff: str, until: str) -> list[dict]:
 
 
 def _reanalyze_groups(db: Database, analyzer: Analyzer, reference: str,
-                      recent: list[tuple[list[dict], list[dict], str | None]]) -> list[str]:
+                      recent: list[tuple[list[dict], list[dict], str | None]], *,
+                      reset_analysis_metadata: bool = False) -> list[str]:
     results = analyzer.analyze_batch([evidence for evidence, _, _ in recent], reference)
     updated_ids = []
     for (evidence, members, event_id), result in zip(recent, results, strict=True):
         revisions = _shortcut_analysis_versions(evidence)
         meta = {"shortcut_url_analysis": revisions} if revisions else None
         with db.transaction():
+            target_id = event_id
             if event_id is None:
+                # add_event can return a merge survivor whose analysis was not updated.
+                target_id = stable_id("event", *sorted({item["memory_id"] for item in members}))
                 event_id = db.add_event(result.title, result.summary, result.score, members,
                                         key_points=result.key_points, meta=meta)
             else:
                 db.update_event(event_id, result.title, result.summary, result.score, members,
                                 key_points=result.key_points, meta=meta)
+            if reset_analysis_metadata and event_id == target_id:
+                # Reset the corroboration bonus along with the analysis that produced it.
+                db.execute("""
+                    UPDATE events
+                    SET score=?,meta_json=json_remove(meta_json, '$.story_link', '$.consolidation', '$.probe')
+                    WHERE memory_id=? AND status='active'
+                    """, (result.score, event_id))
             update_entities(db, result.entities, result.summary, event_id=event_id)
         updated_ids.append(event_id)
     return updated_ids
@@ -850,7 +902,7 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
         selected = list({row["memory_id"]: row for row in chain(highlighted, sampled)}.values())
         backfill_pending_vision(settings, db, selected)
         recent = list(_recent_analysis_groups(db, selected))
-        return _reanalyze_groups(db, analyzer, reference, recent), "", ""
+        return _reanalyze_groups(db, analyzer, reference, recent, reset_analysis_metadata=True), "", ""
 
     mp_pending = [
         row for row in (
@@ -1011,6 +1063,16 @@ def run(settings: Settings, edition: str | None = None, reanalyze_recent: bool =
         return _digest(settings, db, moment, edition, reanalyze_recent)
 
 
+def _refresh_report_analysis(db: Database, reports: list[dict]) -> None:
+    report_ids = json.dumps([event["memory_id"] for event in reports])
+    report_meta = {row["memory_id"]: json_value(row["meta_json"], {}) for row in db.rows("""
+        SELECT memory_id,meta_json FROM events WHERE memory_id IN (SELECT value FROM json_each(?))
+        """, (report_ids,))}
+    for event in reports:
+        if (meta := report_meta.get(event["memory_id"])) is not None:
+            event.update(meta=meta, **_report_analysis_fields(meta))
+
+
 def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
             reanalyze_recent: bool = False) -> dict:
     date = str(moment.date())
@@ -1018,7 +1080,15 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
     report_id = stable_id("report", date, edition)
     moment_utc = moment.astimezone(timezone.utc)
     notes = MarkdownStore(settings.memory, db)
-    analyzer = Analyzer(settings, MemoryRetriever(settings, db, notes))
+    vectors = None
+    retrieval_settings = settings
+    if settings.flag("MEMORY_VECTOR_ENABLED", True):
+        try:
+            vectors = VectorStore(settings)
+        except Exception as error:
+            log.warning("Digest vector store unavailable (%s)", type(error).__name__)
+            retrieval_settings = replace(settings, values={**settings.values, "MEMORY_VECTOR_ENABLED": "false"})
+    analyzer = Analyzer(settings, MemoryRetriever(retrieval_settings, db, notes, vectors=vectors))
     reference = constitution(settings)
     updated_ids, chat_note, email_note = _analyze_pending(
         settings, db, analyzer, reference, moment_utc, reanalyze_recent,
@@ -1027,12 +1097,13 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
     cutoff = (moment_utc - timedelta(hours=15)).isoformat(timespec="seconds")
     until, updated_json = now(), json.dumps(updated_ids)
     window = (cutoff, until, updated_json)
+    window_query = """
+        SELECT * FROM events WHERE status='active' AND (
+            created_at BETWEEN ? AND ? OR memory_id IN (SELECT value FROM json_each(?))
+        )
+        """
+    window_events = db.rows(window_query, window)
     if settings.flag("CONSOLIDATE_ENABLED", True):
-        window_events = db.rows("""
-            SELECT e.* FROM events e WHERE e.status='active' AND (
-                e.created_at BETWEEN ? AND ? OR e.memory_id IN (SELECT value FROM json_each(?))
-            )
-            """, window)
         consolidate_events(settings, db, analyzer, window_events, reference)
     candidates = db.rows("""
         WITH candidates AS (
@@ -1069,6 +1140,32 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
     hydrated = [hydrate_report_event(event, items.get(event["memory_id"], []), channel_tiers=channel_tiers)
                 for event in candidates]
     reports = _select_report_events(hydrated, settings, channel_tiers)
+    try:
+        ensure_source_profiles(db, (
+            source for event in chain(window_events, reports) for source in json_value(event.get("sources"), [])
+            if isinstance(source, dict)
+        ))
+    except Exception as error:
+        log.warning("Digest source profile refresh deferred (%s)", type(error).__name__)
+    if settings.flag("TOPIC_LINK_ENABLED", True) and not reanalyze_recent:
+        try:
+            updated_window_events = db.rows(window_query, window)
+            link_events_to_topics(settings, db, notes, analyzer, updated_window_events, reference,
+                                  vector_store=vectors, moment=moment_utc)
+        except Exception as error:
+            log.warning("Digest topic linking deferred (%s)", type(error).__name__)
+        if reports:
+            # Earlier links may have persisted even if a later link failed.
+            _refresh_report_analysis(db, reports)
+    if settings.flag("ACTIVE_SEARCH_ENABLED", True) and not reanalyze_recent and reports:
+        try:
+            probe_digest_events(settings, db, notes, analyzer, reports, constitution=reference)
+        except Exception as error:
+            log.warning("Digest active search deferred (%s)", type(error).__name__)
+        try:
+            _refresh_report_analysis(db, reports)
+        except Exception as error:
+            log.warning("Digest probe metadata refresh deferred (%s)", type(error).__name__)
 
     email_action_rows = db.rows("""
         SELECT e.* FROM events e WHERE e.status='active' AND (
@@ -1119,9 +1216,8 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
                 notify(settings, db, "信息雷达 · 事务邮件", f"发现 {new_email_actions} 封需关注的事务邮件。")
         except Exception as error:
             log.warning("Report notification failed (%s)", type(error).__name__)
-    if settings.flag("MEMORY_VECTOR_ENABLED", True):
+    if vectors is not None:
         try:
-            vectors = VectorStore(settings)
             vectors.ensure()
             if db.rows("""
                 SELECT 1 FROM vector_updates q JOIN raw_items r ON r.memory_id=q.memory_id

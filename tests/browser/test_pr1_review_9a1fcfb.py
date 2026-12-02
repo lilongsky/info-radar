@@ -20,22 +20,22 @@ NOTE = f"/api/memory/notes/{seed.NOTE_A}"
 def test_relogin_keeps_the_last_acknowledged_write_to_the_same_note(app, radar, monkeypatch):
     older, newer = "旧会话的初稿", "重新登录后确认的新稿"
     entered, release, finished = Event(), Event(), Event()
-    write = MarkdownStore.write
+    edit_body = MarkdownStore.edit_body
 
     # 暂缓已进入笔记保存处理程序的第一次写入，保留真实的登录、存储和 HTTP 应答。
-    def delayed_write(store, memory_id, category, title, description, body, source_ids=(), status="active"):
-        earlier = memory_id == seed.NOTE_A and body == older
+    def delayed_edit_body(store, memory_id, text, *, manual_only=False):
+        earlier = memory_id == seed.NOTE_A and text == older
         if earlier:
             entered.set()
             if not release.wait(20):
                 raise TimeoutError("测试未放行第一次写入")
         try:
-            return write(store, memory_id, category, title, description, body, source_ids, status)
+            return edit_body(store, memory_id, text, manual_only=manual_only)
         finally:
             if earlier:
                 finished.set()
 
-    monkeypatch.setattr(MarkdownStore, "write", delayed_write)
+    monkeypatch.setattr(MarkdownStore, "edit_body", delayed_edit_body)
     app.open_memory()
     app.open_note(seed.NOTE_A)
     app.editor.fill(older)
@@ -72,7 +72,7 @@ def test_late_success_leaves_the_failed_notes_recovery_action_visible(app, radar
     older.wait()
     app.open_note(seed.NOTE_A)
     rejected = app.hold(NOTE, "PUT", served=True, limit=1)
-    too_long = "甲" * 40_001
+    too_long = "甲" * 160_001
     app.editor.fill(too_long)
     app.save()
     app.nav("reports")

@@ -11,7 +11,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.db import Database, deep_merge_meta, now, stable_id
+from app.db import Database, deep_merge_meta, event_sources, now, stable_id
 from app.jobs import digest
 from app.main import create_app
 from app.memory.entities import update_entities
@@ -19,7 +19,7 @@ from app.pipeline import consolidate
 from app.pipeline.analyze import REPORT_SYSTEM, Analysis, Analyzer, _analysis_material
 from app.pipeline.chat_distill import (CHAT_REDUCE_SYSTEM, ChatTopic, MapResult, _map_fallback, _reduce_batches,
                                        reduce_chat_topics)
-from app.pipeline.consolidate import CONSOLIDATE_SYSTEM, cluster_texts, consolidate_events
+from app.pipeline.consolidate import CONSOLIDATE_SYSTEM, cluster_texts, consolidate_events, extract_consolidation_blocks
 from app.schemas import IngestItem
 
 TITLE = "Hysteria v2.6.1 修复反向代理断流"
@@ -52,12 +52,12 @@ def _consolidate(settings, db, *, send=None, embedder=None, events=None):
 def make_event(db):
     indices = count(1)
 
-    def make(source="tg_group", channel=None, *, title=TITLE, summary=SUMMARY, score=0.80, points=POINTS,
-             highlighted=False, meta=None, prior_items=()):
+    def make(source="tg_group", channel=None, *, channel_name=None, title=TITLE, summary=SUMMARY, score=0.80,
+             points=POINTS, highlighted=False, meta=None, prior_items=()):
         index = next(indices)
         channel = channel or f"channel-{index}"
         row = IngestItem.model_validate({
-            "source": source, "channel_id": channel, "channel_name": channel,
+            "source": source, "channel_id": channel, "channel_name": channel_name or channel,
             "message_id": str(index), "timestamp": datetime.now(timezone.utc) - timedelta(minutes=index),
             "content": f"{title}\n{summary}", "url": f"https://example.test/{source}/{index}", "author": "编辑部",
             "batch_meta": {"is_manual_highlight": highlighted},
@@ -122,6 +122,57 @@ def test_cross_platform_merge_keeps_primary_order_and_absorbed_snapshot(settings
     assert _event(db, canonical) == merged
 
 
+def test_fallback_merge_excludes_blacklisted_channels_after_reanalysis(settings, db, make_event, monkeypatch):
+    canonical, primary = make_event(channel="rail-42", channel_name="Transit Desk", score=0.9)
+    absorbed, blocked = make_event(channel="rail-muted", channel_name="Transit Desk")
+    assert db.merge_events(canonical, [absorbed], title=TITLE, summary=SUMMARY, score=0.92,
+                           meta_patch={"consolidation": {"base_score": 0.9}})
+    db.blacklist_channel("tg_group", "rail-muted", "Transit Desk")
+    [(evidence, members, event_id)] = digest._recent_analysis_groups(db, [primary])
+    assert [row["memory_id"] for row in evidence] == [primary["memory_id"]]
+    analyzer = Mock()
+    analyzer.analyze_batch.return_value = [Analysis(TITLE, SUMMARY, 0.9, key_points=POINTS)]
+    assert digest._reanalyze_groups(db, analyzer, "", [(evidence, members, event_id)]) == [canonical]
+    analyzer.analyze_batch.assert_called_once_with([evidence], "")
+
+    duplicate, secondary = make_event(channel="rail-42", channel_name="Transit Desk")
+    legacy_snapshot = {"source": "tg_group", "channel_name": " Transit  Desk ", "url": "https://example.test/old"}
+    db.execute("UPDATE events SET sources=json_insert(sources,'$[#]',json(?)) WHERE memory_id=?",
+               (json.dumps(legacy_snapshot), duplicate))
+    expected_ids = {primary["memory_id"], secondary["memory_id"]}
+
+    def unavailable(_analyzer, members, _reference, _thinking):
+        assert {item["memory_id"] for member in members for item in member.items} == expected_ids
+        assert {source.get("item_id") for member in members for source in member.sources} == expected_ids
+        raise httpx.ReadTimeout("mock timeout")
+
+    monkeypatch.setattr(consolidate, "_verify_cluster_llm", unavailable)
+    assert _consolidate(_config(settings, MAGPIE_API_KEY="test"), db)["absorbed_events"] == 1
+
+    detail = db.get_event_detail(canonical, OWNER)
+    assert detail["score"] == 0.9
+    assert detail["meta"]["consolidation"]["corroboration_bonus"] == 0.0
+    assert {source.get("item_id") for source in detail["sources"]} == expected_ids
+    assert {view["channel_id"] for view in detail["perspectives"]} == {"rail-42"}
+    assert db.rows("SELECT status FROM raw_items WHERE memory_id=?", (blocked["memory_id"],)) == [{"status": "active"}]
+
+
+def test_consolidation_excludes_unicode_casefolded_xhs_channels(settings, db, make_event):
+    canonical, primary = make_event(score=0.9)
+    blocked_event, blocked = make_event("xiaohongshu", "search:café")
+    duplicate, allowed = make_event("xiaohongshu", "search:reviews", prior_items=[blocked])
+    db.blacklist_channel("xiaohongshu", "search:CAFÉ")
+
+    assert _consolidate(settings, db)["absorbed_events"] == 1
+
+    assert _event(db, duplicate)["merged_into"] == canonical
+    assert _event(db, blocked_event)["status"] == "active"
+    expected = [primary["memory_id"], allowed["memory_id"]]
+    sources = json.loads(_event(db, canonical)["sources"])
+    assert [source["item_id"] for source in sources] == expected
+    assert {row["memory_id"] for row in db.event_items([canonical])[canonical]} == set(expected)
+
+
 @pytest.mark.parametrize(("entity", "first", "second"), [
     ("英伟达", "英伟达发布新一代高带宽互连标准，面向数据中心训练集群。", "英伟达在欧洲收购自动驾驶地图供应商。"),
     ("明日方舟", "明日方舟开启春节限时地图，加入角色刻章奖励。", "明日方舟公布线下音乐会座位分区和入场安排。"),
@@ -138,6 +189,53 @@ def test_generic_entity_overlap_cannot_override_unrelated_claims(settings, db, m
     assert result["absorbed_events"] == 0
     embedder.embed.assert_called_once()
     send.assert_not_called()
+
+
+def test_specific_entities_reach_verifier_without_vectors_and_generic_entities_do_not(
+    settings, db, make_event, monkeypatch,
+):
+    articles = [
+        ("Meridian gateway rollout paused",
+         "Starport crew froze the deployment after encryption handshake errors disrupted overnight testing."),
+        ("Starport confirms update hold",
+         "Meridian gateway rollout remains paused pending an independent lab audit of certificate handling."),
+        ("Meridian gateway firmware halted",
+         "Starport reports a temporary halt on distribution while the crew gathers certificate failure "
+         "reports in regional offices."),
+        ("Harbor festival concert",
+         "Harbor festival confirms an outdoor orchestra performance with reserved summer seating."),
+        ("Harbor festival vendors",
+         "Harbor festival announces a weekend schedule for seafood demonstrations and craft stalls."),
+    ]
+    event_ids = []
+    for index, (title, summary) in enumerate(articles):
+        event_id, _ = make_event(channel=f"channel-{index}", title=title, summary=summary, points=(),
+                                 score=0.9 if index == 0 else 0.8)
+        event_ids.append(event_id)
+        specific = ("Meridian", "Starport") if index < 3 else ()
+        update_entities(db, ("Community", "Updates", *specific), summary, event_id=event_id)
+
+    embedder = Mock()
+    monkeypatch.setattr(consolidate, "Embedder", embedder)
+
+    def send(body):
+        events = json.loads(body["messages"][1]["content"])["events"]
+        assert {event["channel_name"] for event in events} == {"channel-0", "channel-1", "channel-2"}
+        return _answer(groups=[{
+            "event_ids": [event["id"] for event in events],
+            "title": articles[0][0],
+            "summary": " ".join(summary for _, summary in articles[:3]),
+        }])
+
+    assert _consolidate(settings, db) == {"clusters": 1, "merged_groups": 0, "absorbed_events": 0}
+    verify = Mock(side_effect=send)
+    result = _consolidate(_config(settings, MAGPIE_API_KEY="test"), db, send=verify)
+
+    assert result == {"clusters": 1, "merged_groups": 1, "absorbed_events": 2}
+    verify.assert_called_once()
+    embedder.assert_not_called()
+    assert all(_event(db, event_id)["merged_into"] == event_ids[0] for event_id in event_ids[1:3])
+    assert all(_event(db, event_id)["status"] == "active" for event_id in event_ids[3:])
 
 
 def test_conflicting_wechat_mp_or_shared_items_stay_separate(settings, db, make_event):
@@ -170,20 +268,43 @@ def test_consolidation_keeps_topics_with_partial_item_overlap(settings, db, make
 def test_grounded_consolidation_keeps_rumor_rebuttal_and_attribution(settings, db, make_event):
     title = "星洲网关固件 X9 回滚公告"
     first = "内测群传闻星洲网关固件 X9 将回滚加密模块。复测记录同步到项目公告栏。"
-    second = "维护者澄清星洲网关固件 X9 未回滚加密模块。复测记录同步到项目公告栏。"
+    second = "维护者澄清星洲网关固件 X9 未回滚加密模块。复测记录同步到项目公告栏。维护者开放离线校验包下载。"
     canonical, rumour = make_event(channel="内测群", title=title, summary=first, score=0.9, points=())
     _, rebuttal = make_event("coolapk", "维护者", title=title, summary=second, points=())
     combined = first.split("。")[0] + "。" + second.split("。")[0] + "。"
     config = _config(settings, MAGPIE_API_KEY="test")
+    verification = {
+        "consensus": ["复测记录同步到项目公告栏"],
+        "single_source": [{"claim": "维护者开放离线校验包下载", "source": "维护者"}],
+        "conflicts": [{"point": "是否回滚加密模块", "positions": [
+            {"source": "内测群", "stance": "星洲网关固件 X9 将回滚加密模块"},
+            {"source": "维护者", "stance": "星洲网关固件 X9 未回滚加密模块"},
+        ]}],
+    }
+    comparison = {
+        "stances": [
+            {"label": "回滚传闻", "summary": "内测群传闻星洲网关固件 X9 将回滚加密模块", "sources": ["内测群"]},
+            {"label": "维护者回应", "summary": "维护者澄清星洲网关固件 X9 未回滚加密模块", "sources": ["维护者"]},
+        ],
+        "platform_diffs": [
+            {"platform": "Telegram", "focus": "内测群传闻星洲网关固件 X9 将回滚加密模块", "tone": "转述"},
+            {"platform": "酷安", "focus": "维护者开放离线校验包下载", "tone": "实务说明"},
+        ],
+    }
 
     def send(body):
         system, user = [message["content"] for message in body["messages"]]
         assert system == CONSOLIDATE_SYSTEM and "客观并列保留各方表述与来源名称" in system
+        assert body["max_tokens"] == 8192
         events = json.loads(user)["events"]
         assert {event["channel_name"] for event in events} == {"内测群", "维护者"}
+        assert {(ref["source"], ref["channel_name"]) for event in events for ref in event["sources"]} == {
+            ("tg_group", "内测群"), ("coolapk", "维护者"),
+        }
         return _answer(groups=[{
             "event_ids": [event["id"] for event in events], "title": title, "summary": combined,
             "key_points": ["复测记录同步到项目公告栏", "吞吐提升 45%"], "entities": ["星洲网关", "海王星基地"],
+            "verification": verification, "comparison": comparison,
         }])
 
     result = _consolidate(config, db, send=send)
@@ -197,7 +318,264 @@ def test_grounded_consolidation_keeps_rumor_rebuttal_and_attribution(settings, d
         "维护者": (second, rebuttal["url"], [rebuttal["memory_id"]]),
     }
     assert details["meta"]["consolidation"]["perspectives"] == details["perspectives"]
+    assert extract_consolidation_blocks(json.loads(_event(db, canonical)["meta_json"])) == {
+        "perspectives": details["perspectives"], "verification": verification, "comparison": comparison,
+    }
     assert db.rows("SELECT name FROM entities") == [{"name": "星洲网关"}]
+
+
+@pytest.mark.parametrize(("second_source", "second_channel", "second_label"), [
+    ("coolapk", "维护频道", "酷安"), ("tg_group", "测评频道", "测评频道"),
+], ids=["different-source", "different-channel"])
+def test_numeric_conflict_retains_supported_positions(settings, db, make_event,
+                                                     second_source, second_channel, second_label):
+    title = "星洲网关固件 X9 订阅价格"
+    first = "星洲网关固件 X9 的订阅价格为 20 元"
+    second = "星洲网关固件 X9 的订阅价格为 30 元"
+    canonical, _ = make_event(channel="维护频道", title=title, summary=first, points=(), score=0.9)
+    make_event(second_source, second_channel, title=title, summary=second, points=())
+    positions = [{"source": "维护频道", "stance": first}, {"source": second_label, "stance": second}]
+
+    def send(body):
+        events = json.loads(body["messages"][1]["content"])["events"]
+        return _answer(groups=[{
+            "event_ids": [event["id"] for event in events],
+            "title": title, "summary": f"维护频道称{first}。{second_label}称{second}。",
+            "verification": {"conflicts": [{"point": "订阅价格", "positions": [
+                *positions, {"source": "维护频道", "stance": "星洲网关固件 X9 的订阅价格为 99 元"},
+            ]}]},
+        }])
+
+    assert _consolidate(_config(settings, MAGPIE_API_KEY="test"), db, send=send)["merged_groups"] == 1
+    meta = json.loads(_event(db, canonical)["meta_json"])
+    assert extract_consolidation_blocks(meta)["verification"] == {
+        "consensus": [], "single_source": [], "conflicts": [{"point": "订阅价格", "positions": positions}],
+    }
+
+
+def test_same_name_channels_with_distinct_ids_can_cluster_and_support_conflicts(settings, db, make_event):
+    title = "Weekend rail service update"
+    first = "Weekend rail service resumes at 10 am."
+    second = "Weekend rail service resumes at 11 am."
+    canonical, _ = make_event(channel="rail-42", channel_name="Rail Desk", title=title, summary=first,
+                              points=(), score=0.9)
+    make_event(channel="rail-43", channel_name="Rail Desk", title=title, summary=second, points=())
+    conflict = {"point": "Resumption time", "positions": [
+        {"source": "rail-42", "stance": first}, {"source": "rail-43", "stance": second},
+    ]}
+    send = Mock(return_value=_answer(groups=[{
+        "event_ids": ["E1", "E2"], "title": title, "summary": f"{first} {second}",
+        "verification": {"conflicts": [conflict, {"point": "Ambiguous time", "positions": [
+            {"source": "Rail Desk", "stance": first}, {"source": "rail-43", "stance": second},
+        ]}]},
+    }]))
+
+    assert _consolidate(_config(settings, MAGPIE_API_KEY="test"), db, send=send)["merged_groups"] == 1
+    send.assert_called_once()
+    meta = json.loads(_event(db, canonical)["meta_json"])
+    assert meta["consolidation"]["distinct_channels"] == 2
+    assert extract_consolidation_blocks(meta)["verification"]["conflicts"] == [conflict]
+
+
+@pytest.mark.parametrize(("channels", "names"), [
+    (("rail-42", "rail-42"), ("Rail Desk", "Rail Desk")),
+    (("", "rail-42"), ("Rail Desk", " ＲＡＩＬ   desk ")),
+    (("rail-42", " RAIL-42 "), ("Rail Desk", "Transit Desk")),
+], ids=["same-channel", "legacy-name", "renamed-channel"])
+def test_numbered_series_from_one_channel_stays_separate(settings, db, make_event, channels, names):
+    titles = [f"星洲网关固件部署教程（第 {part} 期）" for part in (1, 2)]
+    for title, channel, name in zip(titles, channels, names, strict=True):
+        _, raw = make_event(title=title, summary="星洲网关固件部署教程。", points=())
+        db.execute("UPDATE raw_items SET channel_id=?,channel_name=? WHERE memory_id=?",
+                   (channel, name, raw["memory_id"]))
+    send = Mock()
+
+    result = _consolidate(_config(settings, MAGPIE_API_KEY="test"), db, send=send)
+
+    assert result["clusters"] == 0
+    send.assert_not_called()
+    assert all(len(group.indices) == 1 for group in cluster_texts(titles))
+
+
+@pytest.mark.parametrize("mode", ["offline", "verifier-timeout", "verifier-declined"])
+def test_only_verifier_approval_can_merge_numeric_disagreements(settings, db, make_event, mode):
+    title = "星洲网关固件 X9 订阅价格"
+    for source, price in [("tg_group", 20), ("coolapk", 30)]:
+        make_event(source, title=title, summary=f"星洲网关固件 X9 的订阅价格为 {price} 元", points=())
+    config = _config(settings, MAGPIE_API_KEY="test") if mode != "offline" else settings
+    send = Mock(return_value=_answer(groups=[]))
+    if mode == "verifier-timeout":
+        send.side_effect = httpx.ReadTimeout("mock timeout")
+
+    assert _consolidate(config, db, send=send)["merged_groups"] == 0
+    assert send.call_count == int(mode != "offline")
+    assert len(db.rows("SELECT memory_id FROM events WHERE status='active'")) == 2
+
+
+def test_analysis_whitelists_participating_sources_and_keeps_paraphrases(settings, db, make_event):
+    title = "Atlas gateway rollout"
+    first_price = "Atlas gateway rollout pricing is 20 元"
+    second_price = "Atlas gateway rollout pricing is 30 元"
+    paraphrase = "The scheduler will retry"
+    canonical, _ = make_event(channel="Firmware Desk", title=title, score=0.9, points=(),
+                              summary=f"{first_price}. The scheduler resubmits failed jobs.")
+    make_event("coolapk", "测评频道", title=title, points=(),
+               summary=f"{second_price}. The dispatcher can retry unsuccessful tasks.")
+    model_label = " ＦＩＲＭＷＡＲＥ   desk "
+    unknown = "Imaginary Desk"
+    single = {"claim": first_price, "source": "Firmware Desk"}
+    first_position = {"source": model_label, "stance": first_price}
+    second_position = {"source": "酷安", "stance": second_price}
+    invented_position = {"source": unknown, "stance": second_price}
+    stance = {"label": "Retry after errors", "summary": paraphrase, "sources": ["Firmware Desk"]}
+    send = Mock(return_value=_answer(groups=[{
+        "event_ids": ["E1", "E2"], "title": title, "summary": f"{first_price}. {second_price}.",
+        "verification": {
+            "consensus": [paraphrase],
+            "single_source": [{**single, "source": model_label}, {**single, "source": unknown}],
+            "conflicts": [
+                {"point": "Price", "positions": [first_position, second_position, invented_position]},
+                {"point": "Alleged price conflict", "positions": [first_position, invented_position]},
+            ],
+        },
+        "comparison": {"stances": [
+            {**stance, "sources": [model_label, unknown]}, {**stance, "sources": [unknown]},
+        ]},
+    }]))
+
+    assert _consolidate(_config(settings, MAGPIE_API_KEY="test"), db, send=send)["merged_groups"] == 1
+    blocks = extract_consolidation_blocks(json.loads(_event(db, canonical)["meta_json"]))
+    assert blocks["verification"] == {
+        "consensus": [paraphrase], "single_source": [single],
+        "conflicts": [{"point": "Price", "positions": [{**first_position, "source": "Firmware Desk"}, second_position]}],
+    }
+    assert blocks["comparison"] == {"stances": [stance], "platform_diffs": []}
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["same-id", "legacy-name"])
+def test_channel_aliases_share_one_identity_in_analysis(settings, db, make_event, legacy):
+    title = "Weekend rail service update"
+    first = "Weekend rail service is suspended."
+    second = "Weekend rail service remains open."
+    canonical, primary = make_event(channel="rail-42", channel_name="Rail Desk", title=title, summary=first,
+                                    score=0.9, points=())
+    make_event(channel="rail-42", channel_name="Rail Desk", title=title, summary=second, points=())
+    if legacy:
+        db.execute("UPDATE raw_items SET channel_id='' WHERE memory_id=?", (primary["memory_id"],))
+    send = Mock(return_value=_answer(groups=[{
+        "event_ids": ["E1", "E2"], "title": title, "summary": f"{first} {second}",
+        "verification": {
+            "single_source": [{"claim": second, "source": "rail-42"}],
+            "conflicts": [{"point": "Weekend service", "positions": [
+                {"source": "Rail Desk", "stance": first}, {"source": alias, "stance": second},
+            ]} for alias in ("rail-42", "TG", "Telegram")],
+        },
+        "comparison": {"stances": [
+            {"label": "Weekend service", "summary": second, "sources": ["Rail Desk", "rail-42", "TG", "Telegram"]},
+        ]},
+    }]))
+
+    assert _consolidate(_config(settings, MAGPIE_API_KEY="test"), db, send=send)["merged_groups"] == 1
+
+    blocks = extract_consolidation_blocks(json.loads(_event(db, canonical)["meta_json"]))
+    assert blocks["verification"] == {
+        "consensus": [], "single_source": [{"claim": second, "source": "Rail Desk"}], "conflicts": [],
+    }
+    assert blocks["comparison"] == {
+        "stances": [{"label": "Weekend service", "summary": second, "sources": ["Rail Desk"]}],
+        "platform_diffs": [],
+    }
+
+
+@pytest.mark.parametrize(("source", "supported_names", "unsupported_names"), [
+    ("tg_group", ("TG", "Telegram 频道/群", "tg_group", "来自 Telegram 的讨论"), ("Reddit", "RedditGroup")),
+    ("wechat_group", ("微信", "微信群", "微信群聊", "wechat_group", "来自微信群的讨论"),
+     ("微信公众号", "wechat_mp", "来自微信公众号的文章")),
+    ("wechat_mp", ("公众号", "微信公众号", "wechat_mp"), ("微信群", "微信群聊", "wechat_group")),
+])
+def test_platform_diffs_require_a_participating_platform(settings, db, make_event,
+                                                       source, supported_names, unsupported_names):
+    canonical, _ = make_event(source, "Rail Desk", score=0.9)
+    make_event(source, "Transit Desk")
+    supported = [
+        {"platform": name, "focus": POINTS[0], "tone": "快讯"}
+        for name in (*supported_names, "Rail Desk")
+    ]
+    unsupported = [{**supported[0], "platform": name} for name in unsupported_names]
+    send = Mock(return_value=_answer(groups=[{
+        "event_ids": ["E1", "E2"], "title": TITLE, "summary": SUMMARY,
+        "comparison": {"platform_diffs": [*supported, *unsupported]},
+    }]))
+
+    assert _consolidate(_config(settings, MAGPIE_API_KEY="test"), db, send=send)["merged_groups"] == 1
+
+    blocks = extract_consolidation_blocks(json.loads(_event(db, canonical)["meta_json"]))
+    assert blocks["comparison"] == {"stances": [], "platform_diffs": supported}
+
+
+def test_unsupported_analysis_items_do_not_block_grounded_merge(settings, db, make_event):
+    canonical, _ = make_event(channel="维护频道", score=0.9)
+    focus = "酷安实测关注弱网重连"
+    absorbed, _ = make_event("coolapk", "酷安测评", summary=SUMMARY + focus + "。")
+    single = {"claim": focus, "source": "酷安测评"}
+    stance = {"label": "网络实测", "summary": focus, "sources": ["酷安测评"]}
+    platform = {"platform": "酷安", "focus": focus, "tone": "测试体验"}
+    unsupported_measurement = f"{POINTS[0]}后吞吐提升 45%"
+    unsupported_video = f"{POINTS[0]} BV1234567890"
+    unsupported_claim = "海王星轨道站部署人工重力模块"
+
+    def send(body):
+        events = json.loads(body["messages"][1]["content"])["events"]
+        return _answer(groups=[{
+            "event_ids": [event["id"] for event in events], "title": TITLE, "summary": SUMMARY,
+            "key_points": POINTS,
+            "verification": {
+                "consensus": [POINTS[0], unsupported_measurement, unsupported_claim, {"claim": POINTS[1]}],
+                "single_source": [single, {"claim": POINTS[1], "source": None}],
+                "conflicts": [{"point": "吞吐表现", "positions": [
+                    {"source": "维护频道", "stance": POINTS[0]},
+                    {"source": "酷安测评", "stance": unsupported_measurement},
+                ]}],
+            },
+            "comparison": {
+                "stances": [{**stance, "sources": ["酷安测评", {}]}, {**stance, "summary": unsupported_claim}],
+                "platform_diffs": [platform, {**platform, "focus": unsupported_video}],
+            },
+        }])
+
+    result = _consolidate(_config(settings, MAGPIE_API_KEY="test"), db, send=send)
+
+    assert result == {"clusters": 1, "merged_groups": 1, "absorbed_events": 1}
+    assert _event(db, absorbed)["merged_into"] == canonical
+    merged = _event(db, canonical)
+    assert (merged["title"], merged["summary"], json.loads(merged["key_points"])) == (TITLE, SUMMARY, list(POINTS))
+    blocks = extract_consolidation_blocks(json.loads(merged["meta_json"]))
+    assert blocks["verification"] == {"consensus": [POINTS[0]], "single_source": [single], "conflicts": []}
+    assert blocks["comparison"] == {"stances": [stance], "platform_diffs": [platform]}
+
+
+def test_remerge_clears_stale_analysis_blocks(settings, db, make_event):
+    canonical, _ = make_event(channel="维护频道", score=0.9, meta={"consolidation": {"extension": "retained"}})
+    first_absorbed, _ = make_event("coolapk")
+    config = _config(settings, MAGPIE_API_KEY="test")
+    group = {"event_ids": ["E1", "E2"], "title": TITLE, "summary": SUMMARY, "key_points": POINTS}
+    send = Mock(side_effect=[
+        _answer(groups=[{**group, "verification": {"consensus": [POINTS[0]]}, "comparison": {"stances": [
+            {"label": "修复重点", "summary": POINTS[1], "sources": ["维护频道"]},
+        ]}}]),
+        _answer(groups=[{**group, "verification": {}}]),
+    ])
+    assert _consolidate(config, db, send=send)["merged_groups"] == 1
+    old = json.loads(_event(db, canonical)["meta_json"])["consolidation"]
+    assert old["verification"] and old["comparison"]
+
+    second_absorbed, _ = make_event("tg_group")
+    assert _consolidate(config, db, send=send)["merged_groups"] == 1
+
+    current = json.loads(_event(db, canonical)["meta_json"])["consolidation"]
+    assert "verification" not in current and "comparison" not in current
+    assert current["extension"] == "retained"
+    assert set(current["merged_event_ids"]) == {first_absorbed, second_absorbed}
 
 
 @pytest.mark.parametrize("base", [0.0, 0.90, 0.97])
@@ -395,6 +773,21 @@ def test_merge_preserves_legacy_source_snapshots_without_item_links(db):
     assert json.loads(_event(db, "absorbed")["sources"]) == [secondary, primary]
 
 
+@pytest.mark.parametrize("has_matching_raw", [False, True])
+def test_event_sources_preserves_distinct_channel_ids_for_matching_snapshot_fields(has_matching_raw):
+    saved = {"source": "tg_group", "channel_id": "rail-old", "channel_name": "Rail Desk", "author": None,
+             "timestamp": "2026-11-30T08:00:00+00:00", "url": "https://example.test/rail"}
+    items = [{**saved, "memory_id": "new-item", "channel_id": "rail-new"}]
+    if has_matching_raw:
+        items.append({**saved, "memory_id": "old-item"})
+
+    sources = event_sources([saved], items)
+
+    assert [(source["channel_id"], source.get("item_id")) for source in sources] == [
+        ("rail-old", "old-item" if has_matching_raw else None), ("rail-new", "new-item"),
+    ]
+
+
 def test_metadata_extensions_survive_merging_digest_snapshots_and_detail(settings, db, make_event):
     canonical_meta = {
         "schema_version": 2,
@@ -584,8 +977,8 @@ def _topic(channel, item_id, title=TITLE, summary=SUMMARY, score=0.7):
     return ChatTopic("tg_group", channel, channel, Analysis(title, summary, score), (item_id,))
 
 
-@pytest.mark.parametrize(("override", "thinking"), [(None, "disabled"), ("true", "enabled")])
-def test_reduce_packs_clusters_into_parallel_batches_with_explicit_thinking(settings, override, thinking):
+@pytest.mark.parametrize(("override", "effort"), [(None, "low"), ("true", "high")])
+def test_reduce_packs_clusters_into_parallel_batches_with_explicit_thinking(settings, override, effort):
     values = {"CHAT_REDUCE_BATCH_SIZE": "2", "LLM_ANALYZE_CONCURRENCY": "2", "LLM_THINKING_ENABLED": "true"}
     if override is not None:
         values["CHAT_REDUCE_THINKING_ENABLED"] = override
@@ -599,7 +992,7 @@ def test_reduce_packs_clusters_into_parallel_batches_with_explicit_thinking(sett
     requests = []
 
     def send(body):
-        assert body["thinking"]["type"] == thinking and body["messages"][0]["content"] == CHAT_REDUCE_SYSTEM
+        assert body["reasoning_effort"] == effort and body["messages"][0]["content"] == CHAT_REDUCE_SYSTEM
         candidates = json.loads(body["messages"][1]["content"])["topics"]
         requests.append(candidates)
         if len(candidates) == 2:
@@ -727,16 +1120,46 @@ def test_analysis_material_keeps_full_article_when_short_reposts_fit():
     assert len(text) < 18_000 and "末尾关键更正。" in text and "末尾关键更正。" in evidence
 
 
-def test_reanalyze_recent_excludes_blacklisted_channels_from_model_input(settings, db, make_event):
-    canonical, allowed = make_event("tg_group", "allowed-ch", summary="允许频道原文。", score=0.85, points=())
-    absorbed, blocked = make_event("coolapk", "blocked-ch", summary="已拉黑频道敏感正文。", points=())
-    assert db.merge_events(canonical, [absorbed], title=TITLE, summary="合并摘要。", score=0.87)
+def test_remerge_clears_conflict_after_excluding_a_blacklisted_channel(settings, db, make_event):
+    allowed_summary = "允许频道原文。"
+    blocked_summary = "已拉黑频道敏感正文。"
+    canonical, allowed = make_event("tg_group", "allowed-ch", summary=allowed_summary, score=0.85, points=())
+    absorbed, blocked = make_event("coolapk", "blocked-ch", summary=blocked_summary, points=())
+    meta = {
+        "story_link": {"topic_title": "旧专题"},
+        "consolidation": {
+            "base_score": 0.85,
+            "verification": {"conflicts": [{"point": "争议内容", "positions": [
+                {"source": "allowed-ch", "stance": allowed_summary},
+                {"source": "blocked-ch", "stance": blocked_summary},
+            ]}]},
+            "perspectives": [{"source": "coolapk", "channel_id": "blocked-ch", "summary": blocked_summary,
+                              "item_ids": [blocked["memory_id"]]}],
+        },
+        "extension": {"retained": True},
+    }
+    assert db.merge_events(canonical, [absorbed], title=TITLE, summary="合并摘要。", score=0.87, meta_patch=meta)
     db.blacklist_channel("coolapk", "blocked-ch", "屏蔽频道")
 
     [(evidence, members, group_id)] = list(digest._recent_analysis_groups(db, [allowed]))
     assert group_id == canonical
     assert [row["memory_id"] for row in evidence] == [allowed["memory_id"]]
     assert {row["memory_id"] for row in members} == {allowed["memory_id"], blocked["memory_id"]}
+
+    analyzer = Mock()
+    analyzer.analyze_batch.return_value = [Analysis(TITLE, allowed_summary, 0.85)]
+    assert digest._reanalyze_groups(db, analyzer, "", [(evidence, members, group_id)]) == [canonical]
+    duplicate, repeated = make_event("tg_group", "allowed-ch", summary=allowed_summary, points=())
+
+    assert _consolidate(settings, db)["absorbed_events"] == 1
+
+    assert _event(db, duplicate)["merged_into"] == canonical
+    detail = db.get_event_detail(canonical, OWNER)
+    assert detail["summary"] == allowed_summary and detail["score"] == 0.85
+    assert detail["meta"]["extension"] == meta["extension"] and detail["story_link"] == meta["story_link"]
+    assert detail["verification"] is None
+    assert {view["channel_id"] for view in detail["perspectives"]} == {"allowed-ch"}
+    assert {item["memory_id"] for item in detail["items"]} == {allowed["memory_id"], repeated["memory_id"]}
 
 
 def test_mp_upgrade_keeps_cross_source_evidence_and_disambiguates_shared_shortlinks(settings, db, make_event):
@@ -842,6 +1265,17 @@ def test_sparse_mode_computes_full_cosine_and_highlight_pair_sims(monkeypatch):
     assert (0, 2) in pair_sims and pair_sims[(0, 2)] > 0.5
 
 
+def test_sparse_mode_finds_entity_matches_without_indexed_lexical_terms(monkeypatch):
+    monkeypatch.setattr(consolidate, "_DENSE_CLUSTER_LIMIT", 4)
+    texts = [f"breaking daily digest headlines morning edition topic{suffix} detail{suffix}"
+             for suffix in "abcdefghijklmnopqrstuvwxy"]
+    entity_sets = [frozenset({"specific-1", "specific-2"}) if idx in (0, 24) else frozenset() for idx in range(25)]
+
+    clusters = cluster_texts(texts, entity_sets=entity_sets)
+
+    assert [group.indices for group in clusters if len(group.indices) > 1] == [(0, 24)]
+
+
 def test_legacy_sources_without_channel_id_consistent_counts_and_perspectives(settings, db):
     primary = {"source": "tg_group", "channel_id": "", "channel_name": "旧频道A", "url": "https://example.test/a"}
     secondary = {"source": "tg_group", "channel_id": "", "channel_name": "旧频道B", "url": "https://example.test/b"}
@@ -854,6 +1288,9 @@ def test_legacy_sources_without_channel_id_consistent_counts_and_perspectives(se
     assert detail["meta"]["consolidation"]["distinct_channels"] == 2
     assert {(p["channel_name"], p["url"]) for p in detail["perspectives"]} == {
         ("旧频道A", "https://example.test/a"), ("旧频道B", "https://example.test/b"),
+    }
+    assert extract_consolidation_blocks(detail["meta"]) == {
+        "perspectives": detail["perspectives"], "verification": None, "comparison": None,
     }
     hydrated = digest.hydrate_report_event(detail, [])
     assert hydrated["source_summary"]["channel_count"] == 2

@@ -5,8 +5,11 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
+from threading import Lock
 from typing import Literal
+from weakref import WeakValueDictionary
 
 import logging
 
@@ -20,9 +23,10 @@ from .config import Settings
 from .db import Database, deep_merge_meta, now, parse_utc, stable_id
 from .jobs import collect, digest
 from .jobs.digest import group_report_events, hydrate_report_event
-from .memory.markdown_store import MarkdownStore
+from .memory.markdown_store import MarkdownStore, MemoryNote, MemoryNoteTooLarge, split_topic_manual
 from .memory.reflect import constitution, replace_constitution
-from .pipeline.analyze import local_report_overview
+from .memory.retriever import MemoryRetriever
+from .pipeline.analyze import Analyzer, local_report_overview
 from .pipeline.ingest import MAX_BODY, ingest, parse_items
 from .pipeline.ocr import OCRUnavailable
 from .pipeline.sanitize import json_value, normalize_video_extra, source_display_label
@@ -32,6 +36,7 @@ from .push.fallback_alert import overdue_sources
 from .push.webpush import notify, validate_subscription
 from .schemas import (CHANNEL_TIER_SOURCES, OFFLINE_SYNC_CHANNEL_ID, WECHAT_MP_ACTIVE_FEED_ID,
                       ChannelTierSource, FeedbackInput, Source, is_offline_channel_watermark)
+from .search.probe import probe_event
 from .security import (SESSION_SECONDS, SIGNED_COOKIE, MediaRejected, _matches, identity, require_ingest,
                        require_pwa, session_value)
 from .vector_store import VectorStore
@@ -65,8 +70,17 @@ class Login(BaseModel):
     token: str = Field(min_length=1, max_length=512)
 
 
-class MarkdownEdit(BaseModel):
+class ConstitutionEdit(BaseModel):
     text: str = Field(max_length=40_000)
+
+
+class MarkdownEdit(BaseModel):
+    text: str = Field(max_length=160_000)
+    manual_only: bool = False
+
+
+class TopicPinInput(BaseModel):
+    pinned: bool
 
 
 class EmailActionResolveInput(BaseModel):
@@ -122,6 +136,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.load()
     db = Database(settings.data / "radar.db")
     notes = MarkdownStore(settings.memory, db)
+    # Requests hold a reference while waiting or running, so idle event locks can be released.
+    probe_locks: WeakValueDictionary[str, Lock] = WeakValueDictionary()
+    probe_locks_guard = Lock()
 
     @asynccontextmanager
     async def ready(_app: FastAPI):
@@ -148,6 +165,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def user(request: Request) -> str:
         return require_pwa(request, settings)
+
+    def action_user(request: Request) -> str:
+        return require_pwa(request, settings, action_header="X-Radar-Request")
 
     @app.get("/health")
     def health():
@@ -247,23 +267,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for event in content["events"]:
                 event_id = event["memory_id"]
                 stored = saved.get(event_id, {})
-                fields = {**stored, **{key: value for key, value in event.items() if value is not None and value != ""}}
-                meta = deep_merge_meta(
-                    deep_merge_meta(json_value(event.get("meta_json"), {}), json_value(event.get("meta"), {})),
-                    json_value(stored.get("meta_json"), {}),
-                )
+                snapshot_fields = {key: value for key, value in event.items() if value is not None and value != ""}
+                snapshot_meta = deep_merge_meta(json_value(event.get("meta_json"), {}), json_value(event.get("meta"), {}))
+                stored_meta = json_value(stored.get("meta_json"), {})
+                if stored:
+                    for key in ("story_link", "consolidation", "probe"):
+                        snapshot_meta.pop(key, None)
+                    # Recompute attribution from the live sources and linked items.
+                    for key in (
+                        *digest.SOURCE_FIELDS, "source_label", "primary_url", "url",
+                        "video_meta", "up_mid", "up_name", "discovery_bucket", "discovery_reason", "recommendation_reason",
+                        "source_summary", "corroboration_bonus", "merged_count", "platform_count",
+                        "distinct_channels", "sources_count", "extra_channels",
+                    ):
+                        snapshot_fields.pop(key, None)
+                fields = {**stored, **snapshot_fields}
                 fields.update(
-                    sources=json_value(stored.get("sources"), []) or event.get("sources"),
+                    sources=json_value(stored.get("sources"), []) if stored else event.get("sources"),
                     key_points=json_value(event.get("key_points"), []) or stored.get("key_points"),
                     created_at=fields.get("created_at") or report["created_at"],
                     vote=stored.get("vote"),
                     note=stored.get("note"),
                     meta_json=stored.get("meta_json"),
-                    meta=meta,
+                    meta=deep_merge_meta(snapshot_meta, stored_meta),
                 )
-                hydrated.append(hydrate_report_event(fields, items.get(event_id, []),
-                                                     has_full_content=stored.get("status") == "active",
-                                                     channel_tiers=channel_tiers))
+                card = hydrate_report_event(fields, items.get(event_id, []),
+                                            has_full_content=stored.get("status") == "active",
+                                            channel_tiers=channel_tiers)
+                if stored and json_value(stored_meta.get("consolidation"), {}):
+                    # Keep snapshot extensions and use live values for recomputed coverage.
+                    card["source_summary"] = {**json_value(event.get("source_summary"), {}), **card["source_summary"]}
+                hydrated.append(card)
             llm_enabled = content.get("llm_enabled")
             headline = content.get("headline")
             report["content"] = {
@@ -329,6 +363,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/email/actions/{event_id}/resolve")
     def resolve_email_action(event_id: str, body: EmailActionResolveInput, _actor=Depends(user)):
         with db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT memory_id, meta_json FROM events WHERE memory_id=? AND status='active'",
                 (event_id,),
@@ -357,16 +392,72 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             """, (actor,))
         return [{**row, "sources": json.loads(row["sources"])} for row in rows]
 
-    @app.get("/api/events/{event_id}")
-    def event_detail(event_id: str, actor=Depends(user)):
+    def load_event_detail(event_id: str, actor: str) -> dict:
         event = db.get_event_detail(event_id, actor)
         if event is None:
             raise HTTPException(404, "Event does not exist")
+        event["probe"] = json_value(event["meta"].get("probe"), {}) or None
         for item in event["items"]:
             item["source_label"] = source_display_label(item["source"])
             if item["source"] == "bilibili":
                 item["extra"] = normalize_video_extra(item["extra"], url=item["url"], author=item["author"])
         return event
+
+    @app.get("/api/events/{event_id}")
+    def event_detail(event_id: str, actor=Depends(user)):
+        return load_event_detail(event_id, actor)
+
+    def require_active_event(event_id: str) -> None:
+        if not db.rows("SELECT 1 FROM events WHERE memory_id=? AND status='active'", (event_id,)):
+            raise HTTPException(404, "Event does not exist")
+
+    @app.post("/api/events/{event_id}/probe")
+    def event_probe(event_id: str, actor=Depends(action_user)):
+        require_active_event(event_id)
+        with probe_locks_guard:
+            lock = probe_locks.setdefault(event_id, Lock())
+        with lock:
+            require_active_event(event_id)
+            analyzer = Analyzer(settings, MemoryRetriever(settings, db, notes))
+            committed_probe = probe_event(settings, db, notes, analyzer, event_id, trigger="manual",
+                                          constitution=constitution(settings))
+            detail = load_event_detail(event_id, actor)
+            probe = detail["probe"]
+            response = {"ok": True, "event_id": event_id, "probe": probe, "detail": detail}
+            if committed_probe is None or committed_probe != probe:
+                response["stale"] = True
+            return response
+
+    def resolve_topic(topic_id: str) -> tuple[MemoryNote, dict]:
+        entry = notes.get_entry(topic_id)
+        if entry is None:
+            entries = chain(notes.active_topics(), notes._entries("topics"))
+            entry = next((item for item in entries if item[1].get("slug") == topic_id), None)
+        if entry is None or entry[0].type != "topics":
+            raise HTTPException(404, "Topic does not exist")
+        return entry
+
+    @app.get("/api/topics/{topic_id}")
+    def topic_detail(topic_id: str, _actor=Depends(user)):
+        note, meta = resolve_topic(topic_id)
+        timeline = db.get_topic_events(note.memory_id, slug=meta.get("slug"), source_ids=note.source_ids)
+        return {
+            "memory_id": note.memory_id, "slug": meta.get("slug") or note.memory_id, "title": note.title,
+            "description": note.description, "text": note.text, "status": note.status, "pinned": bool(meta.get("pinned")),
+            "last_event_at": meta.get("last_event_at") or "", "event_count": int(meta.get("event_count") or len(timeline)),
+            "updated_at": note.updated_at, "source_ids": list(note.source_ids), "events": timeline,
+        }
+
+    @app.put("/api/topics/{topic_id}/pin")
+    def pin_topic(topic_id: str, body: TopicPinInput, _actor=Depends(action_user)):
+        note, _meta = resolve_topic(topic_id)
+        try:
+            updated = notes.set_topic_pinned(note.memory_id, body.pinned)
+        except MemoryNoteTooLarge as error:
+            raise HTTPException(413, str(error)) from error
+        if updated is None:
+            raise HTTPException(404, "Topic does not exist")
+        return {"ok": True, "memory_id": note.memory_id, "pinned": body.pinned}
 
     @app.get("/api/media/{media_id}")
     def media(media_id: str, w: int | None = Query(default=None, ge=120, le=2400),
@@ -401,7 +492,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"text": constitution(settings)}
 
     @app.put("/api/constitution")
-    def save_constitution(body: MarkdownEdit, _actor=Depends(user)):
+    def save_constitution(body: ConstitutionEdit, _actor=Depends(user)):
         replace_constitution(settings, body.text)
         return {"ok": True}
 
@@ -410,21 +501,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"notes": [dict(memory_id=note.memory_id, type=note.type, title=note.title,
                                description=note.description) for note in notes.indexed()]}
 
+    def note_payload(note: MemoryNote) -> dict:
+        payload = asdict(note)
+        if note.type == "topics":
+            payload["wiki_text"], payload["manual_note"] = split_topic_manual(note.text)
+        return payload
+
     @app.get("/api/memory/notes/{memory_id}")
     def read_note(memory_id: str, _actor=Depends(user)):
         note = notes.get(memory_id)
         if not note:
             raise HTTPException(404, "Memory note does not exist")
-        return asdict(note)
+        return note_payload(note)
 
     @app.put("/api/memory/notes/{memory_id}")
     def save_note(memory_id: str, body: MarkdownEdit, _actor=Depends(user)):
-        note = notes.get(memory_id)
-        if not note:
+        try:
+            updated = notes.edit_body(memory_id, body.text, manual_only=body.manual_only)
+        except MemoryNoteTooLarge as error:
+            raise HTTPException(413, str(error)) from error
+        if updated is None:
             raise HTTPException(404, "Memory note does not exist")
-        updated = notes.write(note.memory_id, note.type, note.title, note.description, body.text,
-                              note.source_ids, note.status)
-        return asdict(updated)
+        return note_payload(updated)
 
     @app.get("/api/watermarks")
     def watermarks(_actor=Depends(user)):

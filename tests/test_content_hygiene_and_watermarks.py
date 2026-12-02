@@ -1,5 +1,9 @@
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from threading import Event
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -7,6 +11,8 @@ from fastapi.testclient import TestClient
 
 from app.collectors import rss
 from app.config import Settings
+from app.db import Database
+from app.jobs.housekeeping import run as run_housekeeping
 from app.main import create_app
 from app.pipeline.sanitize import llm_content, strip_media_player_noise
 from app.schemas import IngestItem
@@ -184,6 +190,38 @@ def test_rss_fallback_message_id_uses_body_before_player_cleanup(settings, db, i
     }]
 
 
+def test_unchanged_rss_poll_skips_media_for_pruned_entry(settings, db, monkeypatch):
+    spec = {"source": "coolapk", "id": "tech", "name": ACCOUNT, "url": "https://rss.example.test/coolapk"}
+    feed = """<rss version="2.0"><channel><title>Tech</title>
+      <item><title>Article with an image</title><guid isPermaLink="false">old-article</guid>
+        <description><![CDATA[<p>Article body</p><img src="https://image.coolapk.com/article.png">]]></description>
+      </item>
+    </channel></rss>"""
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, text=feed))
+    monkeypatch.setattr(Settings, "http", lambda _self, _url: httpx.Client(transport=transport))
+    register_media = Mock(wraps=db.register_media)
+    read_images = Mock()
+    monkeypatch.setattr(db, "register_media", register_media)
+    monkeypatch.setattr(rss, "read_item_images", read_images)
+    monkeypatch.setattr(rss.media_cache, "ensure_cached", Mock())
+
+    assert rss.collect_source(settings, db, spec) == 1
+    register_media.assert_called_once()
+    read_images.assert_called_once()
+    [entry] = db.rows("SELECT memory_id FROM raw_items")
+    db.mark_reviewed([entry["memory_id"]], "filtered")
+    cleanup = run_housekeeping(settings, moment=datetime.now(timezone.utc) + timedelta(days=31))
+    assert cleanup["deleted_raw_items"] == cleanup["deleted_media_assets"] == 1
+
+    register_media.reset_mock()
+    read_images.reset_mock()
+    assert rss.collect_source(settings, db, spec) == 0
+    register_media.assert_not_called()
+    read_images.assert_not_called()
+    assert db.rows("SELECT memory_id, status FROM raw_items") == [{**entry, "status": "pruned"}]
+    assert db.rows("SELECT media_id FROM media_assets") == []
+
+
 def test_event_detail_strips_player_noise_from_previously_stored_content(db, item):
     block = "\n\n".join(("以下视频来源于", ACCOUNT, *PLAYER_LINES))
     original = f"[公众号·{ACCOUNT} 11-26 08:30] 使用记录\n{BEFORE}\n\n{block}\n\n{AFTER}"
@@ -220,6 +258,42 @@ def test_initialize_clears_legacy_passive_alerts_idempotently(db):
     for _ in range(2):
         db.initialize()
         assert db.rows(query) == expected
+
+
+def test_ingest_serializes_with_concurrent_blacklist(db, item, monkeypatch):
+    message = IngestItem.model_validate(item)
+    ingester = Database(db.path)
+    original_connect = ingester.connect
+    ingest_attempt = Event()
+    begins = []
+    blacklist_read_transactions = []
+
+    @contextmanager
+    def trace_ingester():
+        with original_connect() as connection:
+            def observe(sql):
+                if sql.startswith("BEGIN"):
+                    begins.append(sql.strip())
+                    ingest_attempt.set()
+                elif "FROM channel_blacklist" in sql:
+                    blacklist_read_transactions.append(connection.in_transaction)
+
+            connection.set_trace_callback(observe)
+            yield connection
+
+    monkeypatch.setattr(ingester, "connect", trace_ingester)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        with db.transaction():
+            db.blacklist_channel(message.source, message.channel_id, message.channel_name)
+            accepted = workers.submit(ingester.ingest, [(message, "")])
+            # Commit the blacklist as ingestion attempts to start its write transaction.
+            assert ingest_attempt.wait(timeout=5)
+        assert accepted.result(timeout=5) == []
+
+    assert begins == ["BEGIN IMMEDIATE"]
+    assert blacklist_read_transactions == [True]
+    assert db.rows("SELECT memory_id FROM raw_items") == []
+    assert db.rows("SELECT channel_id FROM channel_watermarks") == []
 
 
 @pytest.mark.parametrize("source", ["qq_group", "wechat_group", "wechat_mp"])

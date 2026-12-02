@@ -348,7 +348,7 @@ class Analyzer:
 
     def _send(self, body: dict) -> dict:
         url = self.settings.get("MAGPIE_BASE_URL").rstrip("/") + "/chat/completions"
-        with self.settings.http(url, timeout=100) as client:
+        with self.settings.http(url, timeout=self.settings.llm_timeout("LLM_TIMEOUT_SECONDS", 180)) as client:
             response = client.post(url, json=body, headers={
                 "Authorization": "Bearer " + self.settings.get("MAGPIE_API_KEY"),
             })
@@ -357,15 +357,14 @@ class Analyzer:
 
     def _completion(self, system: str, payload: dict, *, thinking: bool | None = None,
                     max_tokens: int | None = None) -> dict:
-        if thinking is None:
-            thinking = self.settings.flag("LLM_THINKING_ENABLED", True)
         return self.send({
             "model": self.settings.get("LLM_MODEL_ANALYZE", "deepseek-v4.1-flash"),
             "messages": [{"role": "system", "content": system}, {
                 "role": "user", "content": json.dumps(payload, ensure_ascii=False),
             }],
-            "max_tokens": self.settings.integer("LLM_MAX_TOKENS", 12288) if max_tokens is None else max_tokens,
-            "thinking": {"type": "enabled" if thinking else "disabled"},
+            "max_tokens": self.settings.integer("LLM_MAX_TOKENS", 16384) if max_tokens is None else max_tokens,
+            "reasoning_effort": self.settings.llm_reasoning_effort(thinking),
+            "response_format": {"type": "json_object"},
         })
 
     def structured_completion(self, system: str, payload: dict, *, thinking: bool | None = None,

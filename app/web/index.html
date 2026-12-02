@@ -299,15 +299,24 @@
       <div class="reader-header" id="reader-header">
         <div class="reader-header-meta" id="reader-header-meta"></div>
         <div class="reader-header-actions">
+          <button id="reader-probe" type="button" class="bar-btn reader-probe-button" hidden>深挖此话题</button>
           <a id="reader-external-link" class="bar-btn reader-link" target="_blank" rel="noreferrer" hidden>查看原文 ↗</a>
           <button id="reader-close" type="button" class="bar-btn bar-done" autofocus>完成</button>
         </div>
       </div>
+      <p id="reader-probe-time" class="reader-probe-time" hidden></p>
+      <p id="reader-probe-status" class="reader-probe-status" role="status"></p>
       <div class="reader-scroll" id="reader-scroll">
         <article class="reader-article">
           <h2 id="reader-title" class="reader-title"></h2>
           <div id="reader-meta" class="reader-meta"></div>
+          <div id="reader-tabs" class="segmented reader-tabs" role="tablist" aria-label="详情视角" hidden>
+            <button id="reader-tab-analysis" type="button" role="tab" data-reader-tab="analysis" aria-selected="false" aria-controls="reader-body" tabindex="-1">多源研判</button>
+            <button id="reader-tab-timeline" type="button" role="tab" data-reader-tab="timeline" aria-selected="false" aria-controls="reader-body" tabindex="-1">专题时间线</button>
+            <button id="reader-tab-raw" type="button" role="tab" data-reader-tab="raw" aria-selected="true" aria-controls="reader-body">原始素材</button>
+          </div>
           <div id="reader-body" class="reader-body"></div>
+          <div id="reader-probe-panel" class="reader-probe-container" hidden></div>
           <div class="reader-footer">
             <button id="reader-footer-close" type="button" class="btn-tinted">收起全文</button>
           </div>

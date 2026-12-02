@@ -348,3 +348,22 @@ def test_analyze_batch_prepares_on_main_thread_and_keeps_group_order(magpie, ite
     result = Analyzer(config, Memory(), send=send).analyze_batch(groups, "测试兴趣宪法")
     assert completions == ["第二组", "第一组"]
     assert [analysis.title for analysis in result] == ["第一组", "第二组"]
+
+
+def test_llm_concurrency_allows_up_to_ten():
+    assert Settings(Path("."), {"LLM_ANALYZE_CONCURRENCY": "10"}).llm_concurrency("LLM_ANALYZE_CONCURRENCY") == 10
+    assert Settings(Path("."), {"LLM_ANALYZE_CONCURRENCY": "20"}).llm_concurrency("LLM_ANALYZE_CONCURRENCY") == 10
+    assert Settings(Path("."), {"LLM_ANALYZE_CONCURRENCY": "0"}).llm_concurrency("LLM_ANALYZE_CONCURRENCY") == 1
+
+
+def test_llm_reasoning_effort_and_timeout():
+    assert Settings(Path("."), {}).llm_reasoning_effort(None) == "high"
+    assert Settings(Path("."), {"LLM_THINKING_ENABLED": "false"}).llm_reasoning_effort(None) == "low"
+    assert Settings(Path("."), {"LLM_THINKING_ENABLED": "false"}).llm_reasoning_effort(True) == "high"
+    assert Settings(Path("."), {"LLM_REASONING_EFFORT": "max"}).llm_reasoning_effort(True) == "max"
+    assert Settings(Path("."), {"LLM_REASONING_EFFORT": "invalid"}).llm_reasoning_effort(True) == "high"
+    assert Settings(Path("."), {"LLM_REASONING_EFFORT": "max"}).llm_reasoning_effort(False) == "low"
+    assert Settings(Path("."), {}).llm_timeout("LLM_TIMEOUT_SECONDS", 180) == 180
+    assert Settings(Path("."), {"LLM_TIMEOUT_SECONDS": "5"}).llm_timeout("LLM_TIMEOUT_SECONDS", 180) == 15
+    assert Settings(Path("."), {"LLM_TIMEOUT_SECONDS": "900"}).llm_timeout("LLM_TIMEOUT_SECONDS", 180) == 600
+    assert Settings(Path("."), {"LLM_TIMEOUT_SECONDS": "bad"}).llm_timeout("LLM_TIMEOUT_SECONDS", 180) == 180

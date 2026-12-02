@@ -13,7 +13,7 @@ from .. import media_cache
 from ..config import Settings
 from ..db import Database
 from ..pipeline.image_reader import image_run_budget, read_item_images
-from ..pipeline.ingest import ingest_collected, previous_items
+from ..pipeline.ingest import ingest_collected
 from ..pipeline.sanitize import clean_lines, json_value, strip_media_player_noise, strip_source_prefix
 from ..schemas import CollectedItem
 
@@ -233,7 +233,13 @@ def collect_source(settings: Settings, db: Database, spec: dict, *,
         )
         entries.setdefault(item.message_id, (item, title, images))
 
-    previous = previous_items(db, source, channel_id, list(entries))
+    previous = {}
+    if entries:
+        marks = ",".join("?" for _ in entries)
+        previous = {row["message_id"]: row for row in db.rows(f"""
+            SELECT message_id,status,content,author,ocr_text,media_json,extra_json FROM raw_items
+            WHERE source=? AND channel_id=? AND message_id IN ({marks})
+            """, (source, channel_id, *entries))}
     items = []
     cache_ids: dict[str, None] = {}
     attempted_media: set[str] = set()
@@ -241,6 +247,11 @@ def collect_source(settings: Settings, db: Database, spec: dict, *,
         remaining_run_budget = image_run_budget(settings)
     for item, title, images in entries.values():
         old = previous.get(item.message_id, {})
+        # Housekeeping may have pruned this entry while an earlier entry was being enriched.
+        if old.get("status") == "pruned" or db.rows("""
+            SELECT 1 FROM raw_items WHERE source=? AND channel_id=? AND message_id=? AND status='pruned'
+            """, (source, channel_id, item.message_id)):
+            continue
         old_media = json_value(old.get("media_json"), [])
         registered = {image["url"]: image for image in old_media
                       if isinstance(image, dict) and isinstance(image.get("url"), str)}

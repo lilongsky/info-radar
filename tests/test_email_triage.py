@@ -66,7 +66,7 @@ def _install_magpie(monkeypatch, respond):
         if system["content"] == REPORT_SYSTEM:
             result = {"highlights": [], "by_source": []}
         else:
-            result = respond(system["content"], json.loads(user["content"]), request["thinking"]["type"])
+            result = respond(system["content"], json.loads(user["content"]), request["reasoning_effort"])
         content = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
         return {"finish_reason": "stop", "message": {"content": content}}
 

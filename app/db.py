@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
@@ -14,6 +15,20 @@ from .pipeline.sanitize import (clean_lines, json_value, merge_image_entries, me
                                 strip_media_player_noise, strip_source_prefix)
 from .schemas import (CHANNEL_TIER_SOURCES, OFFLINE_SYNC_CHANNEL_ID, OFFLINE_SYNC_LABELS, WECHAT_MP_ACTIVE_FEED_ID,
                       CollectedItem, IngestItem, SyncHeartbeat, is_offline_channel_watermark)
+
+_CANONICAL_EVENT_SOURCES = """
+    WITH RECURSIVE event_ids(source_id, event_id) AS (
+        SELECT value, value FROM json_each(?)
+        UNION
+        SELECT ids.source_id, e.merged_into
+        FROM event_ids ids JOIN events e ON e.memory_id = ids.event_id
+        WHERE e.status = 'merged' AND e.merged_into IS NOT NULL
+    ), canonical_sources AS (
+        SELECT ids.source_id, ids.event_id
+        FROM event_ids ids JOIN events e ON e.memory_id = ids.event_id
+        WHERE e.status = 'active'
+    )
+"""
 
 _RAW_FTS = (
     """CREATE VIRTUAL TABLE IF NOT EXISTS raw_items_fts USING fts5(
@@ -223,6 +238,24 @@ def stable_id(*fields: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, "info-radar:" + json.dumps(fields, ensure_ascii=False)))
 
 
+def _blacklist_key(source: str, channel_id: str) -> tuple[str, str]:
+    return source, channel_id.casefold() if source == "xiaohongshu" else channel_id
+
+
+class _BlacklistedChannels(set[tuple[str, str]]):
+    """Apply source-specific case rules to membership checks by ingest callers."""
+
+    @classmethod
+    def read(cls, db: sqlite3.Connection) -> _BlacklistedChannels:
+        return cls(_blacklist_key(row["source"], row["channel_id"])
+                   for row in db.execute("SELECT source, channel_id FROM channel_blacklist"))
+
+    def __contains__(self, key: object) -> bool:
+        if isinstance(key, tuple) and len(key) == 2 and isinstance(key[1], str):
+            key = _blacklist_key(*key)
+        return super().__contains__(key)
+
+
 def _item_source(item: dict) -> dict:
     keys = ("source", "channel_id", "channel_name", "author", "timestamp", "url")
     return {**{key: item.get(key) for key in keys}, "item_id": item["memory_id"]}
@@ -248,16 +281,23 @@ def event_sources(saved: object, items: list[dict]) -> list[dict]:
 
     legacy_fields = ("source", "channel_name", "timestamp", "url")
     remaining = {item["memory_id"]: _item_source(item) for item in items}
-    legacy = {}
-    for item_id, row in remaining.items():
-        legacy.setdefault(source_key(row, legacy_fields), item_id)
+    legacy: dict[tuple[str | None, ...], list[dict]] = {}
+    for row in remaining.values():
+        legacy.setdefault(source_key(row, legacy_fields), []).append(row)
     sources = []
     seen: set[str | tuple[str | None, ...]] = set()
     for source in json_value(saved, []):
         if not isinstance(source, dict):
             continue
         if not isinstance(item_id := source.get("item_id"), str) or not item_id:
-            item_id = legacy.get(source_key(source, legacy_fields))
+            saved_cid = source.get("channel_id")
+            item_id = None
+            for row in legacy.get(source_key(source, legacy_fields), ()):
+                raw_cid = row["channel_id"]
+                if saved_cid and raw_cid and saved_cid != raw_cid:
+                    continue
+                item_id = row["item_id"]
+                break
             source = {key: value for key, value in source.items() if key != "item_id"}
         key = item_id or source_key(source, (*legacy_fields, "channel_id", "author"))
         if key in seen:
@@ -269,13 +309,24 @@ def event_sources(saved: object, items: list[dict]) -> list[dict]:
 
 def source_channels(sources: Iterable[dict], *, use_channel_names: bool = True) -> dict[str, set[str]]:
     channels: dict[str, set[str]] = {}
+    identified_names: set[tuple[str, str]] = set()
+    legacy_names: set[tuple[str, str]] = set()
     for entry in sources:
         if not isinstance(entry, dict) or not isinstance(source := entry.get("source"), str) or not source:
             continue
+        identifiers = channels.setdefault(source, set())
         channel = entry.get("channel_id")
-        if use_channel_names and (not isinstance(channel, str) or not channel):
-            channel = entry.get("channel_name")
-        channels.setdefault(source, set()).add(channel if isinstance(channel, str) else "")
+        name = entry.get("channel_name") if use_channel_names else None
+        name = " ".join(unicodedata.normalize("NFKC", name).casefold().split()) if isinstance(name, str) else ""
+        if name:
+            if not isinstance(channel, str) or not channel:
+                legacy_names.add((source, name))
+                continue
+            identified_names.add((source, name))
+        identifiers.add(channel if isinstance(channel, str) else "")
+    # A name-only snapshot adds a channel only when no ID identifies that name on this source.
+    for source, name in legacy_names - identified_names:
+        channels[source].add(name)
     return channels
 
 
@@ -399,11 +450,12 @@ class Database:
             db.execute(sql, args)
 
     def ingest(self, items: list[tuple[IngestItem, str]]) -> list[str]:
+        if not items:
+            return []
         accepted = []
         stamp = now()
-        with self.connect() as db:
-            blocked = {(row["source"], row["channel_id"])
-                       for row in db.execute("SELECT source, channel_id FROM channel_blacklist")}
+        with self.transaction(), self.connect() as db:
+            blocked = _BlacklistedChannels.read(db)
             for item, ocr in items:
                 if (item.source, item.channel_id) in blocked:
                     continue
@@ -490,7 +542,8 @@ class Database:
                 if not db.in_transaction:
                     db.execute("BEGIN IMMEDIATE")
                 stored = db.execute("""
-                    SELECT ocr_text,media_json,extra_json FROM raw_items WHERE source=? AND channel_id=? AND message_id=?
+                    SELECT ocr_text,media_json,extra_json FROM raw_items
+                    WHERE source=? AND channel_id=? AND message_id=? AND status IS NOT 'pruned'
                     """, identity).fetchone()
                 if stored is None:
                     return
@@ -507,7 +560,8 @@ class Database:
             assignments = ",".join(f"{column}=?" for column in populated)
             changed = " OR ".join(f"{column} IS NOT ?" for column in populated)
             db.execute(f"""
-                UPDATE raw_items SET {assignments} WHERE source=? AND channel_id=? AND message_id=? AND ({changed})
+                UPDATE raw_items SET {assignments}
+                WHERE source=? AND channel_id=? AND message_id=? AND status IS NOT 'pruned' AND ({changed})
                 """, (*populated.values(), *identity, *populated.values()))
 
     def register_media(self, url: str, source: str, role: str = "inline", caption: str = "") -> str:
@@ -516,7 +570,8 @@ class Database:
             INSERT INTO media_assets(media_id,url,source,role,caption,created_at) VALUES (?,?,?,?,?,?)
             ON CONFLICT(media_id) DO UPDATE SET
                 role=CASE WHEN excluded.role='cover' THEN excluded.role ELSE media_assets.role END,
-                caption=coalesce(nullif(excluded.caption,''),media_assets.caption)
+                caption=coalesce(nullif(excluded.caption,''),media_assets.caption),
+                created_at=excluded.created_at
             """, (media_id, url, source, role, caption, now()))
         return media_id
 
@@ -603,14 +658,23 @@ class Database:
             """, (since, until, json.dumps(CHANNEL_TIER_SOURCES), OFFLINE_SYNC_CHANNEL_ID))
 
     def blacklisted_channels(self) -> set[tuple[str, str]]:
-        return {(row["source"], row["channel_id"])
-                for row in self.rows("SELECT source, channel_id FROM channel_blacklist")}
+        with self.connect() as db:
+            return _BlacklistedChannels.read(db)
 
     def list_blacklisted_channels(self) -> list[dict]:
         return self.rows(
             "SELECT source, channel_id, channel_name, reason, created_at "
             "FROM channel_blacklist ORDER BY created_at DESC, source, channel_name"
         )
+
+    @staticmethod
+    def _matching_blacklist_ids(db: sqlite3.Connection, source: str, channel_id: str) -> list[str]:
+        if source != "xiaohongshu":
+            return [channel_id]
+        key = channel_id.casefold()
+        return [row["channel_id"] for row in db.execute("""
+            SELECT channel_id FROM channel_blacklist WHERE source=? ORDER BY created_at DESC, channel_id
+            """, (source,)) if row["channel_id"].casefold() == key]
 
     def blacklist_channel(self, source: str, channel_id: str, channel_name: str = "", reason: str = "") -> dict:
         cleaned_id = channel_id.strip()
@@ -621,7 +685,10 @@ class Database:
         cleaned_name = channel_name.strip()
         cleaned_reason = reason.strip()
         stamp = now()
-        with self.connect() as db:
+        with self.transaction(), self.connect() as db:
+            matches = self._matching_blacklist_ids(db, source, cleaned_id)
+            if matches:
+                cleaned_id = matches[0]
             if not cleaned_name:
                 existing = db.execute(
                     "SELECT channel_name FROM channel_watermarks WHERE source=? AND channel_id=?",
@@ -648,10 +715,11 @@ class Database:
         cleaned_id = channel_id.strip()
         if not cleaned_id:
             return False
-        with self.connect() as db:
-            result = db.execute(
+        with self.transaction(), self.connect() as db:
+            matches = self._matching_blacklist_ids(db, source, cleaned_id)
+            result = db.executemany(
                 "DELETE FROM channel_blacklist WHERE source=? AND channel_id=?",
-                (source, cleaned_id),
+                ((source, match) for match in matches),
             )
             return bool(result.rowcount)
 
@@ -835,16 +903,20 @@ class Database:
             )
             db.execute(f"DELETE FROM event_entities WHERE event_id IN ({marks})", tuple(candidates))
 
-            merged_meta: dict = {}
             preferred = list(json_value(canonical["sources"], []))
+            absorbed_meta = []
             for absorbed_id in candidates:
                 row = absorbed_rows[absorbed_id]
                 preferred.extend(json_value(row["sources"], []))
                 extra_meta = json_value(row["meta_json"], {})
                 extra_meta.pop("consolidation", None)
-                merged_meta = deep_merge_meta(merged_meta, extra_meta)
-            merged_meta = deep_merge_meta(merged_meta, json_value(canonical["meta_json"], {}))
-            merged_meta = deep_merge_meta(merged_meta, meta_patch)
+                absorbed_meta.append(extra_meta)
+            merged_meta: dict = {}
+            for meta in (*absorbed_meta, json_value(canonical["meta_json"], {}), meta_patch):
+                if isinstance(meta, dict) and "story_link" in meta:
+                    # The topic ID, slug, and story context describe the same link.
+                    merged_meta.pop("story_link", None)
+                merged_meta = deep_merge_meta(merged_meta, meta)
 
             sources = self._active_event_sources(db, canonical_id, preferred, retain_snapshots=True)
             db.execute(
@@ -908,6 +980,8 @@ class Database:
         return grouped
 
     def get_event_detail(self, event_id: str, actor: str) -> dict | None:
+        from .pipeline.consolidate import extract_consolidation_blocks
+
         with self.connect() as db:
             if not db.in_transaction:
                 db.execute("BEGIN")
@@ -920,10 +994,72 @@ class Database:
                 return None
             event = dict(row)
             items = self._event_items(db, [event_id], full=True).get(event_id, [])
+            sources = event_sources(event["sources"], items)
+            profiles = self._event_source_profiles(db, sources)
         meta = json_value(event.get("meta_json"), {})
-        consolidation = json_value(meta.get("consolidation"), {})
-        perspectives = json_value(consolidation.get("perspectives"), [])
-        event.update(sources=event_sources(event["sources"], items), key_points=json_value(event["key_points"], []),
-                     meta=meta, perspectives=perspectives,
-                     items=items)
+        blocks = extract_consolidation_blocks(meta)
+        event.update(sources=sources, key_points=json_value(event["key_points"], []), meta=meta, items=items,
+                     perspectives=blocks["perspectives"], verification=blocks["verification"],
+                     comparison=blocks["comparison"], story_link=json_value(meta.get("story_link"), {}) or None,
+                     source_profiles=profiles)
         return event
+
+    @staticmethod
+    def _event_source_profiles(db: sqlite3.Connection, sources: list[dict]) -> list[dict]:
+        from .memory.source_profiles import default_ecosystem_profile
+
+        channels: dict[tuple[str, str], str] = {}
+        for entry in sources:
+            source, channel_id = entry.get("source"), entry.get("channel_id")
+            if not (isinstance(source, str) and source and isinstance(channel_id, str) and channel_id):
+                continue
+            name = entry.get("channel_name")
+            key = source, channel_id
+            channels[key] = channels.get(key) or (name if isinstance(name, str) else "")
+        if not channels:
+            return []
+
+        rows = db.execute("""
+            SELECT source,channel_id,channel_name,tags_json,spectrum_json,source_kind,notes
+            FROM source_profiles WHERE (source,channel_id) IN (
+                SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+            )
+            """, (json.dumps(list(channels)),))
+        saved = {(row["source"], row["channel_id"]): row for row in rows}
+        profiles = []
+        for (source, channel_id), name in channels.items():
+            row = saved.get((source, channel_id))
+            if row is None:
+                profiles.append({**default_ecosystem_profile(source, channel_id, name), "source_kind": "auto", "notes": ""})
+            else:
+                profiles.append({"source": source, "channel_id": channel_id, "channel_name": row["channel_name"] or name,
+                                 "role": json_value(row["spectrum_json"], {}).get("role", ""),
+                                 "tags": json_value(row["tags_json"], []), "source_kind": row["source_kind"],
+                                 "notes": row["notes"]})
+        return profiles
+
+    def resolve_event_ids(self, source_ids: Iterable[str]) -> dict[str, str]:
+        """Map cited IDs to their active events, following any merge chain."""
+        rows = self.rows(_CANONICAL_EVENT_SOURCES + "SELECT * FROM canonical_sources", (json.dumps(list(source_ids)),))
+        return {row["source_id"]: row["event_id"] for row in rows}
+
+    def get_topic_events(self, topic_id: str, *, slug: str | None = None, source_ids: Sequence[str] = (),
+                         limit: int = 30) -> list[dict]:
+        rows = self.rows(_CANONICAL_EVENT_SOURCES + """,
+            active_events AS (
+                SELECT memory_id,title,summary,score,created_at,sources,
+                    CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END AS meta
+                FROM events WHERE status='active'
+            )
+            SELECT * FROM active_events
+            WHERE coalesce(json_extract(meta, '$.email.category'), '') != 'A' AND (
+                json_extract(meta, '$.story_link.topic_id') = ?
+                OR (coalesce(json_extract(meta, '$.story_link.topic_id'), '') = ''
+                    AND json_extract(meta, '$.story_link.topic_slug') = ?)
+                OR memory_id IN (SELECT event_id FROM canonical_sources)
+            ) ORDER BY created_at DESC, memory_id LIMIT ?
+            """, (json.dumps(list(source_ids)), topic_id, slug or None, limit))
+        for row in rows:
+            meta = json_value(row.pop("meta"), {})
+            row.update(sources=json_value(row["sources"], []), story_link=json_value(meta.get("story_link"), {}) or None)
+        return rows

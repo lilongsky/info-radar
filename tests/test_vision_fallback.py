@@ -62,9 +62,10 @@ def _completion(text):
 def _image_request(request):
     assert str(request.url) == VISION_URL
     assert request.headers["authorization"] == "Bearer test-key"
-    assert request.extensions["timeout"]["read"] == 25
+    assert request.extensions["timeout"]["read"] == 60
     body = json.loads(request.content)
-    assert body["thinking"] == {"type": "disabled"} and body["max_tokens"] == 450
+    assert body["reasoning_effort"] == "low" and body["max_tokens"] == 2048
+    assert "thinking" not in body
     [message] = body["messages"]
     assert message["role"] == "user"
     prompt, image = message["content"]

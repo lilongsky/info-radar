@@ -16,6 +16,7 @@ from app.memory.retriever import MemoryHit, MemoryRetriever
 from app.pipeline.analyze import CHAT_GROUP_SYSTEM, REPORT_SYSTEM, SYSTEM, Analyzer
 from app.pipeline.chat_distill import (CHAT_MAP_SYSTEM, CHAT_REDUCE_SYSTEM, MP_SCREEN_SYSTEM, _map_topics,
                                        build_map_batches, map_chat_batches)
+from app.pipeline.consolidate import CONSOLIDATE_SYSTEM
 from app.pipeline.sanitize import llm_text
 from app.schemas import CollectedItem
 from app.vector_store import VectorStore
@@ -50,7 +51,7 @@ def _install_magpie(monkeypatch, respond):
         if system["content"] == REPORT_SYSTEM:
             result = {"highlights": [], "by_source": []}
         else:
-            result = respond(system["content"], json.loads(user["content"]), request["thinking"]["type"])
+            result = respond(system["content"], json.loads(user["content"]), request["reasoning_effort"])
         content = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
         return {"finish_reason": "stop", "message": {"content": content}}
 
@@ -258,7 +259,7 @@ def test_message_review_and_failed_batches_retry_by_id(online, db, moment, monke
     def respond(system, payload, thinking):
         if system == CHAT_MAP_SYSTEM:
             text = payload["chat"]
-            assert thinking == "disabled"
+            assert thinking == "low"
             seen.append(text)
             assert not any(word in text for word in ("过期内容", "未来内容", "屏蔽内容", "已归档内容"))
             if phase == 1:
@@ -439,6 +440,8 @@ def test_telegram_retains_sampled_path_without_full_distillation(settings, onlin
     seen = []
 
     def respond(system, payload, _thinking):
+        if system == CONSOLIDATE_SYSTEM:
+            return {"groups": []}
         assert system == SYSTEM
         seen.append(payload["items"])
         return _analysis("Telegram 报道")
@@ -523,7 +526,7 @@ def test_reduce_merges_cross_group_evidence_and_reads_only_high_score_images(onl
                 _topic("wechat_group", "不存在的群", "群友分享闲聊配图", 0.99, qq_ref, low_ref,
                        summary="群友分享了一张低价值图片。"),
             ]}
-        assert system == CHAT_REDUCE_SYSTEM and thinking == "enabled"
+        assert system == CHAT_REDUCE_SYSTEM and thinking == "high"
         assert seen == ["map", "vision"]
         assert "重视可复现实测" in payload["preferences"] and payload["scanned_channels"] == 3
         topics = {topic["title"]: topic for topic in payload["topics"]}
@@ -736,7 +739,7 @@ def test_mp_screen_sends_every_title_in_bounded_batches_then_marks_rejections(on
 
     def respond(system, payload, thinking):
         if system == MP_SCREEN_SYSTEM:
-            assert thinking == "disabled" and payload["limit"] == 3
+            assert thinking == "low" and payload["limit"] == 3
             batch = [line.split(" | ") for line in payload["articles"]]
             assert all(len(fields) == 4 and len(fields[3]) == 200 for fields in batch)
             screened.append([int(fields[2].rsplit(" ", 1)[1]) for fields in batch])

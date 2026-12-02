@@ -86,7 +86,10 @@ def test_analysis_splits_length_and_redacts(settings, db, item):
 
     analyzer = Analyzer(settings, MemoryRetriever(settings, db, MarkdownStore(settings.memory, db)), send)
     result = analyzer.analyze([row])
-    assert len(requests) == 3 and requests[0]["thinking"]["type"] == "enabled"
+    assert len(requests) == 3
+    assert requests[0]["reasoning_effort"] == "high"
+    assert requests[0]["response_format"] == {"type": "json_object"}
+    assert "thinking" not in requests[0]
     assert result.summary == "完成信息雷达部署。\n完成信息雷达部署。"
     assert "private" not in result.summary
 

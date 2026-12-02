@@ -2,19 +2,24 @@ from __future__ import annotations
 
 import fcntl
 import json
+import subprocess
 import sys
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from itertools import count
+from threading import get_ident
 from unittest.mock import Mock
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from app.db import stable_id
 from app.jobs import digest
-from app.memory import markdown_store, reflect
-from app.memory.markdown_store import INDEX_LIMIT, MarkdownStore
+from app.main import create_app
+from app.memory import markdown_store, reflect, topics
+from app.memory.entities import update_entities
+from app.memory.markdown_store import INDEX_LIMIT, MarkdownStore, split_topic_manual
 from app.memory.reflect import CONSTITUTION_PROMPT_LIMIT, LOCAL_ZONE, constitution, dream_preferences
 from app.memory.retriever import MemoryQuery, MemoryRetriever
 from app.pipeline.analyze import Analyzer
@@ -23,6 +28,7 @@ from app.vector_store import VectorStore
 
 MONDAY = datetime(2026, 11, 30, 20, tzinfo=LOCAL_ZONE)
 SUNDAY = MONDAY - timedelta(days=1)
+TOPIC_WIKI = "## 现状与定性\n\n固件已进入公测。\n\n## 关键时间线\n\n- 2026-11-29：开放公测。"
 
 
 @pytest.fixture
@@ -37,6 +43,34 @@ def notes(settings, db):
 
 def _utc(value):
     return value.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _topic_event(db, key, at, *, meta=None):
+    event_id = stable_id("event", key)
+    db.execute("INSERT INTO events(memory_id,title,summary,score,sources,created_at,meta_json) VALUES (?,?,?,?,?,?,?)",
+               (event_id, key, "固件公测进度。", 0.72, "[]", _utc(at), json.dumps(meta or {})))
+    return event_id
+
+
+def _topic_client(settings):
+    headers = {"Tailscale-User-Login": "owner@example.test", "X-Radar-Token": settings.get("PWA_ACCESS_TOKEN"),
+               "X-Radar-Request": "1"}
+    return TestClient(create_app(settings), base_url="https://radar.test", headers=headers)
+
+
+def _before_dream_write_lock(monkeypatch, notes, action):
+    flock, dream_thread = fcntl.flock, get_ident()
+    lock_path = str(notes.root / ".write.lock")
+    pending = True
+
+    def acquire(guard, mode):
+        nonlocal pending
+        if pending and get_ident() == dream_thread and mode == fcntl.LOCK_EX and getattr(guard, "name", None) == lock_path:
+            pending = False
+            action()
+        return flock(guard, mode)
+
+    monkeypatch.setattr(fcntl, "flock", acquire)
 
 
 def _vote(db, key, at, *, title=None, note="", vote=-1, status="active", sources=None):
@@ -113,6 +147,194 @@ def test_memory_index_orders_category_then_date_and_caps_raw_feedback(notes, db,
     assert notes.get(latest.memory_id).status == "archived"
     assert notes.get(feedback[0].memory_id) == feedback[0]
     assert db.rows("SELECT status FROM memory_notes WHERE memory_id=?", (latest.memory_id,)) == [{"status": "archived"}]
+
+
+def test_topic_dream_keeps_manual_note_saved_at_the_write_lock(online, db, notes, monkeypatch):
+    source = _topic_event(db, "beta", SUNDAY)
+    prior_wiki = "公测尚未开放。\n\n~~~md\n## 手动备注\nMarkdown 示例\n~~~"
+    first_manual = "## 手动备注\n\n关注公测。\n\n~~~sh\n# setup\n仅供自己参考。\n~~~\n"
+    topic = notes.write(stable_id("topic", "firmware"), "topics", "固件测试", "开放进度", prior_wiki + "\n\n" + first_manual,
+                        (source,), slug="firmware")
+    latest_manual = ("## 手动备注  \n\n  记录升级反馈。  \n\n```sh\n# setup\n## 测试\n```\n\n"
+                     "### 后续\n\n- 关注推送规模。  \n\n")
+    wiki = TOPIC_WIKI.replace("## 关键时间线\n\n", "## 关键时间线\n\n```md\n# setup\n```\n\n")
+    analyzer = Mock()
+    with _topic_client(online) as client:
+        path = f"/api/memory/notes/{topic.memory_id}"
+
+        def save_manual(manual):
+            response = client.put(path, json={"text": prior_wiki + "\n\n" + manual})
+            assert response.status_code == 200
+
+        def complete(_system, payload, **_kwargs):
+            assert payload["current_topic"]["body"] == prior_wiki
+            with (notes.root / ".write.lock").open("a") as probe:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            save_manual(first_manual)
+            return {"body": wiki + "\n\n## 手动备注\n\n```sh\n# setup\n模型附注\n```", "source_ids": [source]}
+
+        analyzer.structured_completion.side_effect = complete
+        _before_dream_write_lock(monkeypatch, notes, lambda: save_manual(latest_manual))
+        result = topics.dream_topics(online, db, notes, moment=MONDAY, analyzer=analyzer)
+
+    assert result["status"] == "dreamed"
+    [draft] = result["topic_notes"]
+    assert draft["body"] == wiki + "\n\n" + latest_manual
+    saved = notes.get(topic.memory_id)
+    assert notes.read_body(saved) == "\n" + draft["body"]
+    assert saved.source_ids == (source,)
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~~"])
+def test_consecutive_topic_dreams_close_wiki_fences_before_preserving_manual_remarks(online, db, notes, fence):
+    source = _topic_event(db, "unclosed-wiki-fence", SUNDAY)
+    slug = "unclosed-wiki-fence"
+    remark = "这里的备注只给自己看。"
+    manual = f"## 手动备注\n\n{remark}\n"
+    previous_wiki = "公测尚未开放。"
+    topic = notes.write(stable_id("topic", slug), "topics", "固件测试", "", previous_wiki + "\n\n" + manual,
+                        (source,), slug=slug)
+    analyzer = Mock()
+
+    for revision in ("第一次编译。", "第二次编译。"):
+        unclosed_wiki = f"{TOPIC_WIKI}\n\n{fence}md\n## 手动备注\n{revision}\n{fence[:-1]}"
+        analyzer.structured_completion.return_value = {"body": unclosed_wiki, "source_ids": [source]}
+
+        result = topics.dream_topics(online, db, notes, moment=MONDAY, analyzer=analyzer)
+
+        assert result["status"] == "dreamed"
+        [draft] = result["topic_notes"]
+        wiki = unclosed_wiki + "\n" + fence
+        assert draft["body"] == wiki + "\n\n" + manual
+        saved = notes.get(topic.memory_id)
+        assert notes.read_body(saved) == "\n" + draft["body"]
+        assert split_topic_manual(saved.text) == (wiki, remark)
+        assert analyzer.structured_completion.call_args.args[1]["current_topic"]["body"] == previous_wiki
+        previous_wiki = wiki
+
+
+@pytest.mark.parametrize("timeline", [
+    "```md\n## 关键时间线\n\n- 2026-11-29：开通示例。\n```",
+    "## 关键时间线\n\n~~~md\n- 2026-11-29：开通示例。\n~~~",
+])
+def test_topic_dream_rejects_timelines_with_only_fenced_entries(online, db, notes, timeline):
+    source = _topic_event(db, "fenced-timeline", SUNDAY)
+    topic = notes.write(stable_id("topic", "fenced-timeline"), "topics", "固件测试", "", "已有 Wiki", (source,))
+    analyzer = Mock()
+    analyzer.structured_completion.return_value = {
+        "body": "## 现状与定性\n\n固件已进入公测。\n\n" + timeline, "source_ids": [source],
+    }
+
+    result = topics.dream_topics(online, db, notes, moment=MONDAY, analyzer=analyzer)
+
+    assert result["status"] == "fallback" and result["topic_notes"] == []
+    assert notes.get(topic.memory_id) == topic
+
+
+def test_topic_dream_checks_pin_at_the_archive_write_lock(online, db, notes, monkeypatch):
+    stale = MONDAY - timedelta(days=30)
+    source = _topic_event(db, "old-beta", stale)
+    topic = notes.write(stable_id("topic", "old-firmware"), "topics", "旧固件", "已结束公测", "公测已经结束。",
+                        (source,), slug="old-firmware", extra_meta={"last_event_at": _utc(stale)})
+    analyzer = Mock()
+
+    def pin_topic():
+        pinned, meta = notes.set_topic_pinned(topic.memory_id, True)
+        assert pinned == topic and meta["pinned"] is True
+
+    _before_dream_write_lock(monkeypatch, notes, pin_topic)
+    result = topics.dream_topics(online, db, notes, moment=MONDAY, analyzer=analyzer)
+
+    assert result["status"] == "skipped" and result["archived_topic_ids"] == []
+    saved, meta = notes.get_entry(topic.memory_id)
+    assert saved == topic and meta["pinned"] is True
+    assert notes.indexed() == [saved]
+    assert db.rows("SELECT status FROM memory_notes WHERE memory_id=?", (topic.memory_id,)) == [{"status": "active"}]
+    analyzer.structured_completion.assert_not_called()
+
+
+def test_topic_dream_compiles_a_recent_canonical_event_from_merged_sources(online, db, notes):
+    stale = MONDAY - timedelta(days=30)
+    older = _topic_event(db, "prior-cited-event", stale)
+    first = _topic_event(db, "original-beta", SUNDAY)
+    middle = _topic_event(db, "absorbed-beta", SUNDAY)
+    canonical = _topic_event(db, "active-beta", SUNDAY)
+    db.execute("UPDATE events SET status='merged', merged_into=? WHERE memory_id=?", (middle, first))
+    db.execute("UPDATE events SET status='merged', merged_into=? WHERE memory_id=?", (canonical, middle))
+    topic = notes.write(stable_id("topic", "merged-firmware"), "topics", "固件测试", "开放进度", "已有历史",
+                        (older, first), slug="merged-firmware", extra_meta={"last_event_at": _utc(stale)})
+
+    def complete(_system, payload, **_kwargs):
+        assert payload["slug"] == "merged-firmware"
+        assert payload["current_topic"]["source_ids"] == [older, canonical]
+        assert [event["event_id"] for event in payload["events"]] == [canonical]
+        return {"body": TOPIC_WIKI, "source_ids": [canonical, first, middle, canonical]}
+
+    analyzer = Mock()
+    analyzer.structured_completion.side_effect = complete
+    result = topics.dream_topics(online, db, notes, moment=MONDAY, analyzer=analyzer)
+
+    assert result["status"] == "dreamed" and result["candidate_topics"] == 1 and result["archived_topic_ids"] == []
+    analyzer.structured_completion.assert_called_once()
+    saved, meta = notes.get_entry(topic.memory_id)
+    assert saved.text == TOPIC_WIKI and saved.source_ids == (older, canonical)
+    assert meta["source_ids"] == [older, canonical] and meta["event_count"] == 2
+    assert meta["last_event_at"] == _utc(SUNDAY)
+
+
+def test_topic_dream_only_uses_slug_for_legacy_story_links(online, db, notes):
+    slug = "firmware"
+    archived = notes.write(stable_id("topic", "old-firmware"), "topics", "旧固件", "", TOPIC_WIKI,
+                           status="archived", slug=slug)
+    active = notes.write(stable_id("topic", "new-firmware"), "topics", "新固件", "", TOPIC_WIKI, slug=slug)
+    archived_event = _topic_event(db, "旧公测", SUNDAY - timedelta(days=2), meta={"story_link": {
+        "topic_id": archived.memory_id, "topic_slug": slug,
+    }})
+    slug_only = _topic_event(db, "历史链接", SUNDAY - timedelta(days=1), meta={"story_link": {"topic_slug": slug}})
+    linked = _topic_event(db, "新公测", SUNDAY, meta={"story_link": {
+        "topic_id": active.memory_id, "topic_slug": "stale-slug",
+    }})
+    empty_id = _topic_event(db, "空 ID 链接", MONDAY, meta={"story_link": {"topic_id": "", "topic_slug": slug}})
+    for event_id in (archived_event, linked):
+        update_entities(db, ("固件", "厂商"), "固件公测进度。", event_id=event_id)
+    analyzer = Mock()
+    expected_ids = [slug_only, linked, empty_id]
+    analyzer.structured_completion.return_value = {"body": TOPIC_WIKI, "source_ids": expected_ids}
+
+    result = topics.dream_topics(online, db, notes, moment=MONDAY, analyzer=analyzer)
+
+    assert result["status"] == "dreamed" and result["candidate_topics"] == 1
+    analyzer.structured_completion.assert_called_once()
+    payload = analyzer.structured_completion.call_args.args[1]
+    assert payload["current_topic"]["title"] == active.title
+    assert [event["event_id"] for event in payload["events"]] == expected_ids
+    assert notes.get(active.memory_id).source_ids == tuple(expected_ids)
+    assert notes.get(archived.memory_id) == archived
+
+
+@pytest.mark.parametrize("canonical_age", [1, 30])
+def test_topic_dream_resolves_related_event_ids_through_merge_chains(online, db, notes, canonical_age):
+    original = _topic_event(db, "related-original", SUNDAY)
+    intermediate = _topic_event(db, "related-intermediate", SUNDAY)
+    canonical = _topic_event(db, "related-canonical", MONDAY - timedelta(days=canonical_age))
+    db.execute("UPDATE events SET status='merged', merged_into=? WHERE memory_id=?", (intermediate, original))
+    db.execute("UPDATE events SET status='merged', merged_into=? WHERE memory_id=?", (canonical, intermediate))
+    linked = _topic_event(db, "latest-linked-event", MONDAY)
+    topic = notes.write(stable_id("topic", "related-firmware"), "topics", "固件测试", "", "已有 Wiki", slug="related-firmware")
+    db.execute("UPDATE events SET meta_json=? WHERE memory_id=?", (json.dumps({"story_link": {
+        "topic_id": topic.memory_id, "related_event_ids": [original, intermediate, original, "unknown"],
+    }}), linked))
+    analyzer = Mock()
+
+    def complete(_system, payload, **_kwargs):
+        assert [event["event_id"] for event in payload["events"]] == [canonical, linked]
+        return {"body": TOPIC_WIKI, "source_ids": [canonical, linked, original]}
+
+    analyzer.structured_completion.side_effect = complete
+    result = topics.dream_topics(online, db, notes, moment=MONDAY, analyzer=analyzer)
+
+    assert result["status"] == "dreamed"
+    assert notes.get(topic.memory_id).source_ids == (canonical, linked)
 
 
 def test_dream_updates_preferences_and_preserves_handwritten_constitution(online, db, notes):
@@ -244,8 +466,37 @@ def test_cli_skips_busy_dream_without_initializing_database(online, monkeypatch,
     assert json.loads(capsys.readouterr().out) == {
         "status": "skipped", "reason": "busy", "dry_run": False, "active_feedback_count": 0,
         "preference_notes": [], "constitution_summary": "", "archived_preference_ids": [],
+        "topics": {"status": "skipped", "reason": "busy", "dry_run": False},
     }
     send.assert_not_called()
+    assert not (online.data / "radar.db").exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS coordinates flock with the backup record lock")
+def test_cli_skips_when_backup_holds_a_posix_record_lock(online, monkeypatch, capsys):
+    online.data.mkdir(parents=True)
+    backup_lock = online.data / ".backup.lock"
+    program = """
+import fcntl
+import sys
+
+with open(sys.argv[1], "a") as lock:
+    fcntl.lockf(lock, fcntl.LOCK_EX)
+    print("locked", flush=True)
+    sys.stdin.read()
+"""
+    monkeypatch.setattr(reflect.Settings, "load", classmethod(lambda _cls: online))
+    monkeypatch.setattr(sys, "argv", ["reflect", "--dream", "--force"])
+    with subprocess.Popen([sys.executable, "-c", program, str(backup_lock)], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as backup:
+        try:
+            assert backup.stdout.readline().strip() == "locked"
+            reflect.main()
+        finally:
+            backup.communicate(timeout=5)
+
+    result = json.loads(capsys.readouterr().out)
+    assert result["reason"] == result["topics"]["reason"] == "busy"
     assert not (online.data / "radar.db").exists()
 
 
@@ -436,9 +687,59 @@ def test_cli_force_preview_without_an_existing_database(online, monkeypatch, cap
     preview = json.loads(capsys.readouterr().out)
     assert preview["status"] == "dreamed" and preview["dry_run"] is True
     assert len(preview["preference_notes"]) == 3
+    assert preview["topics"]["status"] == "skipped" and preview["topics"]["dry_run"] is True
     send.assert_called_once()
     index.assert_not_called()
     assert not config.data.exists()
+
+
+@pytest.mark.parametrize("failure", [None, RuntimeError("topic compilation failed")])
+def test_cli_runs_topics_after_preferences_under_the_same_locks(online, monkeypatch, capsys, caplog, failure):
+    topic_result = {"status": "dreamed", "topic_notes": []}
+
+    def compile_topics(settings, db, notes, *, moment, force, dry_run):
+        assert settings is online and notes.db is db
+        assert moment.tzinfo is not None and force and not dry_run
+        assert notes.get(stable_id("preference", "health-clickbait")).status == "active"
+        for name in (".dream.lock", ".digest.lock", ".backup.lock"):
+            with (settings.data / name).open("a") as probe, pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if failure:
+            raise failure
+        return topic_result
+
+    compile_topics = Mock(side_effect=compile_topics)
+    monkeypatch.setattr(topics, "dream_topics", compile_topics)
+    monkeypatch.setattr(reflect.Settings, "load", classmethod(lambda _cls: online))
+    monkeypatch.setattr(Analyzer, "_send", Mock(return_value=_choice(_output())))
+    monkeypatch.setattr(sys, "argv", ["reflect", "--dream", "--force"])
+
+    reflect.main()
+
+    compile_topics.assert_called_once()
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "dreamed" and len(result["preference_notes"]) == 3
+    assert result["topics"] == (topic_result if failure is None else {"status": "error", "dry_run": False})
+    assert ("Topic Dreaming failed" in caplog.text) == (failure is not None)
+
+
+def test_cli_topics_only_previews_topics_without_running_preferences(online, monkeypatch, capsys):
+    topic_result = {"status": "dreamed", "dry_run": True, "topic_notes": []}
+    compile_topics = Mock(return_value=topic_result)
+    send = Mock()
+    monkeypatch.setattr(topics, "dream_topics", compile_topics)
+    monkeypatch.setattr(reflect.Settings, "load", classmethod(lambda _cls: online))
+    monkeypatch.setattr(Analyzer, "_send", send)
+    monkeypatch.setattr(sys, "argv", ["reflect", "--dream", "--topics-only", "--force", "--dry-run"])
+
+    reflect.main()
+
+    assert json.loads(capsys.readouterr().out) == {"status": "dreamed", "dry_run": True, "topics": topic_result}
+    compile_topics.assert_called_once()
+    assert compile_topics.call_args.kwargs["force"] is True
+    assert compile_topics.call_args.kwargs["dry_run"] is True
+    send.assert_not_called()
+    assert not online.data.exists()
 
 
 def test_dream_payload_includes_sample_span_and_conservative_negative_guidance(online, db, monkeypatch):

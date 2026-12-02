@@ -45,14 +45,14 @@ def describe_image_vision(settings: Settings, data: bytes, mime_type: str = "ima
         image_url = f"data:{mime_type};base64,{base64.b64encode(data).decode('ascii')}"
         body = {
             "model": settings.get("LLM_MODEL_VISION", "deepseek-v4.1-flash"),
-            "thinking": {"type": "disabled"},
-            "max_tokens": 450,
+            "reasoning_effort": settings.llm_reasoning_effort(False),
+            "max_tokens": max(256, settings.integer("LLM_VISION_MAX_TOKENS", 2048)),
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": VISION_PROMPT if prompt is None else prompt},
                 {"type": "image_url", "image_url": {"url": image_url}},
             ]}],
         }
-        with settings.http(url, timeout=25) as client:
+        with settings.http(url, timeout=settings.llm_timeout("LLM_VISION_TIMEOUT_SECONDS", 60)) as client:
             response = client.post(url, json=body, headers={"Authorization": f"Bearer {key}"})
             response.raise_for_status()
             text = response.json()["choices"][0]["message"]["content"]

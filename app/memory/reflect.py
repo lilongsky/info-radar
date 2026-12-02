@@ -5,8 +5,8 @@ import fcntl
 import json
 import logging
 import re
-from collections.abc import Callable
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
@@ -205,27 +205,40 @@ def _dream_output(output: dict, valid_ids: set[str], summary_budget: int) -> tup
     return preferences, bullets
 
 
+def _dream_moment(moment: datetime | None) -> datetime:
+    moment = moment or datetime.now(LOCAL_ZONE)
+    return moment if moment.tzinfo else moment.replace(tzinfo=LOCAL_ZONE)
+
+
+@contextmanager
+def _dream_locks(settings: Settings) -> Iterator[bool]:
+    settings.data.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as held:
+        try:
+            for name in (".dream.lock", ".digest.lock", ".backup.lock"):
+                lock = held.enter_context((settings.data / name).open("a"))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
+def _busy_preferences() -> dict:
+    return {"status": "skipped", "reason": "busy", "dry_run": False, "active_feedback_count": 0,
+            "preference_notes": [], "constitution_summary": "", "archived_preference_ids": []}
+
+
 def dream_preferences(settings: Settings, db: Database, notes: MarkdownStore, *,
                       moment: datetime | None = None, analyzer: Analyzer | None = None,
                       force: bool = False, dry_run: bool = False) -> dict:
     """Synthesize curation preferences on the Dreaming schedule or preview the same run."""
-    moment = moment or datetime.now(LOCAL_ZONE)
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=LOCAL_ZONE)
+    moment = _dream_moment(moment)
     if dry_run:
         return _dream_preferences(settings, db, notes, moment, analyzer, force=force, dry_run=True)
-
-    settings.data.mkdir(parents=True, exist_ok=True)
-    with (settings.data / ".dream.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            for name in (".digest.lock", ".backup.lock"):
-                with (settings.data / name).open("a") as probe:
-                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.flock(probe, fcntl.LOCK_UN)
-        except BlockingIOError:
-            return {"status": "skipped", "reason": "busy", "dry_run": False, "active_feedback_count": 0,
-                    "preference_notes": [], "constitution_summary": "", "archived_preference_ids": []}
+    with _dream_locks(settings) as acquired:
+        if not acquired:
+            return _busy_preferences()
         db.initialize()
         return _dream_preferences(settings, db, notes, moment, analyzer, force=force, dry_run=False)
 
@@ -338,6 +351,34 @@ def _dream_preferences(settings: Settings, db: Database, notes: MarkdownStore, m
     return result
 
 
+def _dream_topics(settings: Settings, db: Database, notes: MarkdownStore, moment: datetime, *,
+                  force: bool, dry_run: bool) -> dict:
+    try:
+        from .topics import dream_topics
+
+        return dream_topics(settings, db, notes, moment=moment, force=force, dry_run=dry_run)
+    except Exception as error:
+        log.warning("Topic Dreaming failed (%s)", type(error).__name__)
+        return {"status": "error", "dry_run": dry_run}
+
+
+def run_dream(settings: Settings, db: Database, notes: MarkdownStore, *, moment: datetime | None = None,
+              force: bool = False, dry_run: bool = False, topics_only: bool = False) -> dict:
+    """Run preference and topic Dreaming while sharing the scheduled job locks."""
+    moment = _dream_moment(moment)
+    with (nullcontext(True) if dry_run else _dream_locks(settings)) as acquired:
+        if not acquired:
+            topic_result = {"status": "skipped", "reason": "busy", "dry_run": False}
+            return {**(topic_result if topics_only else _busy_preferences()), "topics": topic_result}
+        if not dry_run:
+            db.initialize()
+        preferences = None if topics_only else _dream_preferences(settings, db, notes, moment, None,
+                                                                   force=force, dry_run=dry_run)
+        topic_result = _dream_topics(settings, db, notes, moment, force=force, dry_run=dry_run)
+    result = preferences if preferences is not None else {"status": topic_result["status"], "dry_run": dry_run}
+    return {**result, "topics": topic_result}
+
+
 def weekly_reflection(settings: Settings, db: Database, notes: MarkdownStore, moment: datetime) -> bool:
     if moment.weekday() != 6:
         return False
@@ -376,16 +417,19 @@ def weekly_reflection(settings: Settings, db: Database, notes: MarkdownStore, mo
 
 
 def main() -> None:
-    cli = argparse.ArgumentParser(description="Distill feedback into digest curation preferences")
+    cli = argparse.ArgumentParser(description="Compile digest curation preferences and topic Wikis")
     cli.add_argument("--dream", action="store_true", required=True)
     cli.add_argument("--dry-run", action="store_true", help="Preview the result without saving it")
     cli.add_argument("--force", action="store_true", help="Run outside the scheduled cadence")
+    cli.add_argument("--topics-only", action="store_true", help="Compile topic Wikis only")
     args = cli.parse_args()
     settings = Settings.load()
     db = Database(settings.data / "radar.db")
     notes = MarkdownStore(settings.memory, db)
-    result = dream_preferences(settings, db, notes, force=args.force, dry_run=args.dry_run)
-    if not args.dry_run and result.get("status") == "dreamed" and settings.flag("MEMORY_VECTOR_ENABLED", True):
+    result = run_dream(settings, db, notes, force=args.force, dry_run=args.dry_run, topics_only=args.topics_only)
+    topics = result["topics"]
+    changed = result["status"] == "dreamed" or topics.get("topic_notes") or topics.get("archived_topic_ids")
+    if not args.dry_run and changed and settings.flag("MEMORY_VECTOR_ENABLED", True):
         try:
             VectorStore(settings).index_changed_memory(db, notes)
         except Exception as error:

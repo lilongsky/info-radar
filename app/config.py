@@ -53,7 +53,22 @@ class Settings:
             workers = self.integer(name, 4) if override is None else override
         except ValueError:
             workers = 4
-        return max(1, min(8, workers))
+        return max(1, min(10, workers))
+
+    def llm_reasoning_effort(self, thinking: bool | None = None) -> str:
+        if thinking is None:
+            thinking = self.flag("LLM_THINKING_ENABLED", True)
+        if not thinking:
+            return "low"
+        effort = self.get("LLM_REASONING_EFFORT", "high").strip().lower()
+        return effort if effort in {"low", "high", "max"} else "high"
+
+    def llm_timeout(self, name: str, default: int) -> int:
+        try:
+            seconds = self.integer(name, default)
+        except ValueError:
+            seconds = default
+        return max(15, min(600, seconds))
 
     def csv(self, name: str, default: str = "") -> tuple[str, ...]:
         return tuple(entry.strip() for entry in self.get(name, default).split(",") if entry.strip())

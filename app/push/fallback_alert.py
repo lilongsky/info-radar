@@ -9,14 +9,18 @@ from .webpush import notify
 
 def overdue_sources(db: Database) -> list[dict]:
     moment = datetime.now(timezone.utc)
-    rows = db.rows("""
-        SELECT w.* FROM channel_watermarks w
-        WHERE NOT EXISTS (
-            SELECT 1 FROM channel_blacklist b
-            WHERE b.source = w.source AND b.channel_id = w.channel_id
-        )
-        ORDER BY w.source, w.channel_id
-        """)
+    with db.connect() as conn:
+        conn.create_function("casefold", 1, str.casefold, deterministic=True)
+        rows = [dict(row) for row in conn.execute("""
+            SELECT w.* FROM channel_watermarks w
+            WHERE NOT EXISTS (
+                SELECT 1 FROM channel_blacklist b
+                WHERE b.source = w.source
+                    AND (b.channel_id = w.channel_id
+                         OR (w.source = 'xiaohongshu' AND casefold(b.channel_id) = casefold(w.channel_id)))
+            )
+            ORDER BY w.source, w.channel_id
+            """)]
     for row in rows:
         hours = row["expected_interval_hours"]
         last = parse_utc(row["last_success"])

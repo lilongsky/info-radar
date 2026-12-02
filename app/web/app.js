@@ -272,6 +272,15 @@ function syncReportTierBadge(badge, event) {
   badge.dataset.tier = high ? "high" : event.normal_breakout ? "breakout" : "normal";
 }
 
+function syncProbeBadge(badge, event) {
+  if (!badge) return;
+  const verified = event.probe_counts?.web > 0;
+  badge.hidden = !event.has_probe;
+  badge.textContent = badge.hidden ? "" : verified ? "已联网核实" : "已主动深挖";
+  badge.dataset.verified = String(verified);
+  badge.title = event.probe_summary || "";
+}
+
 function renderMeta(entry, video) {
   const bar = element("div", null, "event-meta");
   const badgeSource = entry.highlighted ? "manual" : entry.source;
@@ -279,6 +288,21 @@ function renderMeta(entry, video) {
   const badge = element("span", badgeText, "source-badge");
   if (badgeSource) badge.dataset.source = badgeSource;
   bar.append(badge, renderSourceCoverage(entry, badgeSource));
+  if (entry.story_link?.topic_title) {
+    const topic = element("span", `专题 · ${entry.story_link.topic_title}`, "topic-badge");
+    topic.title = entry.story_link.topic_title;
+    bar.append(topic);
+  }
+  if (entry.conflict_count > 0) {
+    bar.append(element("span", `${entry.conflict_count} 处分歧`, "conflict-badge"));
+  } else if (entry.has_comparison) {
+    bar.append(element("span", "多方视角", "comparison-badge"));
+  }
+  if (entry.memory_id || entry.has_probe) {
+    const probeBadge = element("span", null, "probe-badge");
+    syncProbeBadge(probeBadge, entry);
+    bar.append(probeBadge);
+  }
   if (entry.channel_tier) {
     const tierBadge = element("span", null, "channel-tier-badge report-tier-badge");
     syncReportTierBadge(tierBadge, entry);
@@ -539,22 +563,64 @@ const readerDialog = $("#reader-dialog");
 const readerTitle = $("#reader-title");
 const readerMeta = $("#reader-meta");
 const readerHeaderMeta = $("#reader-header-meta");
+const readerTabs = $("#reader-tabs");
+const readerTabButtons = [...readerTabs.querySelectorAll("[data-reader-tab]")];
 const readerBody = $("#reader-body");
 const readerExternalLink = $("#reader-external-link");
 const readerScroll = $("#reader-scroll");
 const readerHeader = $("#reader-header");
+const readerProbeButton = $("#reader-probe");
+const readerProbeTime = $("#reader-probe-time");
+const readerProbeStatus = $("#reader-probe-status");
+const readerProbePanel = $("#reader-probe-panel");
 const eventDetailCache = new Map();
+const topicDetailCache = new Map();
+const eventDetailVersions = new Map();
+const topicDetailVersions = new Map();
+let detailCacheEpoch = 0;
+let detailVersion = 0;
+const eventProbeRequests = new Map();
+const topicPinRequests = new Map();
+const topicDateFormat = new Intl.DateTimeFormat("zh-CN", {year: "numeric", month: "long", day: "numeric"});
 let readerTrigger;
-let activeReaderId;
-let readerSequence = 0;
 let readerRequest;
+let readerTopicRequest;
+let readerEntry;
 
-async function fetchEventDetail(id, signal) {
-  const cached = eventDetailCache.get(id);
+function clearDetailCaches() {
+  detailCacheEpoch += 1;
+  eventDetailCache.clear();
+  topicDetailCache.clear();
+  eventDetailVersions.clear();
+  topicDetailVersions.clear();
+}
+
+function invalidateDetail(cache, versions, key) {
+  cache.delete(key);
+  versions.set(key, ++detailVersion);
+}
+
+async function fetchReaderDetail(path, key, signal, cache, versions) {
+  if (signal.aborted) return;
+  const cached = cache.get(key);
   if (cached) return cached;
-  const detail = await api("/api/events/" + encodeURIComponent(id), "GET", undefined, signal);
-  eventDetailCache.set(id, detail);
-  return detail;
+  const epoch = detailCacheEpoch;
+  const version = ++detailVersion;
+  versions.set(key, version);
+  const isCurrent = () => !signal.aborted && epoch === detailCacheEpoch && versions.get(key) === version;
+  try {
+    const detail = await api(path, "GET", undefined, signal);
+    // 专题可能按 slug 查询，但编辑器按 memory_id 保存。回包拿到 ID 后也要检查它的版本。
+    if (!isCurrent() || (versions.get(detail.memory_id) || 0) > version) return;
+    cache.set(key, detail);
+    return detail;
+  } catch (error) {
+    if (isCurrent()) throw error;
+  }
+}
+
+function fetchEventDetail(id, signal) {
+  return fetchReaderDetail(`/api/events/${encodeURIComponent(id)}`, id, signal, eventDetailCache, eventDetailVersions);
 }
 
 function splitParagraphs(text) {
@@ -725,13 +791,592 @@ function renderEventDetail(detail, eventTitle) {
   return content;
 }
 
-async function openReader(event, trigger) {
-  const token = ++readerSequence;
-  readerRequest?.abort();
+const readerList = value => Array.isArray(value) ? value : [];
+
+function readerSourceBadge(source) {
+  const badge = element("span", sourceLabel(source), "source-badge");
+  badge.dataset.source = source;
+  return badge;
+}
+
+function analysisGroup(title, sections) {
+  const section = element("section", null, "analysis-group");
+  section.append(element("h3", title));
+  for (const [heading, content] of sections) {
+    if (content.childElementCount) section.append(heading ? detailSection(heading, content) : content);
+  }
+  return section.childElementCount > 1 ? section : null;
+}
+
+function renderVerification(verification) {
+  const consensus = textList(readerList(verification.consensus).filter(text => typeof text === "string"), "analysis-list");
+  const singles = element("ul", null, "analysis-list");
+  for (const entry of readerList(verification.single_source)) {
+    if (!entry?.claim) continue;
+    const row = element("li", entry.claim);
+    if (entry.source) row.append(element("span", entry.source, "analysis-tag single-source-tag"));
+    singles.append(row);
+  }
+
+  const conflicts = element("div", null, "analysis-cards");
+  for (const conflict of readerList(verification.conflicts)) {
+    if (!conflict?.point) continue;
+    const card = element("div", null, "analysis-card conflict-card");
+    card.append(element("h5", conflict.point));
+    const positions = element("ul", null, "conflict-positions");
+    positions.setAttribute("role", "list");
+    for (const position of readerList(conflict.positions)) {
+      if (!position?.source || !position.stance) continue;
+      const row = element("li");
+      row.append(element("span", position.source, "analysis-tag"), element("p", position.stance));
+      positions.append(row);
+    }
+    if (positions.childElementCount) card.append(positions);
+    conflicts.append(card);
+  }
+  return analysisGroup("事实交叉核验", [["多源共识", consensus], ["单源待核实", singles], ["信源分歧", conflicts]]);
+}
+
+function renderComparison(comparison) {
+  const stances = element("div", null, "analysis-cards");
+  for (const stance of readerList(comparison.stances)) {
+    if (!stance?.label || !stance.summary) continue;
+    const card = element("div", null, "analysis-card");
+    const sources = element("div", null, "analysis-meta");
+    for (const source of readerList(stance.sources)) {
+      if (source) sources.append(element("span", source, "analysis-tag"));
+    }
+    card.append(element("h5", stance.label), element("p", stance.summary));
+    if (sources.childElementCount) card.append(sources);
+    stances.append(card);
+  }
+  const platforms = element("div", null, "analysis-cards");
+  for (const view of readerList(comparison.platform_diffs)) {
+    if (!view?.platform || !view.focus) continue;
+    const card = element("div", null, "analysis-card");
+    const header = element("div", null, "analysis-meta");
+    header.append(element("h5", sourceLabel(view.platform)));
+    if (view.tone) header.append(element("span", view.tone, "analysis-tag tone-tag"));
+    card.append(header, element("p", view.focus));
+    platforms.append(card);
+  }
+  return analysisGroup("各方表述对比", [["观点阵营", stances], ["平台温差", platforms]]);
+}
+
+function renderPerspectives(detail) {
+  const cards = element("div", null, "analysis-cards");
+  const profiles = readerList(detail.source_profiles);
+  const sources = readerList(detail.sources);
+  for (const view of readerList(detail.perspectives)) {
+    if (!view) continue;
+    const card = element("article", null, "analysis-card");
+    const header = element("div", null, "analysis-meta");
+    const channelId = view.channel_id || sources.find(source => source?.source === view.source
+      && view.channel_name && source.channel_name === view.channel_name)?.channel_id;
+    const profile = profiles.find(profile => profile.source === view.source && (channelId
+      ? profile.channel_id === channelId
+      : view.channel_name && profile.channel_name === view.channel_name));
+    if (view.source) header.append(readerSourceBadge(view.source));
+    if (view.channel_name) header.append(element("span", view.channel_name));
+    if (profile?.role) header.append(element("span", profile.role, "analysis-tag role-tag"));
+    if (header.childElementCount) card.append(header);
+    if (view.title) card.append(element("h4", view.title));
+    if (view.summary) card.append(element("p", view.summary));
+    const points = textList(readerList(view.key_points).filter(text => typeof text === "string"), "key-points");
+    if (points.childElementCount) card.append(points);
+    const link = externalLink("原文 ↗", view.url, "original-link");
+    if (link) card.append(link);
+    if (card.childElementCount) cards.append(card);
+  }
+  return analysisGroup("各来源视角快照", [[null, cards]]);
+}
+
+const probeFindingLabels = new Map([
+  ["local_chat", "群聊打捞"], ["local_archive", "存量档案"],
+  ["web_brave", "Brave 检索"], ["web_tavily", "Tavily 核验"],
+]);
+const probeProviderLabels = new Map([["brave", "Brave"], ["tavily", "Tavily"]]);
+
+function safeHref(url) {
+  if (!isHttpUrl(url)) return null;
+  try {
+    return new URL(url).href;
+  } catch {
+    return null;
+  }
+}
+
+function probeLink(text, url, className) {
+  const link = externalLink(text, safeHref(url), className);
+  if (link) link.rel = "noopener noreferrer";
+  return link;
+}
+
+function renderProbePanel(probe) {
+  if (!probe) return null;
+  const panel = element("section", null, "probe-panel");
+  const header = element("header", null, "probe-header");
+  const meta = element("div", null, "probe-meta");
+  meta.append(element("span", probe.trigger === "auto" ? "自动深挖" : "手动深挖", "analysis-tag probe-trigger"));
+  const stamp = formatTimeStamp(probe.probed_at);
+  if (stamp) {
+    const time = element("time", stamp);
+    time.dateTime = probe.probed_at;
+    meta.append(time);
+  }
+  header.append(element("h3", "主动深挖补充"), meta);
+  panel.append(header);
+  if (probe.summary) panel.append(element("p", probe.summary, "probe-summary"));
+
+  const findings = element("ul", null, "probe-list");
+  for (const finding of readerList(probe.findings)) {
+    if (!finding?.claim) continue;
+    const row = element("li", null, "probe-card");
+    const labels = element("div", null, "probe-meta");
+    const kind = probeFindingLabels.get(finding.kind);
+    if (kind) labels.append(element("span", kind, "analysis-tag"));
+    const source = finding.source && sourceLabel(finding.source);
+    const link = probeLink(`${source || "查看来源"} ↗`, finding.url, "probe-finding-link");
+    if (link) labels.append(link);
+    else if (source) labels.append(element("span", source));
+    if (labels.childElementCount) row.append(labels);
+    row.append(element("p", finding.claim));
+    findings.append(row);
+  }
+
+  const highlights = element("ul", null, "probe-list");
+  for (const chat of readerList(probe.chat_highlights)) {
+    if (!chat?.snippet) continue;
+    const row = element("li", null, "probe-card");
+    const channel = element("div", null, "probe-meta");
+    if (chat.channel_name) channel.append(element("strong", chat.channel_name));
+    if (chat.channel_tier === "high") {
+      const tier = element("span", "★", "analysis-tag probe-high-tier");
+      tier.setAttribute("role", "img");
+      tier.setAttribute("aria-label", "高价值群");
+      channel.append(tier);
+    }
+    if (chat.source) channel.append(element("span", chatChannelLabels.get(chat.source) || sourceLabel(chat.source)));
+    if (channel.childElementCount) row.append(channel);
+    row.append(element("p", chat.snippet));
+    highlights.append(row);
+  }
+
+  const sources = element("ul", null, "probe-list");
+  for (const source of readerList(probe.web_sources)) {
+    const link = probeLink(null, source?.url, "probe-card probe-web-link");
+    if (!link) continue;
+    const title = typeof source.title === "string" ? source.title.trim() : "";
+    const labels = element("span", null, "probe-meta");
+    const provider = probeProviderLabels.get(source.provider);
+    if (provider) labels.append(element("span", provider, "analysis-tag"));
+    labels.append(element("span", title || new URL(link.href).hostname || link.href, "probe-web-title"));
+    link.append(labels);
+    if (source.snippet) link.append(element("span", source.snippet));
+    const row = element("li");
+    row.append(link);
+    sources.append(row);
+  }
+
+  for (const [title, list] of [["补充发现", findings], ["群聊摘录", highlights], ["网页来源", sources]]) {
+    if (!list.childElementCount) continue;
+    list.setAttribute("role", "list");
+    panel.append(detailSection(title, list));
+  }
+  return panel;
+}
+
+function renderReaderAnalysis(detail, probe) {
+  const content = document.createDocumentFragment();
+  for (const section of [detail.verification && renderVerification(detail.verification),
+    detail.comparison && renderComparison(detail.comparison), renderPerspectives(detail), renderProbePanel(probe)]) {
+    if (section) content.append(section);
+  }
+  if (!content.childElementCount) content.append(element("p", "暂无多源研判。", "detail-status"));
+  return content;
+}
+
+const storyTopicKey = story => story?.topic_id || story?.topic_slug;
+
+async function fetchTopicDetail(key, signal) {
+  const pending = topicPinRequests.get(key);
+  if (pending) await pending.catch(() => {});
+  return fetchReaderDetail(`/api/topics/${encodeURIComponent(key)}`, key, signal, topicDetailCache, topicDetailVersions);
+}
+
+function invalidateTopicDetail(id) {
+  invalidateDetail(topicDetailCache, topicDetailVersions, id);
+  for (const [key, topic] of topicDetailCache) {
+    if (topic.memory_id === id) invalidateDetail(topicDetailCache, topicDetailVersions, key);
+  }
+}
+
+function renderTopicHeader(topic, topicKey) {
+  const header = element("header", null, "topic-header");
+  header.append(element("h3", topic.title));
+  if (topic.description) header.append(element("p", topic.description));
+  const actions = element("div", null, "topic-actions");
+  const pin = createButton("重点追踪", "btn-gray topic-pin");
+  pin.prepend(icon("star"));
+  pin.setAttribute("aria-pressed", String(Boolean(topic.pinned)));
+  const pinStatus = element("p", null, "topic-pin-status");
+  pinStatus.setAttribute("role", "status");
+  pin.addEventListener("click", async () => {
+    const topicId = topic.memory_id || topicKey;
+    if (topicPinRequests.has(topicId)) return;
+    const keys = new Set([topicId, topicKey, topic.slug].filter(Boolean));
+    pin.setAttribute("aria-disabled", "true");
+    pinStatus.textContent = "";
+    const request = api(`/api/topics/${encodeURIComponent(topicId)}/pin`, "PUT", {pinned: !topic.pinned});
+    for (const key of keys) {
+      invalidateDetail(topicDetailCache, topicDetailVersions, key);
+      topicPinRequests.set(key, request);
+    }
+    try {
+      const result = await request;
+      topic.pinned = result.pinned;
+      pin.setAttribute("aria-pressed", String(topic.pinned));
+    } catch (error) {
+      pinStatus.textContent = error.message;
+    } finally {
+      for (const key of keys) topicPinRequests.delete(key);
+      pin.removeAttribute("aria-disabled");
+    }
+  });
+
+  const edit = createButton("在记忆中编辑", "btn-tinted");
+  edit.addEventListener("click", () => {
+    readerDialog.close();
+    const note = {memory_id: topic.memory_id, type: "topics", title: topic.title, description: topic.description};
+    show("memory", {note}).catch(error => status(error.message));
+  });
+  actions.append(pin, edit);
+  header.append(actions, pinStatus);
+  return header;
+}
+
+function renderTopicTimeline(topic, story, eventId) {
+  const content = document.createDocumentFragment();
+  content.append(renderTopicHeader(topic, storyTopicKey(story)));
+  const current = element("dl", null, "topic-current");
+  for (const [label, text] of [["前情提要", story.prev_context], ["今日增量", story.delta], ["风向变化", story.shift]]) {
+    if (typeof text !== "string" || !text.trim()) continue;
+    const row = element("div");
+    row.append(element("dt", label), element("dd", text));
+    current.append(row);
+  }
+  if (current.childElementCount) content.append(current);
+
+  const timeline = element("ol", null, "topic-timeline");
+  timeline.setAttribute("role", "list");
+  for (const episode of readerList(topic.events)) {
+    if (!episode?.memory_id) continue;
+    const row = element("li", null, "topic-episode");
+    const date = new Date(episode.created_at || NaN);
+    if (!Number.isNaN(date.getTime())) {
+      const stamp = element("time", topicDateFormat.format(date));
+      stamp.dateTime = episode.created_at;
+      row.append(stamp);
+    }
+    const heading = element("h4");
+    if (episode.memory_id === eventId) {
+      row.setAttribute("aria-current", "true");
+      heading.append(element("span", episode.title), element("span", "当前", "analysis-tag"));
+    } else {
+      const open = createButton(episode.title, "topic-episode-title");
+      open.addEventListener("click", () => openReader(reportEvent({...episode, timestamp: episode.created_at}), open));
+      heading.append(open);
+    }
+    row.append(heading);
+    const storyLink = episode.story_link;
+    const episodeTopicKey = storyTopicKey(storyLink);
+    const sameTopic = episodeTopicKey && (episodeTopicKey === topic.memory_id || episodeTopicKey === topic.slug);
+    const summary = (sameTopic && storyLink.delta) || episode.summary;
+    if (summary) row.append(element("p", summary));
+    const sources = element("div", null, "analysis-meta");
+    const platforms = new Set(readerList(episode.sources).map(source => source?.source).filter(Boolean));
+    for (const source of platforms) sources.append(readerSourceBadge(source));
+    if (sources.childElementCount) row.append(sources);
+    timeline.append(row);
+  }
+  content.append(timeline.childElementCount ? timeline : element("p", "暂无关联事件。", "detail-status"));
+
+  const prose = renderProse(topic.text);
+  if (prose) {
+    const wiki = element("details", null, "topic-wiki");
+    wiki.append(element("summary", "专题 Wiki"), prose);
+    content.append(wiki);
+  }
+  return content;
+}
+
+function refreshReaderStory(entry) {
+  if (entry.reports === latestReports) return;
+  entry.reports = latestReports;
+  for (const report of latestReports) {
+    const current = report.content?.events?.find(event => event.memory_id === entry.event.memory_id);
+    if (!current) continue;
+    const {story_link} = current;
+    entry.event = {...entry.event, story_link};
+    entry.detail = {...entry.detail, story_link};
+    readerMeta.replaceChildren(renderMeta(entry.event, entry.event.video_meta));
+    break;
+  }
+}
+
+function hideReaderTimeline() {
+  const timelineTab = $("#reader-tab-timeline");
+  const moveFocus = document.activeElement === timelineTab;
+  timelineTab.hidden = true;
+  selectReaderTab("raw");
+  if ($("#reader-tab-analysis").hidden) resetReaderTabs();
+  if (moveFocus) {
+    const fallback = readerTabs.hidden ? $("#reader-close") : $("#reader-tab-raw");
+    fallback.focus({preventScroll: true});
+  }
+}
+
+async function loadReaderTimeline(entry) {
   const request = new AbortController();
-  readerRequest = request;
-  readerTrigger = trigger;
-  activeReaderId = event.memory_id;
+  readerTopicRequest = request;
+  const isCurrent = () => !request.signal.aborted && readerTopicRequest === request && readerDialog.open;
+  const loading = element("p", "正在加载专题时间线…", "detail-status");
+  loading.setAttribute("role", "status");
+  readerBody.replaceChildren(loading);
+  try {
+    while (isCurrent()) {
+      // 日报在请求发出时清缓存，等新数据生效后再确定专题关联。
+      if (pendingReportReload) {
+        await pendingReportReload.promise;
+        continue;
+      }
+      refreshReaderStory(entry);
+      const story = entry.detail.story_link;
+      const key = storyTopicKey(story);
+      if (!key) {
+        hideReaderTimeline();
+        return;
+      }
+      const epoch = detailCacheEpoch;
+      await fetchTopicDetail(key, request.signal);
+      if (!isCurrent()) return;
+      // 在绘制前检查缓存，等待期间失效时重新读取。
+      const topic = epoch === detailCacheEpoch && topicDetailCache.get(key);
+      if (!topic) continue;
+      readerBody.replaceChildren(renderTopicTimeline(topic, story, entry.event.memory_id));
+      return;
+    }
+  } catch (error) {
+    if (!isCurrent()) return;
+    loading.textContent = error.status === 404 ? "暂时找不到这个专题。" : error.message;
+    const retry = createButton("重试", "btn-tinted reader-retry");
+    retry.addEventListener("click", () => {
+      loadReaderTimeline(entry);
+      readerBody.focus({preventScroll: true});
+    });
+    readerBody.replaceChildren(loading, retry);
+  } finally {
+    if (readerTopicRequest === request) readerTopicRequest = undefined;
+  }
+}
+
+function resetReaderTabs() {
+  readerTopicRequest?.abort();
+  readerTopicRequest = undefined;
+  readerTabs.hidden = true;
+  for (const attribute of ["role", "aria-labelledby", "tabindex"]) readerBody.removeAttribute(attribute);
+}
+
+function selectReaderTab(tab) {
+  const selected = readerTabButtons.find(button => button.dataset.readerTab === tab && !button.hidden);
+  if (!readerEntry?.detail || !selected) return;
+  readerTopicRequest?.abort();
+  readerTopicRequest = undefined;
+  for (const button of readerTabButtons) {
+    button.setAttribute("aria-selected", String(button === selected));
+    button.tabIndex = button === selected ? 0 : -1;
+  }
+  const {event, detail} = readerEntry;
+  readerBody.setAttribute("aria-labelledby", selected.id);
+  if (tab === "analysis") readerBody.replaceChildren(renderReaderAnalysis(detail, detail.probe ?? event.probe));
+  else if (tab === "timeline") loadReaderTimeline(readerEntry);
+  else readerBody.replaceChildren(renderEventDetail(detail, event.title));
+}
+
+function hasReaderAnalysis(event, detail, probe) {
+  if (!detail) return false;
+  if (detail.verification || detail.comparison || detail.perspectives?.length > 1) return true;
+  return Boolean(probe) && [detail, event].some(entry => {
+    const summary = getSourceSummary(entry);
+    return summary?.channel_count > 1 || summary?.platform_count > 1;
+  });
+}
+
+function reportProbeFields(probe) {
+  return {has_probe: Boolean(probe), probe_counts: probe?.counts ?? {}, probe_summary: probe?.summary ?? ""};
+}
+
+function renderReaderEntry(entry, previousStory) {
+  const {event, detail} = entry;
+  if (detail?.probe === null) event.probe = null;
+  const probe = detail?.probe ?? event.probe;
+  if (probe || probe === null) {
+    Object.assign(event, reportProbeFields(probe));
+    syncProbeBadge(readerMeta.querySelector(".probe-badge"), event);
+  }
+  syncReaderProbeButton();
+
+  const hasAnalysis = hasReaderAnalysis(event, detail, probe);
+  const panel = hasAnalysis ? null : renderProbePanel(probe);
+  readerProbePanel.replaceChildren(...(panel ? [panel] : []));
+  readerProbePanel.hidden = !panel;
+  if (!detail) return;
+
+  const hasTimeline = Boolean(storyTopicKey(detail.story_link));
+  if (!hasAnalysis && !hasTimeline) {
+    resetReaderTabs();
+    readerBody.replaceChildren(renderEventDetail(detail, event.title));
+    return;
+  }
+
+  const selected = readerTabs.hidden ? null : readerTabButtons.find(button => button.getAttribute("aria-selected") === "true");
+  for (const button of readerTabButtons) {
+    const tab = button.dataset.readerTab;
+    button.hidden = (tab === "analysis" && !hasAnalysis) || (tab === "timeline" && !hasTimeline);
+  }
+  readerBody.setAttribute("role", "tabpanel");
+  readerBody.tabIndex = 0;
+  readerTabs.hidden = false;
+  if (selected && !selected.hidden) {
+    const tab = selected.dataset.readerTab;
+    if (tab !== "timeline" || storyTopicKey(previousStory) !== storyTopicKey(detail.story_link)) selectReaderTab(tab);
+  } else {
+    selectReaderTab(hasAnalysis ? "analysis" : "timeline");
+  }
+}
+
+function canProbeReader(entry) {
+  if (!entry?.event.memory_id || entry.event.has_full_content === false) return false;
+  const {event, detail} = entry;
+  return Object.hasOwn(event, "has_probe") || Object.hasOwn(event, "probe")
+    || (detail != null && Object.hasOwn(detail, "probe"));
+}
+
+function syncReaderProbeButton() {
+  const eventId = readerEntry?.event.memory_id;
+  const pending = eventProbeRequests.has(eventId);
+  const probe = readerEntry?.detail?.probe ?? readerEntry?.event?.probe;
+  const hasProbe = Boolean(probe || readerEntry?.event?.has_probe);
+  readerProbeButton.hidden = !canProbeReader(readerEntry);
+  readerProbeButton.disabled = pending;
+  readerProbeButton.textContent = pending ? "正在深挖…" : (hasProbe ? "重新深挖" : "深挖此话题");
+  if (pending) readerProbeButton.setAttribute("aria-busy", "true");
+  else readerProbeButton.removeAttribute("aria-busy");
+  const stamp = eventId ? formatTimeStamp(probe?.probed_at) : "";
+  if (stamp) {
+    const rel = formatFeedTime(probe.probed_at);
+    readerProbeTime.textContent = rel && rel !== stamp ? `上次深挖：${stamp}（${rel}）` : `上次深挖：${stamp}`;
+    readerProbeTime.hidden = false;
+  } else {
+    readerProbeTime.textContent = "";
+    readerProbeTime.hidden = true;
+  }
+}
+
+async function submitReaderProbe() {
+  const event = readerEntry?.event;
+  const eventId = event?.memory_id;
+  if (!readerDialog.open || !canProbeReader(readerEntry) || eventProbeRequests.has(eventId)) return;
+  const request = new AbortController();
+  const isCurrent = () => readerDialog.open && readerEntry?.event.memory_id === eventId;
+  eventProbeRequests.set(eventId, request);
+  readerProbeStatus.textContent = "";
+  syncReaderProbeButton();
+  try {
+    const startEpoch = detailCacheEpoch;
+    const startVersion = eventDetailVersions.get(eventId) || 0;
+    const payload = await api(`/api/events/${encodeURIComponent(eventId)}/probe`, "POST", undefined, request.signal);
+    if (request.signal.aborted) return;
+    if (payload?.ok !== true) throw new Error("Invalid probe response");
+
+    const {probe} = payload;
+    const sameEpoch = detailCacheEpoch === startEpoch;
+    const detailIsCurrent = sameEpoch
+      && (eventDetailVersions.get(eventId) || 0) === startVersion;
+    const stale = payload.stale || !probe;
+    const cacheable = detailIsCurrent && !stale;
+    const detail = payload.detail ?? (cacheable ? eventDetailCache.get(eventId) : undefined);
+    // 使深挖完成前发起的详情请求失效，防止旧回包覆盖深挖结果。
+    invalidateDetail(eventDetailCache, eventDetailVersions, eventId);
+
+    const currentProbe = probe === undefined ? detail?.probe : probe;
+    const fields = {...reportProbeFields(currentProbe), probe: currentProbe || null};
+    if (sameEpoch && currentProbe !== undefined) updateReportProbe(eventId, fields);
+
+    const useResponse = stale ? sameEpoch && Boolean(detail) : detailIsCurrent;
+    if (!useResponse) {
+      if (isCurrent()) loadReaderDetail(readerEntry);
+      return;
+    }
+
+    const nextProbe = fields.probe;
+    const updatedDetail = detail && {...detail, probe: nextProbe};
+    if (cacheable) {
+      if (updatedDetail) eventDetailCache.set(eventId, updatedDetail);
+      Object.assign(event, fields);
+    }
+    if (!isCurrent()) return;
+
+    const entry = readerEntry;
+    const previousDetail = entry.detail;
+    entry.event.probe = nextProbe;
+    if (updatedDetail) {
+      readerRequest?.abort();
+      entry.detail = updatedDetail;
+    } else if (previousDetail) {
+      entry.detail = {...previousDetail, probe: nextProbe};
+    }
+    renderReaderEntry(entry, previousDetail?.story_link);
+    if (!detailIsCurrent) loadReaderDetail(entry);
+  } catch {
+    if (!request.signal.aborted && isCurrent()) readerProbeStatus.textContent = "深挖失败，请稍后重试。";
+  } finally {
+    if (eventProbeRequests.get(eventId) === request) {
+      eventProbeRequests.delete(eventId);
+      if (isCurrent()) syncReaderProbeButton();
+    }
+  }
+}
+
+readerProbeButton.addEventListener("click", submitReaderProbe);
+
+for (const button of readerTabButtons) {
+  button.addEventListener("click", () => {
+    if (button.getAttribute("aria-selected") !== "true") selectReaderTab(button.dataset.readerTab);
+  });
+}
+readerTabs.addEventListener("keydown", event => {
+  const visible = readerTabButtons.filter(button => !button.hidden);
+  const index = visible.indexOf(event.target);
+  if (index === -1) return;
+  let next;
+  if (event.key === "ArrowLeft") next = (index + visible.length - 1) % visible.length;
+  else if (event.key === "ArrowRight") next = (index + 1) % visible.length;
+  else if (event.key === "Home") next = 0;
+  else if (event.key === "End") next = visible.length - 1;
+  else return;
+  event.preventDefault();
+  visible[next].focus();
+  if (next !== index) selectReaderTab(visible[next].dataset.readerTab);
+});
+
+async function openReader(event, trigger) {
+  resetReaderTabs();
+  const entry = {event, reports: latestReports};
+  readerEntry = entry;
+  readerProbeStatus.textContent = "";
+  syncReaderProbeButton();
+  if (!readerDialog.open || !readerDialog.contains(trigger)) readerTrigger = trigger;
   readerTitle.textContent = event.title || "详情";
   const badge = element("span", event.source_label || sourceLabel(event.source), "source-badge");
   if (event.source) badge.dataset.source = event.source;
@@ -741,7 +1386,7 @@ async function openReader(event, trigger) {
 
   const primary = isHttpUrl(event.primary_url)
     ? event.primary_url
-    : (event.sources || []).find(s => isHttpUrl(s.url))?.url;
+    : (event.sources || []).find(s => isHttpUrl(s?.url))?.url;
   if (isHttpUrl(primary)) {
     readerExternalLink.href = primary;
     readerExternalLink.textContent = event.video_meta ? "去 B 站 ↗" : "原文 ↗";
@@ -756,19 +1401,37 @@ async function openReader(event, trigger) {
   readerBody.replaceChildren(loading);
   readerDialog.style.transform = "";
   if (!readerDialog.open) readerDialog.showModal();
+  else $("#reader-close").focus({preventScroll: true});
   readerScroll.scrollTop = 0;
   readerHeader.classList.remove("is-scrolled");
+  renderReaderEntry(entry);
+  return loadReaderDetail(entry);
+}
 
+async function loadReaderDetail(entry) {
+  readerRequest?.abort();
+  const request = new AbortController();
+  readerRequest = request;
+  const isCurrent = () => !request.signal.aborted && readerEntry === entry && readerDialog.open;
+  const {event} = entry;
   try {
-    const detail = await fetchEventDetail(event.memory_id, request.signal);
-    if (request.signal.aborted || token !== readerSequence || !readerDialog.open) return;
-    readerBody.replaceChildren(renderEventDetail(detail, event.title));
+    let detail;
+    do {
+      await fetchEventDetail(event.memory_id, request.signal);
+      if (!isCurrent()) return;
+      detail = eventDetailCache.get(event.memory_id);
+    } while (!detail);
+    const previousStory = entry.detail?.story_link;
+    entry.detail = detail;
+    renderReaderEntry(entry, previousStory);
   } catch (error) {
-    if (request.signal.aborted || token !== readerSequence || !readerDialog.open) return;
-    loading.textContent = error.status === 404 ? "这条信息的全文暂不可用。" : error.message;
+    if (!isCurrent()) return;
+    const message = element("p", error.status === 404 ? "这条信息的全文暂不可用。" : error.message, "detail-status");
+    message.setAttribute("role", "status");
     const retry = createButton("重试", "btn-tinted");
-    retry.addEventListener("click", () => openReader(event, trigger));
-    readerBody.replaceChildren(loading, retry);
+    retry.addEventListener("click", () => openReader(event, readerTrigger));
+    resetReaderTabs();
+    readerBody.replaceChildren(message, retry);
   } finally {
     if (readerRequest === request) readerRequest = undefined;
   }
@@ -786,7 +1449,9 @@ readerDialog.addEventListener("close", () => {
   if (readerDialog.open) return;
   readerRequest?.abort();
   readerRequest = undefined;
-  activeReaderId = undefined;
+  resetReaderTabs();
+  readerEntry = undefined;
+  syncReaderProbeButton();
   readerDialog.classList.remove("is-dragging");
   readerDialog.style.transform = "";
   const target = readerTrigger?.isConnected
@@ -1041,6 +1706,7 @@ function renderEventFooter(event, video) {
     feedbackQueues.set(id, request.catch(() => {}));
     try {
       await request;
+      invalidateDetail(eventDetailCache, eventDetailVersions, id);
       if (!noNewer()) return; // 已有更新的提交：以它为准，不改状态、不提示
       event.vote = voteValue;
       event.note = submittedNote;
@@ -1140,6 +1806,10 @@ function renderEvent(event, images, mediaOptions) {
     copy.append(element("p", `推荐依据：${event.discovery_reason}`, "discovery-reason"));
   }
   if (event.summary) copy.append(element("p", event.summary, "event-summary"));
+  if (event.story_link?.delta) {
+    const {delta, shift} = event.story_link;
+    copy.append(element("p", `今日增量：${delta}${shift ? ` · 风向：${shift}` : ""}`, "story-delta-callout"));
+  }
   const points = textList(event.key_points, "key-points");
   if (points.childElementCount) copy.append(points);
   if (media) preview.append(media);
@@ -1174,6 +1844,27 @@ function renderEvent(event, images, mediaOptions) {
 /* Reports View */
 let latestReports = [];
 let activeReportIndex = 0;
+const renderedReportEvents = new WeakMap();
+
+function applyReportProbe(reports, eventId, fields) {
+  for (const report of reports) {
+    for (const event of report.content?.events || []) {
+      if (event.memory_id !== eventId) continue;
+      Object.assign(event, fields);
+      if (!fields.probe) delete event.meta?.probe;
+      const rendered = renderedReportEvents.get(event);
+      if (rendered) Object.assign(rendered, fields);
+    }
+  }
+}
+
+function updateReportProbe(eventId, fields) {
+  applyReportProbe(latestReports, eventId, fields);
+  pendingReportReload?.probeUpdates.set(eventId, fields);
+  for (const card of $("#reports").querySelectorAll("[data-report-event-id]")) {
+    if (card.dataset.reportEventId === String(eventId)) syncProbeBadge(card.querySelector(".probe-badge"), fields);
+  }
+}
 
 // 群聊分级改动后，同步所有已加载日报里引用该群的条目，并就地更新当前渲染的卡片。
 function updateReportChannelTier(updated) {
@@ -1312,6 +2003,7 @@ function renderActiveReport(focusTarget) {
   const events = content.events || [];
   for (const rawEvent of events) {
     const event = reportEvent(rawEvent);
+    renderedReportEvents.set(rawEvent, event);
     const bucket = event.highlighted ? "manual" : event.source;
     const bucketLabel = event.highlighted ? sourceLabel("manual") : event.source_label;
     if (!groups.has(bucket)) groups.set(bucket, {source: bucket, label: bucketLabel, events: []});
@@ -1497,7 +2189,7 @@ function renderActiveReport(focusTarget) {
         eagerCards += 1;
       }
       const card = renderEvent(event, images, mediaOptions);
-      if (event.chat_channels?.length) card.dataset.reportEventId = event.memory_id;
+      if (event.memory_id) card.dataset.reportEventId = event.memory_id;
       return card;
     });
 
@@ -1546,19 +2238,38 @@ function renderActiveReport(focusTarget) {
 
 let reportsRequestVersion = 0; // clearReports 也会递增，用于丢弃进行中的成功结果
 let reportsCallSeq = 0; // 只在发起新的日报请求时递增，用于判断失败是否已被更新的请求取代
+let pendingReportReload;
+
+function finishReportReload() {
+  pendingReportReload?.finish();
+  pendingReportReload = undefined;
+}
+
 async function reports() {
   const version = ++reportsRequestVersion;
   const call = ++reportsCallSeq;
-  let data;
+  clearDetailCaches();
+  // 并发刷新共用完成信号，由最新请求释放等待的阅读器。
+  if (!pendingReportReload) {
+    let finish;
+    const promise = new Promise(resolve => { finish = resolve; });
+    pendingReportReload = {promise, finish};
+  }
+  const probeUpdates = new Map();
+  pendingReportReload.probeUpdates = probeUpdates;
   try {
-    data = await api("/api/reports/latest");
+    const data = await api("/api/reports/latest");
+    if (version !== reportsRequestVersion) return false;
+    // 保留刷新日报期间完成的手动深挖。
+    for (const [eventId, fields] of probeUpdates) applyReportProbe(data, eventId, fields);
+    latestReports = data;
   } catch (error) {
     // 已有更新的日报请求时，较早的失败不再生效；登录失效等其他情况照常抛出。
     if (call !== reportsCallSeq) return false;
     throw error;
+  } finally {
+    if (version === reportsRequestVersion) finishReportReload();
   }
-  if (version !== reportsRequestVersion) return false;
-  latestReports = data;
   renderActiveReport();
   // 日报成功渲染后，之前的加载失败提示已不再成立。
   if ($("#status .status-text")?.textContent?.startsWith("日报加载失败")) status("");
@@ -1567,7 +2278,12 @@ async function reports() {
 
 function clearReports() {
   reportsRequestVersion += 1;
-  eventDetailCache.clear();
+  finishReportReload();
+  readerRequest?.abort();
+  readerTopicRequest?.abort();
+  for (const request of eventProbeRequests.values()) request.abort();
+  eventProbeRequests.clear();
+  clearDetailCaches();
   feedbackState.clear();
   latestReports = [];
   activeReportIndex = 0;
@@ -1582,7 +2298,6 @@ reloadButton.addEventListener("click", async () => {
   if (reloadButton.getAttribute("aria-busy") === "true") return;
   reloadButton.setAttribute("aria-busy", "true");
   try {
-    eventDetailCache.clear();
     // 被后续请求取代时结果并未生效，不显示成功提示。
     if (await reports()) notify("日报已是最新");
   } catch (error) {
@@ -1595,7 +2310,7 @@ reloadButton.addEventListener("click", async () => {
 /* Memory View (Notes-style list + editor)
  *
  * 每份文档（宪法 / 每条笔记）各自保存状态，编辑器只是其中一份的视图：
- *   confirmed  已确认的服务端正文（null 表示尚未读到，此时禁止打开，避免用空白覆盖原文）
+ *   confirmed  已确认的可编辑正文（专题只包含手动备注，null 表示尚未读到）
  *   revision   每次提交写入、写入完成都会递增；读取结果只在发起后 revision 未变且无进行中的保存时才采用
  *   pending    最近一次已提交、尚未确认的保存 {text, seq}；草稿判断以它为基准
  *   draft      保存失败时若该文档不在编辑器中，保留失败的正文，直到重试成功或用户主动放弃
@@ -1626,9 +2341,18 @@ const notesSearchInput = $("#notes-search");
 const notesToggleMore = $("#notes-toggle-more");
 const noteForm = $("#note-form");
 const noteText = $("#note-text");
+const noteTextLabel = noteText.labels[0];
 const noteSave = $("#note-save");
 const noteDirty = $("#note-dirty");
 const constitutionRow = $("#constitution-row");
+const noteWiki = element("details", null, "topic-wiki");
+const noteWikiBody = element("pre");
+noteWiki.hidden = true;
+noteWiki.style.alignSelf = "stretch";
+noteWikiBody.tabIndex = 0;
+Object.assign(noteWikiBody.style, {margin: "0", maxHeight: "30vh", overflow: "auto", whiteSpace: "pre-wrap"});
+noteWiki.append(element("summary", "专题 Wiki"), noteWikiBody);
+noteForm.querySelector(".editor-head").append(noteWiki);
 
 const docKey = target => (target.kind === "constitution" ? "constitution" : `note:${target.id}`);
 
@@ -1637,6 +2361,30 @@ const docKey = target => (target.kind === "constitution" ? "constitution" : `not
 const PY_WHITESPACE = "\t\n\x0b\x0c\r\x1c-\x1f \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000";
 const PY_STRIP = new RegExp(`^[${PY_WHITESPACE}]+|[${PY_WHITESPACE}]+$`, "g");
 const pyStrip = text => text.replace(PY_STRIP, ""); // 与 Python str.strip() 相同；JS trim() 还会去掉 BOM
+
+function splitTopicNote(text) {
+  const wiki = [];
+  const manual = [];
+  let section = wiki;
+  let fence = "";
+  for (const line of text.split(/\r\n?|\n/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker?.[1][0] === fence[0] && marker[1].length >= fence.length && /^[ \t]*$/.test(marker[2])) fence = "";
+    } else if (marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
+      fence = marker[1];
+    } else if (/^ {0,3}#{1,2}(?:[ \t]|$)/.test(line)) {
+      if (/^ {0,3}##[ \t]+手动备注(?:[ \t]+#+)?[ \t]*$/.test(line)) {
+        if (manual.length) manual.push("");
+        section = manual;
+        continue;
+      }
+      section = wiki;
+    }
+    section.push(line);
+  }
+  return {wikiText: pyStrip(wiki.join("\n")), manualNote: pyStrip(manual.join("\n"))};
+}
 
 function sameText(target, a, b) {
   if (a == null || b == null) return a === b;
@@ -1647,7 +2395,7 @@ function docState(target) {
   const key = docKey(target);
   if (!docs.has(key)) {
     docs.set(key, {
-      target, confirmed: null, revision: 0, readSeq: 0, appliedRead: 0, appliedMeta: 0,
+      target, confirmed: null, wikiText: null, revision: 0, readSeq: 0, appliedRead: 0, appliedMeta: 0,
       pending: null, draft: null, failed: false,
       meta: target.kind === "constitution" ? constitutionMeta : null,
     });
@@ -1769,14 +2517,25 @@ function stashEditorDraft() {
 
 function renderEditorHeader() {
   if (!editorTarget) return;
-  const meta = docState(editorTarget).meta || {};
+  const {meta, wikiText} = docState(editorTarget);
+  const {title, type, description} = meta ?? {};
   const badge = $("#note-type-badge");
-  badge.textContent = memoryTypeLabels.get(meta.type) || (meta.type === "constitution" ? "兴趣宪法" : meta.type) || "";
-  badge.dataset.tone = meta.type || "";
+  badge.textContent = memoryTypeLabels.get(type) || (type === "constitution" ? "兴趣宪法" : type) || "";
+  badge.dataset.tone = type || "";
   badge.hidden = !badge.textContent;
-  $("#note-title").textContent = meta.title || "";
-  $("#note-desc").textContent = meta.description || "";
-  $("#note-desc").hidden = !meta.description;
+  $("#note-title").textContent = title || "";
+  $("#note-desc").textContent = description || "";
+  $("#note-desc").hidden = !description;
+  const manualOnly = wikiText !== null;
+  noteTextLabel.textContent = manualOnly ? "手动备注" : "记忆正文";
+  noteText.placeholder = editorTarget.kind === "constitution"
+    ? "描述你关注与排除的主题、评分偏好与破茧方向…"
+    : manualOnly ? "填写手动备注…" : "";
+}
+
+function renderEditorWiki(wikiText) {
+  noteWikiBody.textContent = wikiText ?? "";
+  noteWiki.hidden = !wikiText;
 }
 
 function markCurrentRow() {
@@ -1813,19 +2572,31 @@ async function readDocument(target) {
   if (target.kind === "note" && readId > doc.appliedMeta) {
     doc.meta = {title: data.title, type: data.type, description: data.description};
     doc.appliedMeta = readId;
-    if (isEditing(target)) renderEditorHeader();
   }
   const fresh = doc.revision === revision && !doc.pending && readId > doc.appliedRead;
   if (fresh || doc.confirmed === null) {
     // 必须在更新已确认正文之前判断编辑框是否干净，否则旧正文会被误判为草稿。
     const editorWasClean = isEditing(target) && !editorIsDirty();
-    doc.confirmed = typeof data.text === "string" ? data.text : "";
+    const text = typeof data.text === "string" ? data.text : "";
+    // 旧版接口会把 PUT 的 text 当作完整正文。服务端提供专题专用字段时才发送手动备注。
+    const wikiText = typeof data.wiki_text === "string" ? data.wiki_text : null;
+    const manualNote = typeof data.manual_note === "string" ? data.manual_note : null;
+    if (target.kind === "note" && data.type === "topics" && (wikiText !== null || manualNote !== null)) {
+      const legacy = wikiText === null || manualNote === null ? splitTopicNote(text) : {};
+      doc.confirmed = manualNote ?? legacy.manualNote;
+      doc.wikiText = wikiText ?? legacy.wikiText;
+    } else {
+      doc.confirmed = text;
+      doc.wikiText = null;
+    }
     doc.appliedRead = readId;
+    if (isEditing(target)) renderEditorWiki(doc.wikiText);
     if (editorWasClean && !sameText(target, noteText.value, doc.confirmed)) {
       noteText.value = doc.confirmed;
       syncEditorState();
     }
   }
+  if (isEditing(target)) renderEditorHeader();
   if (target.kind === "constitution") syncConstitutionRow();
   return doc;
 }
@@ -1844,10 +2615,11 @@ function openEditor(target, {auto = false} = {}) {
   const doc = docState(target);
   editorTarget = target;
   renderEditorHeader();
+  noteWiki.open = true;
+  renderEditorWiki(doc.wikiText);
   // 保存失败留下的草稿优先，其次是进行中的保存，最后是已确认正文。
   noteText.value = doc.draft ?? (doc.pending ? doc.pending.text : (doc.confirmed ?? ""));
   doc.draft = null; // 草稿已回到编辑框，之后按普通未保存内容对待
-  noteText.placeholder = target.kind === "constitution" ? "描述你关注与排除的主题、评分偏好与破茧方向…" : "";
   $("#note-empty").hidden = true;
   noteForm.hidden = false;
   syncEditorState();
@@ -1861,6 +2633,7 @@ function resetMemoryEditor() {
   noteSelectVersion += 1;
   editorTarget = null;
   noteText.value = "";
+  renderEditorWiki("");
   noteForm.hidden = true;
   $("#note-empty").hidden = false;
   $("#memory").classList.remove("is-editing");
@@ -2154,7 +2927,7 @@ function resetTierReview() {
 }
 
 let memoryLoadVersion = 0;
-async function memory() {
+async function memory(note) {
   const loadVersion = ++memoryLoadVersion;
   const firstLoad = !allMemoryNotes.length;
   syncConstitutionRow();
@@ -2167,6 +2940,7 @@ async function memory() {
       readDocument(CONSTITUTION),
       api("/api/memory/index"),
       openNote ? readDocument(openNote) : null,
+      note ? selectMemoryNote(note) : null,
     ]);
   } catch (error) {
     if (loadVersion === memoryLoadVersion) syncConstitutionRow({failed: true});
@@ -2179,7 +2953,7 @@ async function memory() {
   renderMemoryNotes();
   // 只在回包这一刻判断：编辑器为空时才自动选中；干净的编辑器同步为最新正文；有草稿则原样保留。
   if (!editorTarget) {
-    if (isDesktop()) selectConstitution({auto: true});
+    if (!note && isDesktop()) selectConstitution({auto: true});
   } else {
     refreshEditorFrom(editorTarget);
   }
@@ -2188,6 +2962,7 @@ async function memory() {
 function saveDocument(target, text) {
   const key = docKey(target);
   const doc = docState(target);
+  const manualOnly = doc.wikiText !== null;
   const seq = ++saveSeq;
   const epoch = sessionEpoch;
   doc.pending = {text, seq};
@@ -2222,13 +2997,29 @@ function saveDocument(target, text) {
     }
     try {
       let saved = text;
+      let wikiText;
       if (target.kind === "constitution") {
         await api("/api/constitution", "PUT", {text});
       } else {
-        const result = await api("/api/memory/notes/" + encodeURIComponent(target.id), "PUT", {text});
-        if (typeof result?.text === "string") saved = result.text; // 以服务端实际保存的正文为准
+        const body = manualOnly ? {text, manual_only: true} : {text};
+        const result = await api("/api/memory/notes/" + encodeURIComponent(target.id), "PUT", body);
+        if (doc.meta?.type === "topics") invalidateTopicDetail(target.id);
+        if (manualOnly) {
+          saved = result?.manual_note ?? text;
+          wikiText = result?.wiki_text;
+        } else if (typeof result?.text === "string") {
+          saved = result.text;
+        }
       }
       if (!attached()) return;
+      if (typeof wikiText === "string") {
+        doc.wikiText = wikiText;
+        if (isEditing(target)) renderEditorWiki(wikiText);
+      }
+      if (isEditing(target) && manualOnly && isLatest() && !sameText(target, text, saved)
+          && sameText(target, noteText.value, text)) {
+        noteText.value = saved;
+      }
       doc.confirmed = saved;
       doc.revision += 1;
       if (!isLatest()) return; // 之后还有更新的版本在排队，由它来收尾；较早的应答不碰草稿
@@ -2312,7 +3103,6 @@ collectRefresh.addEventListener("click", async () => {
       status("采集或日报正在运行，请稍后重试。");
       return;
     }
-    eventDetailCache.clear();
     await Promise.all([reports(), loadSources()]);
     status("采集完成，日报已更新");
   } catch (error) {
@@ -3257,7 +4047,7 @@ window.addEventListener("resize", () => {
   if (!scrollFrame) scrollFrame = requestAnimationFrame(updateScrollState);
 });
 
-async function show(view) {
+async function show(view, {note} = {}) {
   if (view !== currentView && currentView === "memory") {
     if (!confirmDiscard()) return;
     // 已确认放弃：真正清掉草稿状态，避免之后刷新页面仍提示未保存。
@@ -3281,7 +4071,7 @@ async function show(view) {
   updateNavTitle();
   if (!sameView) window.scrollTo(0, 0);
   updateScrollState();
-  await {reports, "mail-actions": loadEmailActions, memory, sources: loadSources}[view]();
+  await {reports, "mail-actions": loadEmailActions, memory: () => memory(note), sources: loadSources}[view]();
   updateScrollState();
 }
 

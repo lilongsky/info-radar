@@ -10,7 +10,7 @@
   - **RSS / Atom 订阅（`app/collectors/rss.py`）**：按 `config/channels.yaml` 拉取标准订阅源，可按需搭配 `docker/docker-compose.yml` 中的 RSSHub 使用。
   - **IMAP & 本机 Apple Mail 只读邮件（`app/collectors/email_imap.py`、`app/collectors/apple_mail.py`、`app/pipeline/email_triage.py`）**：支持 IMAP `EXAMINE` 只读模式与 Mac mini 本机 Apple Mail（`Envelope Index` + `.emlx`）免二次登录只读同步，绝不修改未读状态；提取发件域名、邮件头信号与附件元数据，由大模型全量初筛分类（A 类事务行动 / B 类订阅资讯 / C 类噪音营销），再分别按事务紧迫度、兴趣宪法及 C 类复核防漏独立评判，A 类事务独立列出管理。
   - **本地 Dropzone / iCloud 收件箱（`app/collectors/dropzone.py`、`app/collectors/icloud_inbox.py`）**：支持自动扫描本地 `data/dropzone/pending/` 的 `.jsonl` / 文本文件与跨设备 iCloud 截图、`.webloc` / `.url` 链接投喂。
-  - **iOS 快捷指令投喂（`POST /api/ingest/shortcut`）**：支持表单与 JSON 上传图片、网页分享与批注，提供 `scripts/build_shortcut.py` 一键生成/签名 `.shortcut`；URL 解析采用「本地已采集库复用 → 公开快路径（微信公众号 / Telegram Embed / B 站 / X）→ `trafilatura` 通用正文抽取 → 可选 Playwright + Chrome 渲染与视觉兜底（通过 `SHORTCUT_RENDERER` 按需启用，未安装 Chrome 时优雅跳过）」。
+  - **iOS 快捷指令投喂（`POST /api/ingest/shortcut`）**支持表单与 JSON 上传图片、网页分享与批注。用 `scripts/build_shortcut.py` 一键生成并签名 `.shortcut`。URL 解析依次尝试本地已采集库、公开分享链接的快路径和 `trafilatura` 正文抽取，最后可通过 `SHORTCUT_RENDERER` 启用 Playwright + Chrome 渲染与视觉兜底，缺少 Chrome 时跳过。
   - **标准 Webhook API（`POST /api/ingest`）**：为外部自建采集脚本或自动化工具提供统一的 JSON 批量投喂入口。
 - **智能处理流水线（`app/pipeline/`）**
   - **内容清洗与脱敏（`sanitize.py`）**：过滤播放器噪声，发送给模型前自动脱敏手机号、邮箱与号码串。
@@ -21,6 +21,10 @@
   - 支持「个人兴趣宪法」编辑、👍/👎 与批注反馈、每周自动反思（`reflect.py`），以及 Markdown + SQLite FTS5 + 可选 Qdrant 向量的混合召回。
 - **PWA 前端与运维（`app/web/`、`app/push/`、`scripts/`）**
   - 响应式早晚报阅读器（含图片灯箱与原文溯源展开）、长期记忆编辑、各通道健康度与 24h 水位监控、本地通道黑名单、VAPID Web Push 推送，以及 `scripts/backup_to_nas.sh` NAS 在线快照冷备。
+  - **多源研判与专题 Wiki**。阅读器在「多源研判」「专题时间线」「原始素材」之间切换。日报标记信源分歧与多方视角，研判页展示交叉核验、观点对比和来源快照。时间线串联专题进展，可设为重点追踪，并在记忆页编辑 Wiki 的「手动备注」。
+  - **主动深挖**。配套服务端使用 Brave 检索、Tavily 核验，并通过 SQLite FTS5 打捞本地最近 14 天的群聊与存量档案。阅读器展示核实与深挖徽章、补充证据和上次深挖时间，支持重新深挖。
+
+启用这些阅读器功能需要服务端提供增强的事件详情、`GET /api/topics/{id_or_slug}`、`PUT /api/topics/{id}/pin`、记忆手动备注写入和 `POST /api/events/{id}/probe`。
 
 ---
 
@@ -72,6 +76,8 @@ scripts/run_browser_tests.sh
 
 `launchd/*.plist` 提供了服务端、采集、日报与冷备的定时配置示例。使用前请将其中的 `/Users/YOUR_USER` 替换为你的实际用户目录（`plist` 不支持 `~` 缩写），再加载到 `~/Library/LaunchAgents/`。
 
+配套服务端通过 `app/jobs/housekeeping.py` 整理冷热存储，清理过期素材与孤立媒体，并轮转兴趣宪法历史。macOS 定时配置见 `launchd/com.inforadar.housekeeping.plist`。
+
 ---
 
 ## 外部采集插件接入（`POST /api/ingest`）
@@ -88,7 +94,7 @@ scripts/run_browser_tests.sh
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `source` | 是 | 来源标识：`manual`、`email`、`wechat_mp`、`qq_group`、`wechat_group`、`tg_group`、`bilibili`、`xiaohongshu`、`xiaoheihe`、`coolapk` |
+| `source` | 是 | 来源标识，例如 `manual`、`email`、`wechat_mp`、`qq_group`、`wechat_group`、`xiaoheihe`、`coolapk` |
 | `channel_id` | 是 | 频道 / 群聊 / 订阅 ID（如 `tech-blog`） |
 | `channel_name` | 是 | 展示用的频道名称 |
 | `message_id` | 是 | 频道内唯一消息 ID，用于幂等去重 |
