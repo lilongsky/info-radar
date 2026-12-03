@@ -1,19 +1,29 @@
 from __future__ import annotations
 
+import heapq
 import logging
+import math
+import re
+import unicodedata
+import zlib
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from difflib import SequenceMatcher
 from itertools import groupby
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from ..config import Settings
 from ..memory.reflect import CONSTITUTION_PROMPT_LIMIT, split_constitution_feedback
 from .analyze import MAGPIE_ERRORS, PREFERENCE_FACTS, Analysis, Analyzer, _bullet, _clean, _clip, _distinct, _line
-from .consolidate import cluster_texts
+from .consolidate import (_NUMBER_RE, _tokenize, cluster_texts, extract_scaled_amounts,
+                          has_conflicting_bare_scale_units, has_conflicting_lang_tags,
+                          has_conflicting_scaled_amounts)
 from .grounding import check_grounding, filter_grounded_summary, grounded_entities, has_content_overlap
-from .sanitize import (CHAT_GROUP_SOURCES, clean_lines, is_chat_group, json_value, llm_content, llm_text, redact,
-                       strip_source_prefix, telegram_deferred_ids)
+from .sanitize import (CHAT_GROUP_SOURCES, SHORTCUT_URL, clean_lines, is_chat_group, is_tg_broadcast_item,
+                       json_value, llm_content, llm_text, redact, strip_source_prefix, strip_url_trailing,
+                       telegram_deferred_ids)
 
 log = logging.getLogger(__name__)
 
@@ -108,6 +118,689 @@ def _row_order(row: dict) -> tuple[str, str]:
     return row["timestamp"], row["memory_id"]
 
 
+_TG_FORWARD_LINE = re.compile(r"(?m)^[ \t]*转发自[ \t]+[^\s:：，,;；。.!！]+(?:[ \t]+[^\s:：，,;；。.!！]+){0,3}[ \t]*$")
+_TG_ATTR_VERB_GUARD = r"(?![^\n，,;；。.!！|｜]*(?:称|表示|报道|获悉|透露|宣布|指出|发布|撤回|批准|确认|回应))"
+_TG_ATTR_LINE = re.compile(
+    r"(?im)^[ \t]*(?:via[ \t]+@\S+|"
+    rf"(?:来源|出处)[ \t]*[:：][ \t]*{_TG_ATTR_VERB_GUARD}[^\s，,;；。.!！|｜][^\n，,;；。.!！|｜]{{0,31}}|"
+    r"@\w{3,}|https?://t\.me/\S+|"
+    r"#[\w\u4e00-\u9fff-]{1,24}(?:[ \t]+#[\w\u4e00-\u9fff-]{1,24})*)[ \t]*$"
+)
+_TG_ATTR_PREFIX = re.compile(
+    rf"(?im)^[ \t]*(?:来源|出处)[ \t]*[:：][ \t]*{_TG_ATTR_VERB_GUARD}[^\s，,;；。.!！|｜][^\n，,;；。.!！|｜]{{0,11}}[，,;；|｜][ \t]*"
+)
+_TG_NOISE_RE = re.compile(r"[^\w\u4e00-\u9fff]+")
+_TG_LANG_PLUS_RE = re.compile(r"(?<![0-9a-z_])([a-z])\+\+(?![0-9a-z_+])")
+_TG_LANG_SHARP_RE = re.compile(r"(?<![0-9a-z_])([a-z])#(?![0-9a-z_#])")
+_TG_TEMPLATE_NOISE_RE = re.compile(r"[^\w#\u4e00-\u9fff]+")
+_SIGNED_NUMBER_RE = re.compile(r"(?:(?<![0-9A-Za-z])[+-])?\d+(?:[.．]\d+)*%?")
+_METRIC_NUMBER_RE = re.compile(r"(?<![0-9A-Za-z])[+-]?\d+(?:[.．]\d+)*%?(?![0-9A-Za-z])")
+_CLOCK_TIME_RE = re.compile(r"(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?!\d)")
+_DATE_TOKEN_RE = re.compile(
+    r"(?<!\d)(?:(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})|(\d{4})年(\d{1,2})月(\d{1,2})日?|(\d{1,2})月(\d{1,2})日)(?!\d)"
+)
+_COMPARE_OP_FIND_RE = re.compile(
+    r"(>=|≥|<=|≤|>|<)\s*([+-]?\d+(?:[.．]\d+)*%?)|"
+    r"(===|!==|!=|==)\s*[\"'`“”]?([+-]?[0-9a-z_\u4e00-\u9fff]+(?:[.．][0-9a-z_]+)*%?)|"
+    r"(?<=[0-9a-z_\u4e00-\u9fff\)\]])[ \t]*(>=|≥|<=|≤|>|<)[ \t]*([+-]?[0-9a-z_\u4e00-\u9fff]+(?:[.．][0-9a-z_]+)*%?)"
+)
+_COMPARE_OP_NAME = {
+    ">=": "ge", "≥": "ge", "<=": "le", "≤": "le", ">": "gt", "<": "lt",
+    "===": "eq", "==": "eq", "!=": "ne", "!==": "ne",
+}
+_TG_COMPARE_OPS = (
+    (re.compile(r"(?:>=|≥)\s*(?=[+-]?\d)|(?<=[0-9a-z_\u4e00-\u9fff\)\]])[ \t]*(?:>=|≥)[ \t]*(?=[+-]?[0-9a-z_\u4e00-\u9fff])"), " _op_ge_ "),
+    (re.compile(r"(?:<=|≤)\s*(?=[+-]?\d)|(?<=[0-9a-z_\u4e00-\u9fff\)\]])[ \t]*(?:<=|≤)[ \t]*(?=[+-]?[0-9a-z_\u4e00-\u9fff])"), " _op_le_ "),
+    (re.compile(r"(?:!==|!=)\s*(?=[\"'`“”]?[+-]?[0-9a-z_\u4e00-\u9fff])"), " _op_ne_ "),
+    (re.compile(r"(?:===|==)\s*(?=[\"'`“”]?[+-]?[0-9a-z_\u4e00-\u9fff])"), " _op_eq_ "),
+    (re.compile(r">\s*(?=[+-]?\d)|(?<=[0-9a-z_\u4e00-\u9fff\)\]])[ \t]*>[ \t]*(?=[+-]?[0-9a-z_\u4e00-\u9fff])"), " _op_gt_ "),
+    (re.compile(r"<\s*(?=[+-]?\d)|(?<=[0-9a-z_\u4e00-\u9fff\)\]])[ \t]*<[ \t]*(?=[+-]?[0-9a-z_\u4e00-\u9fff])"), " _op_lt_ "),
+)
+_SWAP_TOKEN_RE = re.compile(r"[0-9a-z\u4e00-\u9fff]")
+_TG_TRACKING_PARAMS = frozenset({"fbclid", "gclid", "ref", "share_token"})
+_TG_PRESENTATION_PARAMS = frozenset({"lang", "locale", "hl", "theme", "mode"})
+_TG_BOILERPLATE_PATH_SEGMENTS = frozenset({
+    "subscribe", "subscription", "newsletter", "follow", "join", "contact",
+    "about", "privacy", "terms", "donate", "sponsor", "support", "rss", "feed",
+    "index.html", "home", "live", "status", "updates",
+})
+_TG_RETRACTION_RE = re.compile(
+    r"(?:撤回|撤消|撤销|作废|更正|勘误|辟谣|误传|澄清|已取消|取消|延期|推迟|暂缓|不实)|"
+    r"\b(?:retract(?:ed|ion)?|withdraw(?:n)?|rescind(?:ed)?|postpon(?:e|ed)|delay(?:ed)?|"
+    r"cancel(?:led|ed)?|errat(?:um|a)|correction|debunk(?:ed)?)\b",
+    re.I,
+)
+_TG_STRONG_NEG_RE = re.compile(
+    r"(?:不会|不再|并未|并没有|没有|尚未|未曾|不能|不得|禁止|暂不|暂未|否决|并非|绝不)|"
+    r"\b(?:not|no|never|won't|wouldn't|can't|cannot|didn't|doesn't|isn't|aren't|wasn't|weren't)\b",
+    re.I,
+)
+_TG_SINGLE_NEG_RE = re.compile(r"[不未没非无]")
+_TG_NON_NEG_IDIOM_RE = re.compile(r"(?:不错|不同|不仅|不但|不只|不过|不少|不断|不久|无论|无比|未来|未知)")
+_TG_UP_RE = re.compile(
+    r"(?:上涨|涨幅|涨停|上升|上调|增加|增幅|提高|扩大|批准|同意|通过|开放|启用)|"
+    r"\b(?:rise|rose|risen|gain(?:ed|s)?|up|increase(?:d|s)?|raise(?:d|s)?|approv(?:e|ed)|open(?:ed|ing)?)\b",
+    re.I,
+)
+_TG_DOWN_RE = re.compile(
+    r"(?:下跌|跌幅|跌停|下降|下调|减少|降幅|降低|缩减|否决|拒绝|驳回|关闭|停用)|"
+    r"\b(?:fall(?:en|s)?|fell|drop(?:ped|s)?|down|decrease(?:d|s)?|cut(?:s)?|reject(?:ed|s)?|clos(?:e|ed|ing))\b",
+    re.I,
+)
+_TG_MSG_LINK_RE = re.compile(r"^/(?:c/\d+/\d+|(?:s/)?[A-Za-z0-9_]{3,}/\d+)$")
+_TG_HOSTS = frozenset({"t.me", "telegram.me", "www.t.me"})
+
+
+@dataclass(frozen=True)
+class _TGBroadcastFingerprint:
+    row: dict
+    channel_id: str
+    clean_text: str
+    norm_text: str
+    template: str
+    numbers: tuple[str, ...]
+    metric_numbers: tuple[str, ...]
+    scaled_amounts: tuple[tuple[str, str, str, str], ...]
+    dates: tuple[str, ...]
+    compare_ops: tuple[tuple[str, str], ...]
+    lang_tags: frozenset[str]
+    urls: frozenset[str]
+    external_urls: frozenset[str]
+    cited_tg_urls: frozenset[str]
+    tokens: dict[str, float]
+    ocr_norm: str
+    ocr_template: str
+    ocr_numbers: tuple[str, ...]
+    ocr_metric_numbers: tuple[str, ...]
+    ocr_scaled_amounts: tuple[tuple[str, str, str, str], ...]
+    ocr_dates: tuple[str, ...]
+    ocr_compare_ops: tuple[tuple[str, str], ...]
+    ocr_tokens: dict[str, float]
+    has_unparsed_media: bool
+    is_forward: bool
+    highlighted: bool
+    is_high: bool
+
+
+def _canonical_tg_url(raw_url: str) -> tuple[str, bool]:
+    cleaned = strip_url_trailing(raw_url.strip())
+    try:
+        parts = urlsplit(cleaned)
+        port = parts.port
+    except ValueError:
+        return "", False
+    host = (parts.hostname or "").lower()
+    if parts.scheme.lower() not in ("http", "https") or not host:
+        return "", False
+    path = parts.path or ""
+    is_tg_host = host in _TG_HOSTS
+    kept_query = [
+        (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=False)
+        if not (k.lower().startswith(("utm_", "spm")) or k.lower() in _TG_TRACKING_PARAMS)
+    ]
+    fragment = parts.fragment.rstrip("/") if parts.fragment.startswith(("/", "!/")) else ""
+    if is_tg_host:
+        trimmed = path.rstrip("/")
+        if not _TG_MSG_LINK_RE.match(trimmed):
+            return "", False
+        if trimmed.startswith("/s/"):
+            path = "/" + trimmed[3:]
+    else:
+        content_query = [(k, v) for k, v in kept_query if k.lower() not in _TG_PRESENTATION_PARAMS]
+        if not content_query and not fragment:
+            segments = [seg for seg in path.strip("/").lower().split("/") if seg]
+            if not segments or (
+                len(segments) <= 2 and segments[-1] in _TG_BOILERPLATE_PATH_SEGMENTS
+            ):
+                return "", False
+    netloc = f"{host}:{port}" if port and port not in (80, 443) else host
+    canonical = urlunsplit((
+        parts.scheme.lower(), netloc, path.rstrip("/") or "/", urlencode(sorted(kept_query)), fragment,
+    ))
+    return canonical, not is_tg_host
+
+
+def _norm_tg_channel_id(value: str) -> str:
+    return unicodedata.normalize("NFKC", value).strip().casefold()
+
+
+def _tier_lookup_key(source: object, channel_id: object) -> tuple[str, str]:
+    src = str(source or "")
+    cid = str(channel_id or "").strip()
+    return (src, _norm_tg_channel_id(cid) if src == "tg_group" else cid)
+
+
+def _norm_channel_tiers(channel_tiers: Mapping[tuple[str, str], str] | None) -> dict[tuple[str, str], str]:
+    if not channel_tiers:
+        return {}
+    normalized: dict[tuple[str, str], str] = {}
+    for (src, cid), tier in channel_tiers.items():
+        key = _tier_lookup_key(src, cid)
+        if tier == "high" or key not in normalized:
+            normalized[key] = tier
+    return normalized
+
+
+def _fold_tg_text(text: str) -> str:
+    return (
+        unicodedata.normalize("NFKC", text)
+        .casefold()
+        .replace("−", "-")
+        .replace("’", "'")
+        .replace("‘", "'")
+    )
+
+
+def _extract_lang_tags(folded: str) -> frozenset[str]:
+    return frozenset({
+        *(f"{m[1]}plusplus" for m in _TG_LANG_PLUS_RE.finditer(folded)),
+        *(f"{m[1]}sharp" for m in _TG_LANG_SHARP_RE.finditer(folded)),
+    })
+
+
+def _extract_date_tokens(folded: str) -> tuple[str, ...]:
+    dates: list[str] = []
+    for m in _DATE_TOKEN_RE.finditer(folded):
+        if m[1] and m[2] and m[3]:
+            dates.append(f"{int(m[1])}-{int(m[2])}-{int(m[3])}")
+        elif m[4] and m[5] and m[6]:
+            dates.append(f"{int(m[4])}-{int(m[5])}-{int(m[6])}")
+        elif m[7] and m[8]:
+            dates.append(f"md:{int(m[7])}-{int(m[8])}")
+    return tuple(dates)
+
+
+def _normalized_features(
+    text: str,
+) -> tuple[
+    str, str, tuple[str, ...], tuple[str, ...], tuple[tuple[str, str, str, str], ...],
+    tuple[str, ...], tuple[tuple[str, str], ...], dict[str, float],
+]:
+    folded = _fold_tg_text(text)
+    op_folded = folded
+    for pattern, token in _TG_COMPARE_OPS:
+        op_folded = pattern.sub(token, op_folded)
+    template = " ".join(_TG_TEMPLATE_NOISE_RE.sub(" ", _SIGNED_NUMBER_RE.sub(" # ", op_folded)).split())
+    numbers = tuple(_SIGNED_NUMBER_RE.findall(folded))
+    metric_clean = _CLOCK_TIME_RE.sub(" ", _DATE_TOKEN_RE.sub(" ", folded))
+    metric_numbers = tuple(_METRIC_NUMBER_RE.findall(metric_clean))
+    scaled_amounts = extract_scaled_amounts(text)
+    dates = _extract_date_tokens(folded)
+    compare_ops = tuple(
+        (_COMPARE_OP_NAME[op or eq_op or id_op], num or eq_val or id_val)
+        for op, num, eq_op, eq_val, id_op, id_val in _COMPARE_OP_FIND_RE.findall(folded)
+    )
+    norm_text = _TG_NOISE_RE.sub(
+        "",
+        _TG_LANG_SHARP_RE.sub(r"\1sharp", _TG_LANG_PLUS_RE.sub(r"\1plusplus", op_folded)),
+    )
+    counts = _tokenize(_TG_LANG_SHARP_RE.sub(r"\1sharp", _TG_LANG_PLUS_RE.sub(r"\1plusplus", folded)))
+    norm = math.sqrt(sum(freq * freq for freq in counts.values())) or 1.0
+    tokens = {term: freq / norm for term, freq in counts.items()}
+    return norm_text, template, numbers, metric_numbers, scaled_amounts, dates, compare_ops, tokens
+
+
+def _row_ocr_text(row: dict) -> str:
+    extra = json_value(row.get("extra_json", row.get("extra")), {})
+    parts = [row.get("ocr_text") or ""]
+    for note in (
+        *json_value(extra.get("image_notes"), []),
+        *json_value(row.get("images"), []),
+    ):
+        if isinstance(note, dict):
+            for key in ("vision_text", "ocr_text"):
+                if isinstance(val := note.get(key), str) and val.strip():
+                    parts.append(val)
+    return clean_lines("\n".join(parts))
+
+
+def _tg_broadcast_fingerprint(row: dict, *, high: bool) -> _TGBroadcastFingerprint:
+    body = clean_lines(strip_source_prefix(row.get("content") or ""))
+    is_forward = bool(_TG_FORWARD_LINE.search(body))
+    urls: set[str] = set()
+    external_urls: set[str] = set()
+    body_tg_urls: set[str] = set()
+
+    def collect_url(match: re.Match[str]) -> str:
+        canonical, is_external = _canonical_tg_url(match[0])
+        if canonical:
+            urls.add(canonical)
+            if is_external:
+                external_urls.add(canonical)
+            else:
+                body_tg_urls.add(canonical)
+        return " "
+
+    SHORTCUT_URL.sub(collect_url, body)
+    stripped = _TG_FORWARD_LINE.sub("", body)
+    stripped = _TG_ATTR_LINE.sub("", stripped)
+    stripped = _TG_ATTR_PREFIX.sub("", stripped)
+    stripped = SHORTCUT_URL.sub(" ", stripped)
+    self_tg_url = ""
+    if isinstance(row_url := row.get("url"), str) and row_url.strip():
+        canonical, is_external = _canonical_tg_url(row_url)
+        if canonical:
+            urls.add(canonical)
+            if is_external:
+                external_urls.add(canonical)
+            else:
+                self_tg_url = canonical
+    cited_tg_urls = frozenset(url for url in body_tg_urls if url != self_tg_url)
+
+    clean_text = _fold_tg_text(clean_lines(stripped))
+    norm_text, template, numbers, metric_numbers, scaled_amounts, dates, compare_ops, tokens = _normalized_features(stripped)
+    ocr_text = _row_ocr_text(row)
+    ocr_norm, ocr_template, ocr_numbers, ocr_metric_numbers, ocr_scaled_amounts, ocr_dates, ocr_compare_ops, ocr_tokens = _normalized_features(ocr_text)
+    has_deferred = bool(telegram_deferred_ids(row))
+    has_media = bool(json_value(row.get("media_json"), []) or json_value(row.get("images"), []))
+    has_unparsed_media = has_deferred or (has_media and len(ocr_norm) < 10)
+    return _TGBroadcastFingerprint(
+        row=row,
+        channel_id=str(row.get("channel_id") or "").strip(),
+        clean_text=clean_text,
+        norm_text=norm_text,
+        template=template,
+        numbers=numbers,
+        metric_numbers=metric_numbers,
+        scaled_amounts=scaled_amounts,
+        dates=dates,
+        compare_ops=compare_ops,
+        lang_tags=_extract_lang_tags(clean_text),
+        urls=frozenset(urls),
+        external_urls=frozenset(external_urls),
+        cited_tg_urls=cited_tg_urls,
+        tokens=tokens,
+        ocr_norm=ocr_norm,
+        ocr_template=ocr_template,
+        ocr_numbers=ocr_numbers,
+        ocr_metric_numbers=ocr_metric_numbers,
+        ocr_scaled_amounts=ocr_scaled_amounts,
+        ocr_dates=ocr_dates,
+        ocr_compare_ops=ocr_compare_ops,
+        ocr_tokens=ocr_tokens,
+        has_unparsed_media=has_unparsed_media,
+        is_forward=is_forward,
+        highlighted=bool(row.get("highlighted")),
+        is_high=high,
+    )
+
+
+def _tg_token_cosine(left: dict[str, float], right: dict[str, float]) -> float:
+    if not left or not right:
+        return 0.0
+    if len(left) > len(right):
+        left, right = right, left
+    return min(1.0, sum(weight * right[term] for term, weight in left.items() if term in right))
+
+
+def _has_opposite_signed_number(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
+    if left == right:
+        return False
+    if len(left) == len(right):
+        for a, b in zip(left, right, strict=True):
+            if a[0] in ("+", "-") and b[0] in ("+", "-") and a[0] != b[0]:
+                return True
+    left_signed = tuple(num for num in left if num[0] in ("+", "-"))
+    right_signed = tuple(num for num in right if num[0] in ("+", "-"))
+    if len(left_signed) == len(right_signed) > 0:
+        for a, b in zip(left_signed, right_signed, strict=True):
+            if a[0] != b[0]:
+                return True
+    left_all_signs = {num[0] for num in left if num[0] in ("+", "-")}
+    right_all_signs = {num[0] for num in right if num[0] in ("+", "-")}
+    if len(left_all_signs) == 1 and len(right_all_signs) == 1 and left_all_signs != right_all_signs:
+        return True
+    left_signs: dict[str, set[str]] = defaultdict(set)
+    for num in left:
+        if num[0] in ("+", "-"):
+            left_signs[num[1:]].add(num[0])
+    right_signs: dict[str, set[str]] = defaultdict(set)
+    for num in right:
+        if num[0] in ("+", "-"):
+            right_signs[num[1:]].add(num[0])
+    for mag, l_signs in left_signs.items():
+        if (r_signs := right_signs.get(mag)) and l_signs != r_signs and len(l_signs) == 1 and len(r_signs) == 1:
+            return True
+    return False
+
+
+def _has_conflicting_cited_tg(left: frozenset[str], right: frozenset[str], min_len: int) -> bool:
+    if not ((left - right) and (right - left)):
+        return False
+    if min_len < 120:
+        return True
+    left_channels = {url.rsplit("/", 1)[0] for url in left}
+    right_channels = {url.rsplit("/", 1)[0] for url in right}
+    return bool(left_channels & right_channels)
+
+
+def _expand_word_span(text: str, start: int, end: int) -> tuple[int, int]:
+    while start > 0 and text[start - 1].isascii() and (text[start - 1].isalnum() or text[start - 1] in ("'", ".", "%")):
+        start -= 1
+    while end < len(text) and text[end].isascii() and (text[end].isalnum() or text[end] in ("'", ".", "%")):
+        end += 1
+    return start, end
+
+
+def _has_conflicting_assertion(left: str, right: str) -> bool:
+    if bool(_TG_RETRACTION_RE.search(left)) != bool(_TG_RETRACTION_RE.search(right)):
+        return True
+    opcodes = SequenceMatcher(None, left, right).get_opcodes()
+    for idx in range(len(opcodes) - 2):
+        tag1, i1, i2, j1, j2 = opcodes[idx]
+        tag2, mi1, mi2, mj1, mj2 = opcodes[idx + 1]
+        tag3, i3, i4, j3, j4 = opcodes[idx + 2]
+        if tag2 != "equal":
+            continue
+        if (tag1, tag3) == ("insert", "delete"):
+            span_a, span_b = left[mi1:i4], right[j1:mj2]
+        elif (tag1, tag3) == ("delete", "insert"):
+            span_a, span_b = left[i1:mi2], right[mj1:j4]
+        else:
+            continue
+        mid = left[mi1:mi2]
+        if (
+            1 <= len(mid.strip()) <= 64
+            and _SWAP_TOKEN_RE.search(mid)
+            and max(len(span_a), len(span_b)) <= 120
+            and span_a.strip() != span_b.strip()
+            and Counter(re.sub(r"\s+", "", span_a)) == Counter(re.sub(r"\s+", "", span_b))
+        ):
+            return True
+    replaced_pairs: set[tuple[str, str]] = set()
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == "equal":
+            continue
+        li1, li2 = _expand_word_span(left, i1, i2)
+        rj1, rj2 = _expand_word_span(right, j1, j2)
+        a = left[li1:li2].strip()
+        b = right[rj1:rj2].strip()
+        if bool(_TG_STRONG_NEG_RE.search(a)) != bool(_TG_STRONG_NEG_RE.search(b)):
+            return True
+        if tag == "replace" and max(li2 - li1, rj2 - rj1) <= 64:
+            a_cf, b_cf = a.casefold(), b.casefold()
+            if a_cf != b_cf and _SWAP_TOKEN_RE.search(a_cf) and _SWAP_TOKEN_RE.search(b_cf):
+                if (b_cf, a_cf) in replaced_pairs:
+                    return True
+                replaced_pairs.add((a_cf, b_cf))
+        if max(li2 - li1, rj2 - rj1) <= 32:
+            a_nums = tuple(_METRIC_NUMBER_RE.findall(_CLOCK_TIME_RE.sub(" ", a)))
+            b_nums = tuple(_METRIC_NUMBER_RE.findall(_CLOCK_TIME_RE.sub(" ", b)))
+            if a_nums and b_nums and a_nums != b_nums:
+                return True
+            if tag == "replace":
+                pad_a = left[max(0, li1 - 2):min(len(left), li2 + 2)]
+                pad_b = right[max(0, rj1 - 2):min(len(right), rj2 + 2)]
+                if (bool(_TG_UP_RE.search(pad_a)) and bool(_TG_DOWN_RE.search(pad_b))) or (
+                    bool(_TG_DOWN_RE.search(pad_a)) and bool(_TG_UP_RE.search(pad_b))
+                ):
+                    return True
+        if max(li2 - li1, rj2 - rj1) > 32:
+            continue
+        has_right_anchor = (
+            li2 < len(left)
+            and rj2 < len(right)
+            and bool(left[li2:li2 + 2].strip())
+            and bool(right[rj2:rj2 + 2].strip())
+        )
+        if tag == "replace" or has_right_anchor:
+            a_neg = bool(_TG_SINGLE_NEG_RE.search(_TG_NON_NEG_IDIOM_RE.sub("", a)))
+            b_neg = bool(_TG_SINGLE_NEG_RE.search(_TG_NON_NEG_IDIOM_RE.sub("", b)))
+            if a_neg != b_neg:
+                return True
+    return False
+
+
+def _has_conflicting_facts(rep: _TGBroadcastFingerprint, cand: _TGBroadcastFingerprint) -> bool:
+    if rep.template == cand.template and rep.numbers != cand.numbers:
+        return True
+    if rep.compare_ops and cand.compare_ops and rep.compare_ops != cand.compare_ops:
+        return True
+    if rep.dates and cand.dates and (
+        len(rep.dates) == len(cand.dates) or not (set(rep.dates) & set(cand.dates))
+    ) and rep.dates != cand.dates:
+        return True
+    if _has_opposite_signed_number(rep.numbers, cand.numbers):
+        return True
+    if rep.metric_numbers and cand.metric_numbers:
+        if _has_opposite_signed_number(rep.metric_numbers, cand.metric_numbers):
+            return True
+        if len(rep.metric_numbers) == len(cand.metric_numbers) and rep.metric_numbers != cand.metric_numbers:
+            return True
+    rep_scaled = tuple(key for key, _ in groupby(rep.scaled_amounts))
+    cand_scaled = tuple(key for key, _ in groupby(cand.scaled_amounts))
+    if (
+        rep_scaled
+        and cand_scaled
+        and rep_scaled != cand_scaled
+        and (
+            len(rep_scaled) == len(cand_scaled)
+            or bool({a[1] for a in rep_scaled} & {b[1] for b in cand_scaled})
+        )
+    ):
+        return True
+    if has_conflicting_bare_scale_units(rep.clean_text, cand.clean_text):
+        return True
+    if rep.lang_tags != cand.lang_tags:
+        if rep.lang_tags and cand.lang_tags:
+            return True
+        for tag in rep.lang_tags ^ cand.lang_tags:
+            other_text = cand.clean_text if tag in rep.lang_tags else rep.clean_text
+            if re.search(rf"(?<![0-9a-z_]){tag[0]}(?![0-9a-z_+#])", other_text):
+                return True
+    if (rep.external_urls - cand.external_urls) and (cand.external_urls - rep.external_urls):
+        return True
+    min_len = min(len(rep.norm_text), len(cand.norm_text))
+    if _has_conflicting_cited_tg(rep.cited_tg_urls, cand.cited_tg_urls, min_len):
+        return True
+    if rep.ocr_norm and cand.ocr_norm and (
+        rep.ocr_norm != cand.ocr_norm
+        or rep.ocr_numbers != cand.ocr_numbers
+        or has_conflicting_bare_scale_units(rep.ocr_norm, cand.ocr_norm)
+    ):
+        return True
+    if rep.ocr_compare_ops and cand.ocr_compare_ops and rep.ocr_compare_ops != cand.ocr_compare_ops:
+        return True
+    rep_ocr_scaled = tuple(key for key, _ in groupby(rep.ocr_scaled_amounts))
+    cand_ocr_scaled = tuple(key for key, _ in groupby(cand.ocr_scaled_amounts))
+    if (
+        rep_ocr_scaled
+        and cand_ocr_scaled
+        and rep_ocr_scaled != cand_ocr_scaled
+        and (
+            len(rep_ocr_scaled) == len(cand_ocr_scaled)
+            or bool({a[1] for a in rep_ocr_scaled} & {b[1] for b in cand_ocr_scaled})
+        )
+    ):
+        return True
+    if rep.ocr_numbers and cand.ocr_numbers and rep.ocr_numbers != cand.ocr_numbers and (
+        rep.ocr_template == cand.ocr_template or _has_opposite_signed_number(rep.ocr_numbers, cand.ocr_numbers)
+    ):
+        return True
+    if rep.norm_text != cand.norm_text and _has_conflicting_assertion(rep.clean_text, cand.clean_text):
+        return True
+    return False
+
+
+def _is_tg_broadcast_duplicate(rep: _TGBroadcastFingerprint, cand: _TGBroadcastFingerprint) -> bool:
+    if _norm_tg_channel_id(rep.channel_id) == _norm_tg_channel_id(cand.channel_id):
+        return False
+    if _has_conflicting_facts(rep, cand):
+        return False
+    min_len = min(len(rep.norm_text), len(cand.norm_text))
+    if min_len < 80 and (rep.has_unparsed_media or cand.has_unparsed_media):
+        return False
+    if cand.has_unparsed_media and not rep.has_unparsed_media and len(rep.ocr_norm) < 10:
+        return False
+    rep_has_ocr = len(rep.ocr_norm) >= 10
+    cand_has_ocr = len(cand.ocr_norm) >= 10
+    if cand_has_ocr and not rep_has_ocr:
+        return False
+    if rep_has_ocr and not cand_has_ocr and min_len < 80:
+        return False
+    if rep.norm_text == cand.norm_text:
+        return True
+    if min_len >= 40 and rep.norm_text[:80] == cand.norm_text[:80]:
+        if _tg_token_cosine(rep.tokens, cand.tokens) >= 0.75:
+            return True
+    if rep.urls & cand.urls:
+        sim = _tg_token_cosine(rep.tokens, cand.tokens)
+        if sim >= (0.15 if min_len <= 60 else 0.25):
+            return True
+    if min_len >= 36 and _tg_token_cosine(rep.tokens, cand.tokens) >= 0.85:
+        return True
+    return False
+
+
+def _tg_shingles(norm_text: str) -> tuple[str, ...]:
+    if len(norm_text) < 40:
+        return ()
+    windows = {norm_text[idx:idx + 20] for idx in range(len(norm_text) - 19)}
+    return tuple(w for _, w in heapq.nsmallest(4, ((zlib.crc32(w.encode("utf-8")), w) for w in windows)))
+
+
+def dedup_tg_broadcast_rows(
+    rows: Sequence[dict],
+    *,
+    channel_tiers: Mapping[tuple[str, str], str] | None = None,
+    preferred_rep_ids: Container[str] = (),
+    min_norm_len: int = 24,
+) -> tuple[list[dict], dict[str, list[str]]]:
+    """Fold cross-channel duplicate TG broadcast messages before Chat Map while preserving order."""
+    tiers = _norm_channel_tiers(channel_tiers)
+    eligible: list[_TGBroadcastFingerprint] = []
+    for row in rows:
+        if not is_tg_broadcast_item(row):
+            continue
+        high = tiers.get(_tier_lookup_key("tg_group", row.get("channel_id"))) == "high"
+        fp = _tg_broadcast_fingerprint(row, high=high)
+        if len(fp.norm_text) >= min_norm_len:
+            eligible.append(fp)
+
+    if len(eligible) < 2:
+        return list(rows), {}
+
+    eligible.sort(key=lambda fp: (
+        not fp.highlighted,
+        not fp.is_high,
+        str(fp.row.get("memory_id") or "") not in preferred_rep_ids,
+        fp.is_forward,
+        -min(len(fp.norm_text), 2000),
+        str(fp.row.get("timestamp") or ""),
+        str(fp.row.get("memory_id") or ""),
+    ))
+
+    kept_reps: list[_TGBroadcastFingerprint] = []
+    group_channels: list[set[str]] = []
+    group_members: list[list[_TGBroadcastFingerprint]] = []
+    by_exact: dict[str, list[int]] = defaultdict(list)
+    by_prefix: dict[str, list[int]] = defaultdict(list)
+    by_shingle: dict[str, list[int]] = defaultdict(list)
+    by_url: dict[str, list[int]] = defaultdict(list)
+    by_token: dict[str, list[int]] = defaultdict(list)
+    folded_by_rep: dict[str, list[str]] = {}
+    folded_ids: set[str] = set()
+    max_df = max(20, min(200, int(len(eligible) * 0.25)))
+    df: Counter[str] = Counter()
+    for fp in eligible:
+        df.update(fp.tokens.keys())
+
+    for cand in eligible:
+        protected = cand.highlighted or cand.is_high
+        matched_idx: int | None = None
+        if not protected and kept_reps:
+            cand_indices: dict[int, None] = {}
+            for idx in by_exact.get(cand.norm_text, ()):
+                cand_indices[idx] = None
+            if len(cand.norm_text) >= 40:
+                for idx in by_prefix.get(cand.norm_text[:40], ()):
+                    cand_indices[idx] = None
+            for sh in _tg_shingles(cand.norm_text):
+                for idx in by_shingle.get(sh, ()):
+                    cand_indices[idx] = None
+            for url in cand.urls:
+                for idx in by_url.get(url, ()):
+                    cand_indices[idx] = None
+            rare_terms = sorted((term for term in cand.tokens if 2 <= df[term] <= max_df), key=lambda t: df[t])[:16]
+            for term in rare_terms:
+                for idx in by_token.get(term, ()):
+                    cand_indices[idx] = None
+            cand_channel = _norm_tg_channel_id(cand.channel_id)
+            for idx in cand_indices:
+                rep = kept_reps[idx]
+                if cand_channel in group_channels[idx]:
+                    continue
+                if any(_has_conflicting_facts(member, cand) for member in group_members[idx]):
+                    continue
+                if _is_tg_broadcast_duplicate(rep, cand):
+                    matched_idx = idx
+                    break
+
+        if matched_idx is not None:
+            rep_id = str(kept_reps[matched_idx].row["memory_id"])
+            cand_id = str(cand.row["memory_id"])
+            group_channels[matched_idx].add(_norm_tg_channel_id(cand.channel_id))
+            group_members[matched_idx].append(cand)
+            folded_by_rep.setdefault(rep_id, []).append(cand_id)
+            folded_ids.add(cand_id)
+            continue
+
+        rep_idx = len(kept_reps)
+        kept_reps.append(cand)
+        group_channels.append({_norm_tg_channel_id(cand.channel_id)})
+        group_members.append([cand])
+        by_exact[cand.norm_text].append(rep_idx)
+        if len(cand.norm_text) >= 40:
+            by_prefix[cand.norm_text[:40]].append(rep_idx)
+        for sh in _tg_shingles(cand.norm_text):
+            if len(by_shingle[sh]) < 64:
+                by_shingle[sh].append(rep_idx)
+        for url in cand.urls:
+            by_url[url].append(rep_idx)
+        for term in sorted((t for t in cand.tokens if 2 <= df[t] <= max_df), key=lambda t: df[t])[:16]:
+            by_token[term].append(rep_idx)
+
+    kept_rows = [row for row in rows if row.get("memory_id") not in folded_ids]
+    return kept_rows, folded_by_rep
+
+
+def _chat_member_priority(row: dict, high_channels: Container[tuple[str, str]]) -> tuple[int, int]:
+    key = _tier_lookup_key(row.get("source"), row.get("channel_id"))
+    return (
+        int(not bool(row.get("highlighted"))),
+        int(is_tg_broadcast_item(row) and key not in high_channels),
+    )
+
+
+def order_chat_event_members(
+    members: Sequence[dict],
+    high_channels: Container[tuple[str, str]] = (),
+) -> list[dict]:
+    """Place highlighted, non-TG-broadcast, and high-tier sources before normal TG broadcast rows."""
+    norm_high = {_tier_lookup_key(src, cid) for src, cid in high_channels}
+    return sorted(members, key=lambda row: _chat_member_priority(row, norm_high))
+
+
+def order_chat_perspectives(
+    perspectives: Sequence[dict],
+    members_by_id: Mapping[str, dict],
+    high_channels: Container[tuple[str, str]] = (),
+) -> list[dict]:
+    """Align Chat Reduce perspectives order with prioritized member order."""
+    norm_high = {_tier_lookup_key(src, cid) for src, cid in high_channels}
+
+    def perspective_key(entry: dict) -> tuple[int, int]:
+        source = str(entry.get("source") or "")
+        item_ids = [item_id for item_id in json_value(entry.get("item_ids"), []) if isinstance(item_id, str)]
+        rows = [members_by_id[item_id] for item_id in item_ids if item_id in members_by_id]
+        if rows:
+            return min(_chat_member_priority(row, norm_high) for row in rows)
+        is_tg_broadcast = source == "tg_group" and _tier_lookup_key(source, entry.get("channel_id")) not in norm_high
+        return (1, int(is_tg_broadcast))
+
+    return sorted(perspectives, key=perspective_key)
+
+
 def _channel_header(row: dict, *, high: bool) -> str:
     channel_id = row["channel_id"].replace("\r", "\\r").replace("\n", "\\n")
     kind = ""
@@ -195,8 +888,9 @@ def _build_map_batches(items: list[dict], settings: Settings, max_batches: int,
 
     packed: list[_BatchSections] = []
     small: list[tuple[int, _Section]] = []
+    tiers = _norm_channel_tiers(channel_tiers)
     for channel, entries in channels.items():
-        high = channel_tiers.get(channel) == "high"
+        high = tiers.get(_tier_lookup_key(channel[0], channel[1])) == "high"
         section = _Section(_channel_header(entries[0][0], high=high), entries, high)
         size = sum(len(value) + len(marker) for _, value, marker in entries)
         framed_size = size + len(section.header) + 1 + ref_width * len(entries)
@@ -290,11 +984,12 @@ def _map_topics(batch: MapBatch, result: dict) -> list[ChatTopic]:
             continue
         members = {ref: row for ref in json_value(raw.get("item_refs"), [])
                    if isinstance(ref, str) and (row := batch.refs.get(ref))
-                   and row["source"] == raw.get("source") and row["channel_id"] == raw.get("channel_id")}
+                   and row["source"] == raw.get("source")
+                   and str(row.get("channel_id") or "").strip() == str(raw.get("channel_id") or "").strip()}
         if not members:
             continue
         primary = next(iter(members.values()))
-        channel = primary["source"], primary["channel_id"]
+        channel = primary["source"], str(primary.get("channel_id") or "").strip()
         if counts[channel] >= 5:
             continue
 
@@ -400,7 +1095,11 @@ def _map_fallback(topics: Iterable[ChatTopic]) -> list[ChatEvent]:
     item_sets = [frozenset(topic.item_ids) for topic in eligible]
     groups = cluster_texts(
         texts, max_cluster_size=len(eligible), lex_threshold=0.72, lex_floor=0.68,
-        compatible=lambda left, right: item_sets[left].isdisjoint(item_sets[right]),
+        compatible=lambda left, right: (
+            item_sets[left].isdisjoint(item_sets[right])
+            and not has_conflicting_scaled_amounts(texts[left], texts[right])
+            and not has_conflicting_lang_tags(texts[left], texts[right])
+        ),
     )
     return [
         ChatEvent(

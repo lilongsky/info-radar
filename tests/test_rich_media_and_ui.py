@@ -363,9 +363,15 @@ const event = {
 const coverage = renderMeta(event, null).children;
 const badges = coverage.filter(child => child.className === "source-badge secondary-source-badge");
 assert.deepEqual(badges.map(badge => badge.dataset.source), ["coolapk"]);
-assert.equal(coverage.find(child => child.className === "consolidation-badge").textContent, "整合 4 个来源");
+assert.equal(coverage.find(child => child.className === "consolidation-badge cross-platform-badge").textContent, "跨 2 平台 · 4 来源");
 const historical = renderMeta({source: "tg_group", sources: sources.slice(0, 6)}, null).children;
-assert.equal(historical.find(child => child.className === "consolidation-badge").textContent, "整合 3 个来源");
+assert.equal(historical.find(child => child.className === "consolidation-badge cross-platform-badge").textContent, "跨 2 平台 · 3 来源");
+const sameSource = renderMeta({
+  source: "tg_group",
+  sources: [link("tg_group", "one", "a"), link("tg_group", "two", "b"), link("tg_group", "three", "c"), link("tg_group", "four", "d")],
+  source_summary: {platform_count: 1, platforms: ["tg_group"], channel_count: 4},
+}, null).children;
+assert.equal(sameSource.find(child => child.className === "consolidation-badge same-source-badge").textContent, "同源折叠 4 频道");
 assert.equal(renderMeta({source: "tg_group"}, null).children.length, 1);
 const story = {topic_title: "<b>部署专题</b>", delta: "开放推送", shift: "进入稳定版"};
 const assessed = renderMeta({...event, story_link: story, conflict_count: 2, has_comparison: true}, null).children;

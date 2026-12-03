@@ -108,6 +108,7 @@ class ProbeEvidence:
     timestamp: str = ""
     item_id: str = ""
     priority: int = 0
+    contributors: tuple[dict, ...] = ()
 
 
 def clean_text(value: object) -> str:

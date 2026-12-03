@@ -447,7 +447,7 @@ def test_telegram_retains_sampled_path_without_full_distillation(settings, onlin
         return _analysis("Telegram 报道")
 
     _install_magpie(monkeypatch, respond)
-    assert digest._digest(config, db, moment, "am", reanalyze_recent=fallback == "reanalyze")["events"] == 12
+    assert digest._digest(config, db, moment, "am", reanalyze_recent=fallback == "reanalyze")["events"] == 5
     assert len(seen) == (0 if fallback == "no_key" else 15)
     assert _reviewed(db) == {}
     assert db.rows("SELECT count(*) AS total FROM event_items") == [{"total": 15}]
@@ -799,20 +799,24 @@ def test_chat_sample_fallback_without_magpie_or_with_distill_disabled(settings, 
     assert db.rows("SELECT count(*) AS total FROM event_items") == [{"total": 15}]
 
 
-def test_report_caps_telegram_at_12_qq_and_wechat_at_18_mp_at_15_and_total_at_60(settings, db, moment):
+def test_report_caps_telegram_at_8_broadcast_at_5_qq_and_wechat_at_18_mp_at_15_and_total_at_60(settings, db, moment):
     sources = ("qq_group", "wechat_group", "wechat_mp", "tg_group", "coolapk")
     _ingest(db, *[_raw(source, source, str(index), moment, f"独立报道 {source} {index}")
                   for source in sources for index in range(20)])
+    # Add 5 TG human-group items so tg_group can fill 5 broadcast + 3 group = 8 total.
+    _ingest(db, *[_raw("tg_group", "tg_chat_group", f"grp-{index}", moment, f"TG 讨论群话题 {index}",
+                       extra={"tg_kind": "group"})
+                  for index in range(5)])
     for row in db.rows("SELECT * FROM raw_items"):
         score = 0.92 if row["source"] == "tg_group" else 0.9
         db.add_event(row["content"], "报道内容", score, [row])
 
     assert digest._digest(settings, db, moment, "am")["events"] == 60
-    assert sum(event["source"] == "tg_group" for event in _report(db)["events"]) == 12
+    assert sum(event["source"] == "tg_group" for event in _report(db)["events"]) == 5
     config = _configure(settings, DIGEST_MAX_EVENTS="90")
-    assert digest._digest(config, db, moment, "am")["events"] == 75
+    assert digest._digest(config, db, moment, "am")["events"] == 71
     assert Counter(event["source"] for event in _report(db)["events"]) == {
-        "qq_group": 18, "wechat_group": 18, "wechat_mp": 15, "tg_group": 12, "coolapk": 12,
+        "qq_group": 18, "wechat_group": 18, "wechat_mp": 15, "tg_group": 8, "coolapk": 12,
     }
 
 

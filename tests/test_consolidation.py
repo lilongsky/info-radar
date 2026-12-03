@@ -78,45 +78,45 @@ def test_digest_consolidates_eight_tg_channels_before_ranking_and_fills_slots(se
     ]
     moment = datetime.now(timezone.utc)
     before = digest._digest(_config(settings, CONSOLIDATE_ENABLED="false"), db, moment, "am")
-    assert before["events"] == 12
+    assert before["events"] == 5
     [saved] = db.rows("SELECT content FROM reports")
-    assert [row["memory_id"] for row in json.loads(saved["content"])["events"]] == copies + unique[:4]
+    assert [row["memory_id"] for row in json.loads(saved["content"])["events"]] == copies[:5]
 
     after = digest._digest(settings, db, moment, "am")
 
     assert after == before
     [saved] = db.rows("SELECT content FROM reports")
     events = json.loads(saved["content"])["events"]
-    assert [row["memory_id"] for row in events] == [copies[0], *unique[:11]]
+    assert [row["memory_id"] for row in events] == [copies[0], *unique[:4]]
     assert events[0]["source_summary"] == {
         "channel_count": 8, "platform_count": 1, "platforms": ["tg_group"], "merged_count": 7,
-        "corroboration_bonus": 0.06, "spectrum": None,
+        "corroboration_bonus": 0.0, "spectrum": None,
     }
     assert [row["memory_id"] for row in db.rows(
         "SELECT memory_id FROM events WHERE status='merged' AND merged_into=? ORDER BY memory_id", (copies[0],)
     )] == sorted(copies[1:])
     md = (settings.data / "reports" / f"{moment.date()}_am.md").read_text()
-    assert "> 跨源整合：TG（8 个频道）" in md
+    assert "> 同源多频道折叠：TG（8 个频道）" in md
 
 
 def test_cross_platform_merge_keeps_primary_order_and_absorbed_snapshot(settings, db, make_event):
-    canonical, primary = make_event(channel="TG 维护频道", score=0.82)
-    absorbed, secondary = make_event("coolapk", "酷安编辑", title="Hysteria v2.6.1 修复断流", score=0.75)
+    absorbed, secondary = make_event(channel="TG 维护频道", score=0.82)
+    canonical, primary = make_event("coolapk", "酷安编辑", title="Hysteria v2.6.1 修复断流", score=0.75)
     original = _event(db, absorbed)
     stale = db.rows("SELECT * FROM events")
 
     assert _consolidate(settings, db, events=stale)["absorbed_events"] == 1
 
     merged = _event(db, canonical)
-    assert merged["status"] == "active" and merged["score"] == 0.84
+    assert merged["status"] == "active" and merged["score"] == 0.85
     assert [src["item_id"] for src in json.loads(merged["sources"])] == [primary["memory_id"], secondary["memory_id"]]
     assert _event(db, absorbed) == {**original, "status": "merged", "merged_into": canonical}
     assert db.event_items([canonical, absorbed]).keys() == {canonical}
     hydrated = digest.hydrate_report_event(merged, db.event_items([canonical])[canonical])
-    assert hydrated["source"] == "tg_group" and hydrated["primary_url"] == primary["url"]
+    assert hydrated["source"] == "coolapk" and hydrated["primary_url"] == primary["url"]
     assert hydrated["source_summary"] == {
-        "channel_count": 2, "platform_count": 2, "platforms": ["tg_group", "coolapk"], "merged_count": 1,
-        "corroboration_bonus": 0.02, "spectrum": None,
+        "channel_count": 2, "platform_count": 2, "platforms": ["coolapk", "tg_group"], "merged_count": 1,
+        "corroboration_bonus": 0.03, "spectrum": None,
     }
     assert _consolidate(settings, db, events=stale)["absorbed_events"] == 0
     assert _event(db, canonical) == merged
@@ -140,14 +140,18 @@ def test_fallback_merge_excludes_blacklisted_channels_after_reanalysis(settings,
     db.execute("UPDATE events SET sources=json_insert(sources,'$[#]',json(?)) WHERE memory_id=?",
                (json.dumps(legacy_snapshot), duplicate))
     expected_ids = {primary["memory_id"], secondary["memory_id"]}
+    verifier_called = False
 
-    def unavailable(_analyzer, members, _reference, _thinking):
+    def unavailable(_analyzer, members, _reference, _thinking, _deduped_item_ids=()):
+        nonlocal verifier_called
+        verifier_called = True
         assert {item["memory_id"] for member in members for item in member.items} == expected_ids
         assert {source.get("item_id") for member in members for source in member.sources} == expected_ids
         raise httpx.ReadTimeout("mock timeout")
 
     monkeypatch.setattr(consolidate, "_verify_cluster_llm", unavailable)
     assert _consolidate(_config(settings, MAGPIE_API_KEY="test"), db)["absorbed_events"] == 1
+    assert verifier_called is True
 
     detail = db.get_event_detail(canonical, OWNER)
     assert detail["score"] == 0.9
@@ -158,7 +162,7 @@ def test_fallback_merge_excludes_blacklisted_channels_after_reanalysis(settings,
 
 
 def test_consolidation_excludes_unicode_casefolded_xhs_channels(settings, db, make_event):
-    canonical, primary = make_event(score=0.9)
+    canonical, primary = make_event("qq_group", score=0.9)
     blocked_event, blocked = make_event("xiaohongshu", "search:café")
     duplicate, allowed = make_event("xiaohongshu", "search:reviews", prior_items=[blocked])
     db.blacklist_channel("xiaohongshu", "search:CAFÉ")
@@ -270,6 +274,7 @@ def test_grounded_consolidation_keeps_rumor_rebuttal_and_attribution(settings, d
     first = "内测群传闻星洲网关固件 X9 将回滚加密模块。复测记录同步到项目公告栏。"
     second = "维护者澄清星洲网关固件 X9 未回滚加密模块。复测记录同步到项目公告栏。维护者开放离线校验包下载。"
     canonical, rumour = make_event(channel="内测群", title=title, summary=first, score=0.9, points=())
+    db.set_channel_tier("tg_group", "内测群", "high")
     _, rebuttal = make_event("coolapk", "维护者", title=title, summary=second, points=())
     combined = first.split("。")[0] + "。" + second.split("。")[0] + "。"
     config = _config(settings, MAGPIE_API_KEY="test")
@@ -333,6 +338,7 @@ def test_numeric_conflict_retains_supported_positions(settings, db, make_event,
     first = "星洲网关固件 X9 的订阅价格为 20 元"
     second = "星洲网关固件 X9 的订阅价格为 30 元"
     canonical, _ = make_event(channel="维护频道", title=title, summary=first, points=(), score=0.9)
+    db.set_channel_tier("tg_group", "维护频道", "high")
     make_event(second_source, second_channel, title=title, summary=second, points=())
     positions = [{"source": "维护频道", "stance": first}, {"source": second_label, "stance": second}]
 
@@ -419,6 +425,7 @@ def test_analysis_whitelists_participating_sources_and_keeps_paraphrases(setting
     paraphrase = "The scheduler will retry"
     canonical, _ = make_event(channel="Firmware Desk", title=title, score=0.9, points=(),
                               summary=f"{first_price}. The scheduler resubmits failed jobs.")
+    db.set_channel_tier("tg_group", "Firmware Desk", "high")
     make_event("coolapk", "测评频道", title=title, points=(),
                summary=f"{second_price}. The dispatcher can retry unsuccessful tasks.")
     model_label = " ＦＩＲＭＷＡＲＥ   desk "
@@ -515,6 +522,7 @@ def test_platform_diffs_require_a_participating_platform(settings, db, make_even
 
 def test_unsupported_analysis_items_do_not_block_grounded_merge(settings, db, make_event):
     canonical, _ = make_event(channel="维护频道", score=0.9)
+    db.set_channel_tier("tg_group", "维护频道", "high")
     focus = "酷安实测关注弱网重连"
     absorbed, _ = make_event("coolapk", "酷安测评", summary=SUMMARY + focus + "。")
     single = {"claim": focus, "source": "酷安测评"}
@@ -556,6 +564,7 @@ def test_unsupported_analysis_items_do_not_block_grounded_merge(settings, db, ma
 
 def test_remerge_clears_stale_analysis_blocks(settings, db, make_event):
     canonical, _ = make_event(channel="维护频道", score=0.9, meta={"consolidation": {"extension": "retained"}})
+    db.set_channel_tier("tg_group", "维护频道", "high")
     first_absorbed, _ = make_event("coolapk")
     config = _config(settings, MAGPIE_API_KEY="test")
     group = {"event_ids": ["E1", "E2"], "title": TITLE, "summary": SUMMARY, "key_points": POINTS}
@@ -583,9 +592,12 @@ def test_corroboration_uses_original_score_and_caps_bonus_on_later_merges(settin
     canonical, _ = make_event(channel="shared", score=base, highlighted=True, meta={"schema_version": 2})
     same_channel, _ = make_event(channel="shared", score=base)
     absorbed = {same_channel}
-    for channel_count, source, channel in [
-        (1, None, None), (2, "coolapk", "shared"), (3, "tg_group", "third"), (4, "tg_group", "fourth"),
-        (5, "tg_group", "fifth"),
+    for channel_count, source_count, bonus, source, channel in [
+        (1, 1, 0.0, None, None),
+        (2, 1, 0.0, "tg_group", "tg-extra"),
+        (3, 2, 0.03, "coolapk", "shared"),
+        (4, 3, 0.06, "wechat_mp", "fourth"),
+        (5, 4, 0.06, "qq_group", "fifth"),
     ]:
         if source:
             absorbed.add(make_event(source, channel, score=base)[0])
@@ -595,10 +607,10 @@ def test_corroboration_uses_original_score_and_caps_bonus_on_later_merges(settin
         stored_meta = json.loads(event["meta_json"])
         assert stored_meta["schema_version"] == 2
         meta = stored_meta["consolidation"]
-        bonus = min(0.06, 0.02 * (channel_count - 1))
         assert event["score"] == min(0.98, round(base + bonus, 4))
         assert meta["base_score"] == base and meta["corroboration_bonus"] == bonus
-        assert meta["distinct_channels"] == channel_count and set(meta["merged_event_ids"]) == absorbed
+        assert meta["distinct_channels"] == channel_count and meta["distinct_sources"] == source_count
+        assert set(meta["merged_event_ids"]) == absorbed
         assert _consolidate(settings, db, events=stale)["absorbed_events"] == 0
         assert _event(db, canonical) == event
 
@@ -612,8 +624,8 @@ def test_corroboration_tracks_new_links_and_explicit_score_updates(settings, db,
     db.link_event_items(canonical, [third["memory_id"]])
     linked = _event(db, canonical)
     linked_meta = json.loads(linked["meta_json"])["consolidation"]
-    assert linked["score"] == 0.84
-    assert (linked_meta["base_score"], linked_meta["corroboration_bonus"]) == (0.80, 0.04)
+    assert linked["score"] == 0.83
+    assert (linked_meta["base_score"], linked_meta["corroboration_bonus"]) == (0.80, 0.03)
     assert (linked_meta["distinct_channels"], linked_meta["distinct_sources"]) == (3, 2)
     db.link_event_items(canonical, [third["memory_id"]])
     assert _event(db, canonical) == linked
@@ -680,7 +692,8 @@ def test_highlights_are_split_before_verification_and_feedback_and_entities_move
 
 @pytest.mark.parametrize("mode", ["offline", "transport", "ungrounded"])
 def test_only_unavailable_verifier_uses_conservative_fallback(settings, db, make_event, mode):
-    canonical, _ = make_event(score=0.87)
+    canonical, _ = make_event(channel="high-tg", score=0.87)
+    db.set_channel_tier("tg_group", "high-tg", "high")
     duplicate, _ = make_event("coolapk")
     unrelated, _ = make_event("coolapk", title="Hysteria v2.6.1 网关测速记录",
                               summary="Hysteria v2.6.1 的安卓网关测速，记录不同设备的丢包表现。", points=())
@@ -800,7 +813,8 @@ def test_metadata_extensions_survive_merging_digest_snapshots_and_detail(setting
         "spectrum": {"axes": {"language": "zh"}},
         "vendor_extension": {"flags": {"secondary": True}},
     }
-    canonical, primary = make_event(score=0.84, meta=canonical_meta)
+    canonical, primary = make_event(channel="high-tg", score=0.84, meta=canonical_meta)
+    db.set_channel_tier("tg_group", "high-tg", "high")
     absorbed, _ = make_event("coolapk", meta=absorbed_meta)
     patch = {"spectrum": {"axes": {"editorial": {"confidence": 0.7}}}}
     expected = {
@@ -851,7 +865,8 @@ def test_metadata_extensions_survive_merging_digest_snapshots_and_detail(setting
 
 
 def test_merge_rolls_back_and_reanalysis_cannot_rewrite_absorbed_rows(settings, db, make_event):
-    canonical, prim = make_event(score=0.9)
+    canonical, prim = make_event(channel="high-tg", score=0.9)
+    db.set_channel_tier("tg_group", "high-tg", "high")
     absorbed, secondary = make_event("coolapk")
     original = _event(db, absorbed)
     before = db.rows("SELECT * FROM event_items")
@@ -1230,7 +1245,7 @@ def test_chat_fallback_perspectives_preserve_channel_claims_across_consolidation
     extra, _ = make_event("coolapk", "cool-ch", title="星洲网关新版本发布计划",
                           summary="酷安讨论星洲网关新版本已经暂停上线。", points=(), score=0.6)
     assert _consolidate(settings, db)["absorbed_events"] == 1
-    perspectives = {entry["channel_name"]: entry["summary"] for entry in db.get_event_detail(chat_event["memory_id"], OWNER)["perspectives"]}
+    perspectives = {entry["channel_name"]: entry["summary"] for entry in db.get_event_detail(extra, OWNER)["perspectives"]}
     assert perspectives == {
         "ch-a": "频道 A 称星洲网关新版本已经暂停上线。",
         "ch-b": "频道 B 称星洲网关新版本没有暂停上线，按期推送。",
@@ -1284,7 +1299,7 @@ def test_legacy_sources_without_channel_id_consistent_counts_and_perspectives(se
                    (eid, TITLE, SUMMARY, 0.8, json.dumps([src]), now()))
     assert _consolidate(settings, db)["absorbed_events"] == 1
     detail = db.get_event_detail("canon", OWNER)
-    assert detail["score"] == 0.82
+    assert detail["score"] == 0.8
     assert detail["meta"]["consolidation"]["distinct_channels"] == 2
     assert {(p["channel_name"], p["url"]) for p in detail["perspectives"]} == {
         ("旧频道A", "https://example.test/a"), ("旧频道B", "https://example.test/b"),

@@ -662,6 +662,7 @@ body.keyboard-open .tabbar { transform: translateY(110%); }
   white-space: nowrap;
 }
 .consolidation-badge { color: var(--tint); background: color-mix(in srgb, var(--tint) 11%, transparent); }
+.consolidation-badge.same-source-badge { color: var(--label-2); background: color-mix(in srgb, currentColor 9%, transparent); }
 .discovery-badge.serendipity { color: var(--purple); background: color-mix(in srgb, var(--purple) 13%, transparent); }
 .discovery-badge.core { color: var(--orange-ink); background: color-mix(in srgb, var(--orange) 15%, transparent); }
 .discovery-badge.longtail { color: var(--green-ink); background: color-mix(in srgb, var(--green) 14%, transparent); }

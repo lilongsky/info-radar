@@ -10,14 +10,18 @@ from .webpush import notify
 def overdue_sources(db: Database) -> list[dict]:
     moment = datetime.now(timezone.utc)
     with db.connect() as conn:
-        conn.create_function("casefold", 1, str.casefold, deterministic=True)
         rows = [dict(row) for row in conn.execute("""
             SELECT w.* FROM channel_watermarks w
             WHERE NOT EXISTS (
                 SELECT 1 FROM channel_blacklist b
                 WHERE b.source = w.source
-                    AND (b.channel_id = w.channel_id
-                         OR (w.source = 'xiaohongshu' AND casefold(b.channel_id) = casefold(w.channel_id)))
+                  AND (
+                      (norm_blacklist_id(w.source, w.channel_id) != ''
+                       AND norm_blacklist_id(b.source, b.channel_id) = norm_blacklist_id(w.source, w.channel_id))
+                      OR (norm_blacklist_id(w.source, w.channel_id) = ''
+                          AND norm_channel_name(b.channel_name) != ''
+                          AND norm_channel_name(b.channel_name) = norm_channel_name(w.channel_name))
+                  )
             )
             ORDER BY w.source, w.channel_id
             """)]

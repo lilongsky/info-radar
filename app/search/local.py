@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from itertools import combinations, islice
 from sqlite3 import Connection, Row
 
-from ..db import Database, parse_utc
+from ..db import UNBLOCKED_RAW_OR_SAVED_SQL, Database, _blacklist_key, _norm_tier_id, parse_utc
 from ..pipeline.sanitize import CHAT_SPEAKER_PREFIX, json_value, merge_ocr_text, strip_media_player_noise, strip_source_prefix
 from ..schemas import CHANNEL_TIER_SOURCES
 from .web import (
@@ -40,10 +40,30 @@ _BARE_URL = re.compile(
     rf"|(?<![A-Za-z0-9:/])//(?:{_URL_DOMAIN}|{_URL_IPV4}|{_URL_IPV6}){_URL_PART}*"
     rf"|(?<![A-Za-z0-9_.@-])(?:(?i:www\.){_URL_PART}+|{_URL_DOMAIN}(?::[0-9]+)?/{_URL_PART}*)"
 )
-_NOT_BLOCKED = """NOT EXISTS (
-    SELECT 1 FROM channel_blacklist b WHERE b.source=r.source
-        AND (b.channel_id=r.channel_id OR (r.source='xiaohongshu' AND casefold(b.channel_id)=casefold(r.channel_id)))
-)"""
+_IS_HIGH_TIER_SQL = """((norm_tier_id(r.source, r.channel_id) != '' AND EXISTS (
+    SELECT 1 FROM channel_tiers t
+    WHERE t.source=r.source
+      AND norm_tier_id(t.source, t.channel_id)=norm_tier_id(r.source, r.channel_id)
+      AND t.tier='high'
+)) OR (norm_tier_id(r.source, r.channel_id) = '' AND EXISTS (
+    SELECT 1 FROM event_items ei
+    JOIN events ev ON ev.memory_id=ei.event_id AND ev.status='active'
+    JOIN json_each(CASE
+        WHEN json_valid(ev.sources)
+         AND json_type(ev.sources) = 'array'
+        THEN ev.sources
+        ELSE '[]'
+    END) s
+    JOIN channel_tiers t ON t.source=r.source AND t.tier='high'
+    WHERE ei.item_id=r.memory_id
+      AND s.type='object'
+      AND json_extract(s.value, '$.item_id') = r.memory_id
+      AND json_extract(s.value, '$.source') = r.source
+      AND norm_tier_id(t.source, coalesce(json_extract(s.value, '$.channel_id'), '')) != ''
+      AND norm_tier_id(t.source, t.channel_id) = norm_tier_id(t.source, json_extract(s.value, '$.channel_id'))
+)))"""
+
+_NOT_BLOCKED = UNBLOCKED_RAW_OR_SAVED_SQL
 
 
 def _meaningful_terms(query: str) -> list[str]:
@@ -91,11 +111,10 @@ def _ranked_hits(conn: Connection, terms: list[str], cutoff: str, excluded: str,
         query = json.dumps(terms)
         relevance = ""
     rows = conn.execute(f"""
-        SELECT r.*, coalesce(t.tier, 'normal') AS channel_tier,
+        SELECT r.*, CASE WHEN {_IS_HIGH_TIER_SQL} THEN 'high' ELSE 'normal' END AS channel_tier,
             CASE WHEN r.source NOT IN (SELECT value FROM json_each(:chat_sources)) THEN 1
-                 WHEN t.tier='high' THEN 3 ELSE 2 END AS priority
+                 WHEN {_IS_HIGH_TIER_SQL} THEN 3 ELSE 2 END AS priority
         FROM raw_items r {index_join}
-        LEFT JOIN channel_tiers t ON t.source=r.source AND t.channel_id=r.channel_id
         WHERE {match} AND r.status='active' AND r.source != 'email' AND julianday(r.timestamp) >= julianday(:cutoff)
             AND {_NOT_BLOCKED} AND r.memory_id NOT IN (SELECT value FROM json_each(:excluded))
             AND (r.content != '' OR r.ocr_text != '')
@@ -119,12 +138,15 @@ def _ranked_hits(conn: Connection, terms: list[str], cutoff: str, excluded: str,
 def _chat_neighbors(conn: Connection, anchor: Row, moment: datetime, excluded: str,
                     *, minutes: int, limit: int) -> tuple[list[Row], list[Row]]:
     window = timedelta(minutes=minutes)
-    args = (anchor["source"], anchor["channel_id"], (moment - window).isoformat(),
-            (moment + window).isoformat(), excluded, anchor["timestamp"], anchor["rowid"], limit)
+    args = (anchor["source"], anchor["source"], anchor["channel_id"], anchor["channel_name"],
+            (moment - window).isoformat(), (moment + window).isoformat(),
+            excluded, anchor["timestamp"], anchor["rowid"], limit)
     before, after = (
         conn.execute(f"""
-            SELECT r.content,r.ocr_text,r.author,r.timestamp FROM raw_items r
-            WHERE r.source=? AND r.channel_id=? AND r.status='active'
+            SELECT r.memory_id,r.source,r.channel_id,r.channel_name,r.content,r.ocr_text,r.author,r.timestamp,r.url FROM raw_items r
+            WHERE r.source=? AND norm_blacklist_id(r.source, r.channel_id) = norm_blacklist_id(?, ?)
+                AND (norm_blacklist_id(r.source, r.channel_id) != '' OR norm_channel_name(r.channel_name) = norm_channel_name(?))
+                AND r.status='active'
                 AND julianday(r.timestamp) BETWEEN julianday(?) AND julianday(?)
                 AND r.memory_id NOT IN (SELECT value FROM json_each(?)) AND {_NOT_BLOCKED}
                 AND (julianday(r.timestamp),r.rowid) {side} (julianday(?),?)
@@ -208,6 +230,109 @@ def _tg_line(row: Row, text: str) -> str:
     return f"[{label}] {body}" if label else body
 
 
+def _resolved_row_channel_id(conn: Connection, row: Row) -> str:
+    cid = (row["channel_id"] or "").strip() if isinstance(row["channel_id"], str) else ""
+    if cid:
+        return cid
+    item_id = row["memory_id"]
+    source = row["source"]
+    row_url = (row["url"] or "").strip() if "url" in row.keys() and isinstance(row["url"], str) else ""
+    row_ts = (row["timestamp"] or "").strip() if isinstance(row["timestamp"], str) else ""
+    legacy_evs: list[tuple[str, list]] = []
+    for ev in conn.execute("""
+        SELECT ev.memory_id, ev.sources, ev.meta_json
+        FROM event_items ei
+        JOIN events ev ON ev.memory_id=ei.event_id AND ev.status='active'
+        WHERE ei.item_id=?
+        """, (item_id,)):
+        sources_list = json_value(ev["sources"], [])
+        for src in sources_list:
+            if (
+                isinstance(src, dict)
+                and src.get("item_id") == item_id
+                and src.get("source") == source
+                and isinstance(scid := src.get("channel_id"), str)
+                and scid.strip()
+            ):
+                return scid.strip()
+        persps = json_value(json_value(ev["meta_json"], {}).get("consolidation"), {}).get("perspectives")
+        for persp in json_value(persps, []):
+            if (
+                isinstance(persp, dict)
+                and persp.get("source") == source
+                and isinstance(pcid := persp.get("channel_id"), str)
+                and pcid.strip()
+                and item_id in json_value(persp.get("item_ids"), [])
+            ):
+                return pcid.strip()
+        legacy_evs.append((ev["memory_id"], sources_list))
+
+    for ev_id, sources_list in legacy_evs:
+        legacy_srcs = [
+            src for src in sources_list
+            if isinstance(src, dict)
+            and not (src.get("item_id") or src.get("memory_id"))
+            and src.get("source") == source
+            and isinstance(src.get("channel_id"), str)
+            and src["channel_id"].strip()
+        ]
+        if not legacy_srcs:
+            continue
+        blank_rows = conn.execute("""
+            SELECT r.url, r.timestamp
+            FROM event_items ei
+            JOIN raw_items r ON r.memory_id=ei.item_id
+            WHERE ei.event_id=? AND r.status='active' AND r.source=?
+            """, (ev_id, source)).fetchall()
+        if row_url:
+            if row_ts:
+                url_ts_cids = {
+                    src["channel_id"].strip()
+                    for src in legacy_srcs
+                    if str(src.get("url") or "").strip() == row_url
+                    and str(src.get("timestamp") or "").strip() == row_ts
+                }
+                blank_url_ts_count = sum(
+                    1 for br in blank_rows
+                    if (br["url"] or "").strip() == row_url and (br["timestamp"] or "").strip() == row_ts
+                )
+                if len(url_ts_cids) == 1 and blank_url_ts_count == 1:
+                    return next(iter(url_ts_cids))
+            url_cids = {
+                src["channel_id"].strip()
+                for src in legacy_srcs
+                if str(src.get("url") or "").strip() == row_url
+                and (
+                    not row_ts
+                    or not str(src.get("timestamp") or "").strip()
+                    or str(src.get("timestamp") or "").strip() == row_ts
+                )
+            }
+            blank_url_count = sum(1 for br in blank_rows if (br["url"] or "").strip() == row_url)
+            if len(url_cids) == 1 and blank_url_count == 1:
+                return next(iter(url_cids))
+        elif row_ts:
+            ts_cids = {
+                src["channel_id"].strip()
+                for src in legacy_srcs
+                if not str(src.get("url") or "").strip()
+                and str(src.get("timestamp") or "").strip() == row_ts
+            }
+            blank_ts_count = sum(
+                1 for br in blank_rows
+                if not (br["url"] or "").strip() and (br["timestamp"] or "").strip() == row_ts
+            )
+            if len(ts_cids) == 1 and blank_ts_count == 1:
+                return next(iter(ts_cids))
+    return ""
+
+
+def _same_channel_id(source: str, left: str, right: str) -> bool:
+    if source in ("xiaohongshu", "tg_group"):
+        return _blacklist_key(source, left)[1] == _blacklist_key(source, right)[1]
+    return _norm_tier_id(source, left) == _norm_tier_id(source, right)
+
+
 def _local_hit(conn: Connection, row: Row, terms: Sequence[str], excluded: str) -> ProbeEvidence | None:
     is_chat = row["source"] in CHANNEL_TIER_SOURCES
     is_telegram = row["source"] == "tg_group"
@@ -216,24 +341,57 @@ def _local_hit(conn: Connection, row: Row, terms: Sequence[str], excluded: str) 
         return None
     moment = parse_utc(row["timestamp"])
     snippet = anchor
+    anchor_cid = _resolved_row_channel_id(conn, row)
+    contributors: tuple[dict, ...] = ()
     if is_chat and moment:
         before, after = _chat_neighbors(conn, row, moment, excluded, minutes=10 if is_telegram else 30,
                                         limit=6 if is_telegram else 1)
-        messages = [*before, row, *after]
+        message_rows: list[tuple[Row, str]] = []
+        for item in (*before, row, *after):
+            cid = anchor_cid if item is row else _resolved_row_channel_id(conn, item)
+            if item is not row and anchor_cid and cid and not _same_channel_id(row["source"], anchor_cid, cid):
+                continue
+            message_rows.append((item, cid))
+        messages = [item for item, _ in message_rows]
         neighbor_limit = 120 if is_telegram else 450
         excerpts = [anchor if item is row else _excerpt(item, neighbor_limit) for item in messages]
         if is_telegram:
             excerpts = [_tg_line(item, content) for item, content in zip(messages, excerpts, strict=True)]
         snippet = ("\n" if is_telegram else "\n\n").join(filter(None, excerpts))
+        contributors = tuple(
+            {
+                "item_id": item["memory_id"],
+                "source": item["source"],
+                **({"channel_id": cid} if cid else {}),
+                "channel_name": clean_text(item["channel_name"])[:250],
+            }
+            for (item, cid), content in zip(message_rows, excerpts, strict=True)
+            if content
+        )
+    elif is_chat:
+        contributors = ({
+            "item_id": row["memory_id"],
+            "source": row["source"],
+            **({"channel_id": anchor_cid} if anchor_cid else {}),
+            "channel_name": clean_text(row["channel_name"])[:250],
+        },)
     first_line = anchor.splitlines()[0]
     title_end = _word_end(first_line, 0, min(250, len(first_line)))
     title = first_line[:title_end].rstrip()
+    channel_tier = row["channel_tier"]
+    if channel_tier != "high" and anchor_cid:
+        high_match = conn.execute(
+            "SELECT 1 FROM channel_tiers WHERE source=? AND norm_tier_id(source, channel_id)=norm_tier_id(?, ?) AND tier='high' LIMIT 1",
+            (row["source"], row["source"], anchor_cid),
+        ).fetchone()
+        if high_match is not None:
+            channel_tier = "high"
     return ProbeEvidence(
-        kind="local_chat" if is_chat else "local_archive", source=row["source"], channel_id=row["channel_id"],
-        channel_name=clean_text(row["channel_name"])[:250], channel_tier=row["channel_tier"],
+        kind="local_chat" if is_chat else "local_archive", source=row["source"], channel_id=anchor_cid,
+        channel_name=clean_text(row["channel_name"])[:250], channel_tier=channel_tier,
         title=title, snippet=snippet, url=http_url(row["url"]),
         timestamp=moment.isoformat() if moment else row["timestamp"], item_id=row["memory_id"],
-        priority=row["priority"],
+        priority=row["priority"], contributors=contributors,
     )
 
 

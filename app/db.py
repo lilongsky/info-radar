@@ -5,11 +5,12 @@ import re
 import sqlite3
 import unicodedata
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .pipeline.sanitize import (clean_lines, json_value, merge_image_entries, merge_ocr_text, redact,
                                 strip_media_player_noise, strip_source_prefix)
@@ -29,6 +30,7 @@ _CANONICAL_EVENT_SOURCES = """
         WHERE e.status = 'active'
     )
 """
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 
 _RAW_FTS = (
     """CREATE VIRTUAL TABLE IF NOT EXISTS raw_items_fts USING fts5(
@@ -238,8 +240,56 @@ def stable_id(*fields: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, "info-radar:" + json.dumps(fields, ensure_ascii=False)))
 
 
+_TG_PEER_NUMBER = re.compile(r"-?[0-9]{1,19}")
+_PROBE_TRACKING_PARAMS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "spm_id_from", "from", "source", "share_source", "share_medium",
+    "scene", "subscene", "chksm", "mpshare", "clicktime", "enterid",
+}
+_TG_VIEW_PARAMS = {"single", "embed", "comment", "thread"}
+_TG_RESERVED_PATHS = frozenset({
+    "s", "c", "addstickers", "joinchat", "share", "proxy", "socks",
+    "iv", "bg", "addtheme", "addemoji", "setlanguage", "nft", "giftcode", "boost",
+})
+
+
+def _norm_tg_channel_id(value: str) -> str:
+    cleaned = unicodedata.normalize("NFKC", value).strip()
+    if not cleaned:
+        return ""
+    if _TG_PEER_NUMBER.fullmatch(cleaned):
+        return cleaned
+    lower = cleaned.casefold()
+    if lower.startswith(("t.me/", "telegram.me/", "www.t.me/", "www.telegram.me/", "https://", "http://")):
+        try:
+            link = urlsplit(cleaned if "://" in cleaned else f"https://{cleaned}")
+        except ValueError:
+            link = None
+        if link is not None:
+            host = (link.hostname or "").casefold().removeprefix("www.")
+            if host in {"t.me", "telegram.me"}:
+                parts = [p for p in link.path.strip("/").split("/") if p]
+                if parts:
+                    head = parts[0].casefold()
+                    if head == "c" and len(parts) >= 2 and parts[1].isascii() and parts[1].isdigit():
+                        bare_id = int(parts[1])
+                        if 0 < bare_id < 2**63 - 10**12:
+                            return str(-(10**12 + bare_id))
+                    if head == "s" and len(parts) >= 2:
+                        parts = parts[1:]
+                        head = parts[0].casefold()
+                    if head not in {"c", "joinchat"} and (
+                        len(parts) == 1 or all(p.isascii() and p.isdigit() for p in parts[1:])
+                    ):
+                        cleaned = parts[0]
+    return cleaned.removeprefix("@").casefold()
+
+
 def _blacklist_key(source: str, channel_id: str) -> tuple[str, str]:
-    return source, channel_id.casefold() if source == "xiaohongshu" else channel_id
+    cleaned = channel_id.strip()
+    if source == "tg_group":
+        return source, _norm_tg_channel_id(cleaned)
+    return source, cleaned.casefold() if source == "xiaohongshu" else cleaned
 
 
 class _BlacklistedChannels(set[tuple[str, str]]):
@@ -254,6 +304,1033 @@ class _BlacklistedChannels(set[tuple[str, str]]):
         if isinstance(key, tuple) and len(key) == 2 and isinstance(key[1], str):
             key = _blacklist_key(*key)
         return super().__contains__(key)
+
+
+def _norm_channel_name(value: object) -> str:
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split()) if isinstance(value, str) else ""
+
+
+UNBLOCKED_RAW_SQL = """NOT EXISTS (
+    SELECT 1 FROM channel_blacklist b
+    WHERE b.source=r.source
+      AND (
+          (norm_blacklist_id(r.source, r.channel_id) != ''
+           AND norm_blacklist_id(b.source, b.channel_id) = norm_blacklist_id(r.source, r.channel_id))
+          OR (norm_blacklist_id(r.source, r.channel_id) = ''
+              AND norm_channel_name(b.channel_name) != ''
+              AND norm_channel_name(b.channel_name) = norm_channel_name(r.channel_name))
+      )
+)"""
+
+UNBLOCKED_RAW_OR_SAVED_SQL = f"""((
+    {UNBLOCKED_RAW_SQL}
+    OR (
+        norm_blacklist_id(r.source, r.channel_id) = ''
+        AND (
+            EXISTS (
+                SELECT 1 FROM event_items ei
+                JOIN events ev ON ev.memory_id=ei.event_id AND ev.status='active'
+                JOIN json_each(CASE
+                    WHEN json_valid(ev.meta_json)
+                     AND json_type(ev.meta_json, '$.consolidation.perspectives') = 'array'
+                    THEN json_extract(ev.meta_json, '$.consolidation.perspectives')
+                    ELSE '[]'
+                END) p
+                JOIN json_each(CASE
+                    WHEN p.type='object'
+                     AND json_valid(p.value)
+                     AND json_type(p.value, '$.item_ids') = 'array'
+                    THEN json_extract(p.value, '$.item_ids')
+                    ELSE '[]'
+                END) pi
+                WHERE ei.item_id=r.memory_id
+                  AND p.type='object'
+                  AND pi.value=r.memory_id
+                  AND json_extract(p.value, '$.source') = r.source
+                  AND norm_blacklist_id(
+                      coalesce(json_extract(p.value, '$.source'), ''),
+                      coalesce(json_extract(p.value, '$.channel_id'), '')
+                  ) != ''
+            )
+            OR EXISTS (
+                SELECT 1 FROM event_items ei
+                JOIN events ev ON ev.memory_id=ei.event_id AND ev.status='active'
+                JOIN json_each(CASE
+                    WHEN json_valid(ev.sources)
+                     AND json_type(ev.sources) = 'array'
+                    THEN ev.sources
+                    ELSE '[]'
+                END) s
+                WHERE ei.item_id=r.memory_id
+                  AND s.type='object'
+                  AND json_extract(s.value, '$.item_id') = r.memory_id
+                  AND json_extract(s.value, '$.source') = r.source
+                  AND norm_blacklist_id(
+                      coalesce(json_extract(s.value, '$.source'), ''),
+                      coalesce(json_extract(s.value, '$.channel_id'), '')
+                  ) != ''
+            )
+        )
+    )
+) AND NOT (
+    norm_blacklist_id(r.source, r.channel_id) = ''
+    AND (
+        EXISTS (
+            SELECT 1 FROM event_items ei
+            JOIN events ev ON ev.memory_id=ei.event_id AND ev.status='active'
+            JOIN json_each(CASE
+                WHEN json_valid(ev.meta_json)
+                 AND json_type(ev.meta_json, '$.consolidation.perspectives') = 'array'
+                THEN json_extract(ev.meta_json, '$.consolidation.perspectives')
+                ELSE '[]'
+            END) p
+            JOIN json_each(CASE
+                WHEN p.type='object'
+                 AND json_valid(p.value)
+                 AND json_type(p.value, '$.item_ids') = 'array'
+                THEN json_extract(p.value, '$.item_ids')
+                ELSE '[]'
+            END) pi
+            JOIN channel_blacklist cb ON cb.source=json_extract(p.value, '$.source')
+            WHERE ei.item_id=r.memory_id
+              AND p.type='object'
+              AND pi.value=r.memory_id
+              AND (
+                  (norm_blacklist_id(cb.source, coalesce(json_extract(p.value, '$.channel_id'), '')) != ''
+                   AND norm_blacklist_id(cb.source, cb.channel_id) = norm_blacklist_id(cb.source, json_extract(p.value, '$.channel_id')))
+                  OR (norm_blacklist_id(cb.source, coalesce(json_extract(p.value, '$.channel_id'), '')) = ''
+                      AND norm_channel_name(cb.channel_name) != ''
+                      AND norm_channel_name(cb.channel_name) = norm_channel_name(coalesce(json_extract(p.value, '$.channel_name'), '')))
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM event_items ei2
+                  JOIN events ev2 ON ev2.memory_id=ei2.event_id AND ev2.status='active'
+                  JOIN json_each(CASE
+                      WHEN json_valid(ev2.sources)
+                       AND json_type(ev2.sources) = 'array'
+                      THEN ev2.sources
+                      ELSE '[]'
+                  END) s2
+                  WHERE ei2.item_id=r.memory_id
+                    AND s2.type='object'
+                    AND json_extract(s2.value, '$.item_id') = r.memory_id
+                    AND json_extract(s2.value, '$.source') = r.source
+                    AND norm_blacklist_id(
+                        coalesce(json_extract(s2.value, '$.source'), ''),
+                        coalesce(json_extract(s2.value, '$.channel_id'), '')
+                    ) != ''
+              )
+        )
+        OR EXISTS (
+            SELECT 1 FROM event_items ei
+            JOIN events ev ON ev.memory_id=ei.event_id AND ev.status='active'
+            JOIN json_each(CASE
+                WHEN json_valid(ev.sources)
+                 AND json_type(ev.sources) = 'array'
+                THEN ev.sources
+                ELSE '[]'
+            END) s
+            JOIN channel_blacklist cb ON cb.source=json_extract(s.value, '$.source')
+            WHERE ei.item_id=r.memory_id
+              AND s.type='object'
+              AND (
+                  json_extract(s.value, '$.item_id') = r.memory_id
+                  OR (
+                      coalesce(json_extract(s.value, '$.item_id'), '') = ''
+                      AND json_extract(s.value, '$.source') = r.source
+                      AND (
+                          (
+                              coalesce(json_extract(s.value, '$.url'), '') != ''
+                              AND json_extract(s.value, '$.url') = r.url
+                              AND (
+                                  coalesce(json_extract(s.value, '$.timestamp'), '') = ''
+                                  OR coalesce(r.timestamp, '') = ''
+                                  OR json_extract(s.value, '$.timestamp') = r.timestamp
+                              )
+                          )
+                          OR (
+                              coalesce(json_extract(s.value, '$.url'), '') = ''
+                              AND coalesce(r.url, '') = ''
+                              AND coalesce(json_extract(s.value, '$.timestamp'), '') != ''
+                              AND json_extract(s.value, '$.timestamp') = r.timestamp
+                          )
+                      )
+                  )
+              )
+              AND (
+                  (norm_blacklist_id(cb.source, coalesce(json_extract(s.value, '$.channel_id'), '')) != ''
+                   AND norm_blacklist_id(cb.source, cb.channel_id) = norm_blacklist_id(cb.source, json_extract(s.value, '$.channel_id')))
+                  OR (norm_blacklist_id(cb.source, coalesce(json_extract(s.value, '$.channel_id'), '')) = ''
+                      AND norm_channel_name(cb.channel_name) != ''
+                      AND norm_channel_name(cb.channel_name) = norm_channel_name(coalesce(json_extract(s.value, '$.channel_name'), '')))
+              )
+        )
+    )
+))"""
+
+
+def collect_attribution_item_ids(
+    items: Iterable[Mapping[str, object]] = (),
+    sources: Iterable[Mapping[str, object]] = (),
+    perspectives: Iterable[Mapping[str, object]] = (),
+) -> list[str]:
+    """Return deduplicated raw item IDs referenced across live items, sources, and perspectives."""
+    ids: set[str] = set()
+    for item in items:
+        if isinstance(item, Mapping) and isinstance(mid := item.get("memory_id"), str) and mid:
+            ids.add(mid)
+    for src in sources:
+        if isinstance(src, Mapping) and isinstance(iid := src.get("item_id") or src.get("memory_id"), str) and iid:
+            ids.add(iid)
+    for persp in perspectives:
+        if isinstance(persp, Mapping):
+            for iid in json_value(persp.get("item_ids"), []):
+                if isinstance(iid, str) and iid:
+                    ids.add(iid)
+    return sorted(ids)
+
+
+def blocked_channel_matcher(entries: Iterable[Mapping[str, object]]) -> Callable[[Mapping[str, object]], bool]:
+    """Return a matcher blocking channels by normalized ID or legacy display name."""
+    rows = list(entries)
+    ids = {
+        _blacklist_key(src, cid.strip())
+        for entry in rows
+        if isinstance(src := entry.get("source"), str) and isinstance(cid := entry.get("channel_id"), str) and cid.strip()
+    }
+    names = {
+        (src, name)
+        for entry in rows
+        if isinstance(src := entry.get("source"), str) and (name := _norm_channel_name(entry.get("channel_name")))
+    }
+
+    def blocked(entry: Mapping[str, object]) -> bool:
+        source = entry.get("source")
+        if not isinstance(source, str):
+            return False
+        channel_id = entry.get("channel_id")
+        if isinstance(channel_id, str) and channel_id.strip():
+            return _blacklist_key(source, channel_id.strip()) in ids
+        return (source, _norm_channel_name(entry.get("channel_name"))) in names
+
+    return blocked
+
+
+def filter_blocked_attribution(
+    sources: Iterable[dict],
+    items: Iterable[dict],
+    perspectives: Iterable[dict],
+    blocked: Callable[[Mapping[str, object]], bool],
+    *,
+    extra_blocked_item_ids: Iterable[str] = (),
+    chat_channels: Iterable[dict] = (),
+    saved_sources: Iterable[dict] = (),
+) -> tuple[list[dict], list[dict], list[dict], list[dict], list[dict]]:
+    """Filter blocked channels, linked items, and renamed-channel legacy snapshots."""
+    raw_sources = [entry for entry in sources if isinstance(entry, dict)]
+    raw_items = [entry for entry in items if isinstance(entry, dict)]
+    raw_perspectives = [entry for entry in perspectives if isinstance(entry, dict)]
+    raw_chat_channels = [entry for entry in chat_channels if isinstance(entry, dict)]
+    raw_saved_sources = [entry for entry in saved_sources if isinstance(entry, dict)]
+    blocked_item_ids = {
+        iid for iid in extra_blocked_item_ids if isinstance(iid, str) and iid
+    }
+    blocked_url_ts: set[tuple[str, str, str]] = set()
+    blocked_urls: set[tuple[str, str]] = set()
+    blocked_urls_no_ts: set[tuple[str, str]] = set()
+    active_url_ts: set[tuple[str, str, str]] = set()
+    active_urls: set[tuple[str, str]] = set()
+    direct_blocked_names: set[tuple[str, str]] = set()
+    active_names: set[tuple[str, str]] = set()
+
+    live_cids_by_item: dict[str, tuple[str, str]] = {}
+    for entry in raw_perspectives:
+        src = str(entry.get("source") or "").strip()
+        cid = entry.get("channel_id")
+        if src and isinstance(cid, str) and cid.strip():
+            for iid in json_value(entry.get("item_ids"), []):
+                if isinstance(iid, str) and iid:
+                    live_cids_by_item[iid] = (src, cid.strip())
+    for entry in raw_saved_sources:
+        if isinstance(iid := entry.get("item_id") or entry.get("memory_id"), str) and iid:
+            src = str(entry.get("source") or "").strip()
+            cid = entry.get("channel_id")
+            if src and isinstance(cid, str) and cid.strip():
+                live_cids_by_item[iid] = (src, cid.strip())
+    for entry in (*raw_items, *raw_sources):
+        if isinstance(iid := entry.get("item_id") or entry.get("memory_id"), str) and iid:
+            src = str(entry.get("source") or "").strip()
+            cid = entry.get("channel_id")
+            if src and isinstance(cid, str) and cid.strip():
+                live_cids_by_item[iid] = (src, cid.strip())
+
+    def _has_cid(entry: Mapping[str, object]) -> bool:
+        return isinstance(cid := entry.get("channel_id"), str) and bool(cid.strip())
+
+    def _entry_for_block_check(entry: Mapping[str, object]) -> Mapping[str, object]:
+        if not _has_cid(entry) and isinstance(iid := entry.get("item_id") or entry.get("memory_id"), str) and iid in live_cids_by_item:
+            live_src, live_cid = live_cids_by_item[iid]
+            return {"source": live_src, "channel_id": live_cid, "channel_name": entry.get("channel_name")}
+        return entry
+
+    def _perspective_item_ids(entry: Mapping[str, object]) -> list[str]:
+        return [iid for iid in json_value(entry.get("item_ids"), []) if isinstance(iid, str) and iid]
+
+    def _perspective_direct_blocked(entry: Mapping[str, object], p_item_ids: list[str]) -> bool:
+        if _has_cid(entry):
+            return blocked(entry)
+        if p_item_ids and all(iid in live_cids_by_item for iid in p_item_ids):
+            return any(
+                blocked({"source": live_cids_by_item[iid][0], "channel_id": live_cids_by_item[iid][1], "channel_name": entry.get("channel_name")})
+                for iid in p_item_ids
+            )
+        return blocked(entry)
+
+    for entry in (*raw_sources, *raw_items):
+        if blocked(_entry_for_block_check(entry)) and isinstance(item_id := entry.get("item_id") or entry.get("memory_id"), str) and item_id:
+            blocked_item_ids.add(item_id)
+    for entry in raw_saved_sources:
+        if not (isinstance(item_id := entry.get("item_id") or entry.get("memory_id"), str) and item_id):
+            continue
+        if item_id in live_cids_by_item:
+            live_src, live_cid = live_cids_by_item[item_id]
+            if blocked({"source": live_src, "channel_id": live_cid}):
+                blocked_item_ids.add(item_id)
+        elif blocked(entry):
+            blocked_item_ids.add(item_id)
+    for entry in raw_perspectives:
+        p_item_ids = _perspective_item_ids(entry)
+        if _perspective_direct_blocked(entry, p_item_ids):
+            for iid in p_item_ids:
+                if iid in live_cids_by_item:
+                    live_src, live_cid = live_cids_by_item[iid]
+                    if blocked({"source": live_src, "channel_id": live_cid}):
+                        blocked_item_ids.add(iid)
+                else:
+                    blocked_item_ids.add(iid)
+
+    for item in raw_items:
+        src = str(item.get("source") or "").strip()
+        url = str(item.get("url") or "").strip()
+        ts = str(item.get("timestamp") or "").strip()
+        item_id = item.get("memory_id")
+        is_item_blocked = blocked(_entry_for_block_check(item)) or item_id in blocked_item_ids
+        if is_item_blocked:
+            if url:
+                blocked_urls.add((src, url))
+                if not ts:
+                    blocked_urls_no_ts.add((src, url))
+            if ts:
+                blocked_url_ts.add((src, ts, url))
+                if url:
+                    blocked_url_ts.add((src, ts, ""))
+            if src and (name := _norm_channel_name(item.get("channel_name"))):
+                direct_blocked_names.add((src, name))
+        elif _has_cid(item) or (isinstance(item_id, str) and item_id in live_cids_by_item):
+            if url:
+                active_urls.add((src, url))
+            if ts:
+                active_url_ts.add((src, ts, url))
+                if url:
+                    active_url_ts.add((src, ts, ""))
+            if src and (name := _norm_channel_name(item.get("channel_name"))):
+                active_names.add((src, name))
+
+    for entry in raw_sources:
+        item_id = entry.get("item_id") or entry.get("memory_id")
+        is_src_blocked = blocked(_entry_for_block_check(entry)) or (isinstance(item_id, str) and item_id in blocked_item_ids)
+        src = str(entry.get("source") or "").strip()
+        url = str(entry.get("url") or "").strip()
+        ts = str(entry.get("timestamp") or "").strip()
+        name = _norm_channel_name(entry.get("channel_name"))
+        if is_src_blocked:
+            if url:
+                blocked_urls.add((src, url))
+                if not ts:
+                    blocked_urls_no_ts.add((src, url))
+            if ts:
+                blocked_url_ts.add((src, ts, url))
+                if url:
+                    blocked_url_ts.add((src, ts, ""))
+            if src and name:
+                direct_blocked_names.add((src, name))
+        elif _has_cid(entry) or (isinstance(item_id, str) and item_id in live_cids_by_item):
+            if url:
+                active_urls.add((src, url))
+            if ts:
+                active_url_ts.add((src, ts, url))
+                if url:
+                    active_url_ts.add((src, ts, ""))
+            if src and name:
+                active_names.add((src, name))
+
+    for entry in (*raw_perspectives, *raw_chat_channels):
+        src = str(entry.get("source") or "").strip()
+        name = _norm_channel_name(entry.get("channel_name"))
+        p_item_ids = _perspective_item_ids(entry)
+        is_entry_blocked = _perspective_direct_blocked(entry, p_item_ids) or any(
+            iid in blocked_item_ids for iid in p_item_ids
+        )
+        if src and name:
+            if is_entry_blocked:
+                direct_blocked_names.add((src, name))
+            elif _has_cid(entry):
+                active_names.add((src, name))
+
+    def is_legacy_blocked(entry: Mapping[str, object]) -> bool:
+        if _has_cid(entry):
+            return False
+        src = str(entry.get("source") or "").strip()
+        url = str(entry.get("url") or "").strip()
+        ts = str(entry.get("timestamp") or "").strip()
+        if ts and url:
+            return (
+                ((src, ts, url) in blocked_url_ts and (src, ts, url) not in active_url_ts)
+                or ((src, url) in blocked_urls_no_ts and (src, url) not in active_urls)
+            )
+        if url:
+            return (src, url) in blocked_urls and (src, url) not in active_urls
+        if ts:
+            return (src, ts, "") in blocked_url_ts and (src, ts, "") not in active_url_ts
+        return False
+
+    blocked_entries: list[dict] = []
+
+    def _record_former_names(entry: Mapping[str, object]) -> None:
+        src = str(entry.get("source") or "").strip()
+        raw_cid = entry.get("channel_id")
+        cid = raw_cid.strip() if isinstance(raw_cid, str) else ""
+        for fn in json_value(entry.get("former_names"), []):
+            if isinstance(fn, str) and (norm_fn := _norm_channel_name(fn)) and src:
+                direct_blocked_names.add((src, norm_fn))
+                blocked_entries.append({"source": src, "channel_id": cid, "channel_name": fn})
+
+    for entry in raw_saved_sources:
+        item_id = entry.get("item_id") or entry.get("memory_id")
+        has_live_cid = isinstance(item_id, str) and item_id in live_cids_by_item
+        direct_blocked = (
+            blocked({"source": live_cids_by_item[item_id][0], "channel_id": live_cids_by_item[item_id][1]})
+            if has_live_cid else blocked(_entry_for_block_check(entry))
+        )
+        is_saved_blocked = (
+            direct_blocked
+            or (isinstance(item_id, str) and item_id in blocked_item_ids)
+            or (not has_live_cid and is_legacy_blocked(entry))
+        )
+        if is_saved_blocked:
+            blocked_entries.append(entry)
+            _record_former_names(entry)
+            src = str(entry.get("source") or "").strip()
+            name = _norm_channel_name(entry.get("channel_name"))
+            url = str(entry.get("url") or "").strip()
+            ts = str(entry.get("timestamp") or "").strip()
+            if url:
+                blocked_urls.add((src, url))
+                if not ts:
+                    blocked_urls_no_ts.add((src, url))
+            if ts:
+                blocked_url_ts.add((src, ts, url))
+                if url:
+                    blocked_url_ts.add((src, ts, ""))
+            if src and name:
+                direct_blocked_names.add((src, name))
+
+    blocked_name_aliases = direct_blocked_names - active_names
+    for entry in raw_perspectives:
+        if _has_cid(entry):
+            continue
+        src = str(entry.get("source") or "").strip()
+        name = _norm_channel_name(entry.get("channel_name"))
+        if src and name and (src, name) in blocked_name_aliases:
+            for iid in _perspective_item_ids(entry):
+                if iid not in live_cids_by_item:
+                    blocked_item_ids.add(iid)
+    legacy_blocked_names: set[tuple[str, str]] = set(blocked_name_aliases)
+    eligible_items: list[dict] = []
+    for item in raw_items:
+        src = str(item.get("source") or "").strip()
+        name = _norm_channel_name(item.get("channel_name"))
+        item_id = item.get("memory_id")
+        has_live_cid = isinstance(item_id, str) and item_id in live_cids_by_item
+        is_item_blocked = blocked(_entry_for_block_check(item)) or item_id in blocked_item_ids
+        if not is_item_blocked and not _has_cid(item) and not has_live_cid and (
+            (src and name and (src, name) in blocked_name_aliases) or is_legacy_blocked(item)
+        ):
+            is_item_blocked = True
+        if is_item_blocked:
+            blocked_entries.append(item)
+            _record_former_names(item)
+            if isinstance(mid := item.get("memory_id"), str) and mid:
+                blocked_item_ids.add(mid)
+            if src and name:
+                legacy_blocked_names.add((src, name))
+        else:
+            eligible_items.append(item)
+
+    eligible_sources: list[dict] = []
+    for entry in raw_sources:
+        item_id = entry.get("item_id") or entry.get("memory_id")
+        has_live_cid = isinstance(item_id, str) and item_id in live_cids_by_item
+        is_src_blocked = blocked(_entry_for_block_check(entry)) or (isinstance(item_id, str) and item_id in blocked_item_ids)
+        src = str(entry.get("source") or "").strip()
+        name = _norm_channel_name(entry.get("channel_name"))
+        if not is_src_blocked and not _has_cid(entry) and not has_live_cid and (
+            (src and name and (src, name) in blocked_name_aliases) or is_legacy_blocked(entry)
+        ):
+            is_src_blocked = True
+        if is_src_blocked:
+            blocked_entries.append(entry)
+            _record_former_names(entry)
+            if src and name:
+                legacy_blocked_names.add((src, name))
+        else:
+            eligible_sources.append(entry)
+            if (_has_cid(entry) or has_live_cid) and src and name:
+                active_names.add((src, name))
+    legacy_blocked_names -= active_names
+
+    def _entry_is_blocked(entry: Mapping[str, object]) -> bool:
+        p_item_ids = _perspective_item_ids(entry)
+        if _perspective_direct_blocked(entry, p_item_ids):
+            return True
+        if any(iid in blocked_item_ids for iid in p_item_ids):
+            return True
+        if not _has_cid(entry):
+            if p_item_ids and all(iid in live_cids_by_item for iid in p_item_ids):
+                return False
+            src = str(entry.get("source") or "").strip()
+            if src and (src, _norm_channel_name(entry.get("channel_name"))) in legacy_blocked_names:
+                return True
+        return False
+
+    eligible_perspectives: list[dict] = []
+    for entry in raw_perspectives:
+        if _entry_is_blocked(entry):
+            blocked_entries.append(entry)
+            _record_former_names(entry)
+        else:
+            eligible_perspectives.append(entry)
+
+    eligible_chat_channels: list[dict] = []
+    for entry in raw_chat_channels:
+        if _entry_is_blocked(entry):
+            blocked_entries.append(entry)
+            _record_former_names(entry)
+        else:
+            eligible_chat_channels.append(entry)
+
+    return eligible_sources, eligible_items, eligible_perspectives, eligible_chat_channels, blocked_entries
+
+
+_BILI_BVID_PATH_RE = re.compile(r"^/video/(BV[0-9A-Za-z]{10})(?:/|$)")
+
+
+def _bilibili_bvid(url: object) -> str:
+    if not isinstance(url, str) or not (raw := url.strip()):
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").casefold().rstrip(".")
+    if not (host == "bilibili.com" or host.endswith(".bilibili.com")):
+        return ""
+    match = _BILI_BVID_PATH_RE.match(parsed.path)
+    return match.group(1) if match else ""
+
+
+def _tg_url_channel_id(url: object) -> str:
+    if not isinstance(url, str) or not (raw := url.strip()):
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return ""
+    if parsed.scheme.casefold() not in ("http", "https"):
+        return ""
+    host = (parsed.hostname or "").casefold().rstrip(".").removeprefix("www.")
+    if host not in {"t.me", "telegram.me"}:
+        return ""
+    parts = [p for p in parsed.path.strip("/").split("/") if p]
+    if not parts:
+        return ""
+    if parts[0].casefold() == "s" and len(parts) >= 2:
+        parts = parts[1:]
+    head = parts[0].casefold()
+    if head == "c" and len(parts) >= 2 and parts[1].isascii() and parts[1].isdigit():
+        return _norm_tg_channel_id(f"https://t.me/c/{parts[1]}")
+    if head.startswith("+") or head in _TG_RESERVED_PATHS:
+        return ""
+    if len(parts) == 1 or all(p.isascii() and p.isdigit() for p in parts[1:]):
+        return _norm_tg_channel_id(parts[0])
+    return ""
+
+
+def canonical_probe_url(url: object) -> str:
+    if not isinstance(url, str) or not (raw := url.strip()):
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return ""
+    scheme = parsed.scheme.casefold()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return raw
+    netloc = parsed.netloc.casefold()
+    host = (parsed.hostname or "").casefold().rstrip(".").removeprefix("www.")
+    path = parsed.path.rstrip("/")
+    is_tg = host in {"t.me", "telegram.me"}
+    if is_tg:
+        scheme = "https"
+        netloc = "t.me"
+        parts = [p for p in path.split("/") if p]
+        if parts and parts[0].casefold() == "s" and len(parts) >= 2:
+            parts = parts[1:]
+        if parts:
+            parts[0] = parts[0].casefold()
+            path = "/" + "/".join(parts)
+        else:
+            path = ""
+    query_items = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k.casefold() not in _PROBE_TRACKING_PARAMS
+        and not k.casefold().startswith("utm_")
+        and not (is_tg and k.casefold() in _TG_VIEW_PARAMS)
+    ]
+    return urlunsplit((scheme, netloc, path, urlencode(sorted(query_items)), ""))
+
+
+_SAFE_ASCII_PATH_TAIL = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _url_filter_sql(urls: Sequence[str]) -> tuple[str, list[str]]:
+    clauses: list[str] = []
+    params: list[str] = []
+    for raw_url in urls:
+        if bvid := _bilibili_bvid(raw_url):
+            clauses.append("instr(lower(r.url), ?) > 0")
+            params.append(bvid.lower())
+            continue
+        nu = canonical_probe_url(raw_url) or raw_url
+        try:
+            parsed = urlsplit(nu)
+        except ValueError:
+            return "1=1", []
+        host = (parsed.hostname or "").lower().rstrip(".").removeprefix("www.")
+        if not host or not host.isascii():
+            return "1=1", []
+        parts = [p for p in parsed.path.split("/") if p]
+        tail_clause = ""
+        if parts and _SAFE_ASCII_PATH_TAIL.fullmatch(parts[-1]):
+            tail_clause = " AND instr(lower(r.url), ?) > 0"
+            tail_param = f"/{parts[-1].lower()}"
+        else:
+            tail_param = ""
+        if host in {"t.me", "telegram.me"}:
+            clauses.append(
+                f"((instr(lower(r.url), 't.me/') > 0 OR instr(lower(r.url), 'telegram.me/') > 0){tail_clause})"
+            )
+            if tail_param:
+                params.append(tail_param)
+        else:
+            clauses.append(f"(instr(lower(r.url), ?) > 0{tail_clause})")
+            params.append(host)
+            if tail_param:
+                params.append(tail_param)
+    return "(" + " OR ".join(clauses) + ")" if clauses else "0", params
+
+
+def blocked_raw_probe_urls_for_conn(conn: sqlite3.Connection, urls: Iterable[str]) -> tuple[set[str], set[str]]:
+    """Return blocked canonical/raw probe URLs and blocked Bilibili BVIDs without full-table UDF scans."""
+    candidates = list(dict.fromkeys(u.strip() for u in urls if isinstance(u, str) and u.strip()))
+    if not candidates:
+        return set(), set()
+    bl_rows = [
+        {"source": row["source"], "channel_id": row["channel_id"], "channel_name": row["channel_name"]}
+        for row in conn.execute("SELECT source, channel_id, channel_name FROM channel_blacklist")
+    ]
+    if not bl_rows:
+        return set(), set()
+    blocked = blocked_channel_matcher(bl_rows)
+    direct_blocked: set[str] = set()
+    remaining: list[str] = []
+    for u in candidates:
+        if (tg_cid := _tg_url_channel_id(u)) and blocked({"source": "tg_group", "channel_id": tg_cid}):
+            direct_blocked.add(u)
+            if nu := canonical_probe_url(u):
+                direct_blocked.add(nu)
+        else:
+            remaining.append(u)
+    if not remaining:
+        return direct_blocked, set()
+
+    suspect_pairs = [
+        (row["source"], row["channel_id"])
+        for row in conn.execute("SELECT DISTINCT source, channel_id FROM raw_items")
+        if (
+            (row["channel_id"].strip() and blocked({"source": row["source"], "channel_id": row["channel_id"]}))
+            or not row["channel_id"].strip()
+        )
+    ]
+    if not suspect_pairs:
+        return direct_blocked, set()
+
+    rem_norms = {nu: u for u in remaining if (nu := canonical_probe_url(u))}
+    rem_bvids = {b: u for u in remaining if (b := _bilibili_bvid(u))}
+    hit_norms: set[str] = set()
+    hit_bvids: set[str] = set()
+    hit_candidates: list[str] = []
+    for batch_start in range(0, len(remaining), 40):
+        batch = remaining[batch_start:batch_start + 40]
+        url_sql, url_params = _url_filter_sql(batch)
+        for src, cid in suspect_pairs:
+            sql = (
+                "SELECT r.memory_id, r.source, r.channel_id, r.url "
+                "FROM raw_items r "
+                f"WHERE r.source = ? AND r.channel_id = ? AND r.status = 'active' AND r.url != '' AND {url_sql}"
+            )
+            for row in conn.execute(sql, (src, cid, *url_params)):
+                r_url = row["url"]
+                nu = canonical_probe_url(r_url)
+                bvid = _bilibili_bvid(r_url) if row["source"] == "bilibili" else ""
+                match_norm = nu if (nu and nu in rem_norms) else ""
+                match_bvid = bvid if (bvid and bvid in rem_bvids) else ""
+                if not match_norm and not match_bvid:
+                    continue
+                if not cid.strip():
+                    is_blocked_blank = conn.execute(
+                        f"SELECT 1 FROM raw_items r WHERE r.memory_id = ? AND NOT ({UNBLOCKED_RAW_OR_SAVED_SQL})",
+                        (row["memory_id"],),
+                    ).fetchone() is not None
+                    if not is_blocked_blank:
+                        continue
+                if match_norm:
+                    hit_norms.add(match_norm)
+                    hit_candidates.append(rem_norms[match_norm])
+                if match_bvid:
+                    hit_bvids.add(match_bvid)
+                    hit_candidates.append(rem_bvids[match_bvid])
+
+    if not hit_norms and not hit_bvids:
+        return direct_blocked, set()
+
+    allowed_norms: set[str] = set()
+    allowed_bvids: set[str] = set()
+    unique_hit_candidates = list(dict.fromkeys(hit_candidates))
+    for batch_start in range(0, len(unique_hit_candidates), 40):
+        batch = unique_hit_candidates[batch_start:batch_start + 40]
+        hit_sql, hit_params = _url_filter_sql(batch)
+        sql = (
+            "SELECT r.memory_id, r.source, r.url "
+            "FROM raw_items r "
+            f"WHERE r.status = 'active' AND r.url != '' AND {hit_sql}"
+        )
+        for row in conn.execute(sql, hit_params):
+            r_url = row["url"]
+            nu = canonical_probe_url(r_url)
+            bvid = _bilibili_bvid(r_url) if row["source"] == "bilibili" else ""
+            if not ((nu and nu in hit_norms) or (bvid and bvid in hit_bvids)):
+                continue
+            is_allowed = conn.execute(
+                f"SELECT 1 FROM raw_items r WHERE r.memory_id = ? AND {UNBLOCKED_RAW_OR_SAVED_SQL}",
+                (row["memory_id"],),
+            ).fetchone() is not None
+            if is_allowed:
+                if nu and nu in hit_norms:
+                    allowed_norms.add(nu)
+                if bvid and bvid in hit_bvids:
+                    allowed_bvids.add(bvid)
+
+    return direct_blocked | (hit_norms - allowed_norms), (hit_bvids - allowed_bvids)
+
+
+def filter_blocked_probe(
+    probe: Mapping[str, object],
+    blocked: Callable[[Mapping[str, object]], bool],
+    *,
+    extra_blocked_urls: Iterable[str] = (),
+) -> dict:
+    """Strip blocked chat evidence from a stored probe payload without mutating non-chat results."""
+    raw_highlights = json_value(probe.get("chat_highlights"), [])
+    if not isinstance(raw_highlights, list):
+        return dict(probe)
+    kept_highlights: list[dict] = []
+    dropped_highlights: list[dict] = []
+    dropped_highlight_urls: set[str] = set()
+    kept_highlight_urls: set[str] = set()
+    for item in raw_highlights:
+        if not isinstance(item, dict):
+            continue
+        contributors = [c for c in json_value(item.get("contributors"), []) if isinstance(c, dict)]
+        url_str = item.get("url").strip() if isinstance(item.get("url"), str) else ""
+        norm_url = canonical_probe_url(url_str)
+        if blocked(item) or any(blocked(c) for c in contributors):
+            dropped_highlights.append(item)
+            if url_str:
+                dropped_highlight_urls.add(url_str)
+            if norm_url:
+                dropped_highlight_urls.add(norm_url)
+        else:
+            kept_highlights.append(item)
+            if url_str:
+                kept_highlight_urls.add(url_str)
+            if norm_url:
+                kept_highlight_urls.add(norm_url)
+
+    raw_findings = json_value(probe.get("findings"), [])
+    raw_finding_sources = probe.get("finding_sources")
+    has_finding_sources = isinstance(raw_findings, list) and isinstance(raw_finding_sources, list) and len(raw_finding_sources) == len(raw_findings)
+    blocked_finding_idx: set[int] = set()
+    blocked_bili_urls: set[str] = set()
+    if has_finding_sources:
+        for idx, fs in enumerate(raw_finding_sources):
+            if not isinstance(fs, dict):
+                continue
+            fs_contributors = [c for c in json_value(fs.get("contributors"), []) if isinstance(c, dict)]
+            if blocked(fs) or any(blocked(c) for c in fs_contributors):
+                blocked_finding_idx.add(idx)
+                if str(fs.get("source") or "").strip().casefold() == "bilibili":
+                    if isinstance(u := fs.get("url"), str) and u.strip():
+                        blocked_bili_urls.add(u.strip())
+                        if nu := canonical_probe_url(u):
+                            blocked_bili_urls.add(nu)
+
+    raw_archive_sources = json_value(probe.get("archive_sources"), [])
+    kept_archive_sources: list[dict] = []
+    dropped_archive_urls: set[str] = set()
+    kept_archive_urls: set[str] = set()
+    dropped_archive = False
+    has_archive_sources = isinstance(probe.get("archive_sources"), list)
+    if has_archive_sources and isinstance(raw_archive_sources, list):
+        for entry in raw_archive_sources:
+            if not isinstance(entry, dict):
+                continue
+            url_str = entry.get("url").strip() if isinstance(entry.get("url"), str) else ""
+            norm_url = canonical_probe_url(url_str)
+            if blocked(entry):
+                dropped_archive = True
+                if url_str:
+                    dropped_archive_urls.add(url_str)
+                if norm_url:
+                    dropped_archive_urls.add(norm_url)
+                continue
+            if url_str:
+                kept_archive_urls.add(url_str)
+            if norm_url:
+                kept_archive_urls.add(norm_url)
+            kept_archive_sources.append(entry)
+
+    raw_web_sources = json_value(probe.get("web_sources"), [])
+    kept_web_sources: list[dict] = []
+    dropped_bilibili_urls: set[str] = set(blocked_bili_urls)
+    dropped_non_bili_web_urls: set[str] = set()
+    seed_extra_urls: set[str] = set()
+    for raw_u in extra_blocked_urls:
+        if isinstance(raw_u, str) and (clean_u := raw_u.strip()):
+            seed_extra_urls.add(clean_u)
+            if norm_u := canonical_probe_url(clean_u):
+                seed_extra_urls.add(norm_u)
+    for container in (raw_web_sources, raw_findings):
+        if isinstance(container, list):
+            for entry in container:
+                if (
+                    isinstance(entry, dict)
+                    and isinstance(raw_u := entry.get("url"), str)
+                    and (clean_u := raw_u.strip())
+                    and (tg_cid := _tg_url_channel_id(clean_u))
+                    and blocked({"source": "tg_group", "channel_id": tg_cid})
+                ):
+                    seed_extra_urls.add(clean_u)
+                    if norm_u := canonical_probe_url(clean_u):
+                        seed_extra_urls.add(norm_u)
+    blocked_web_urls: set[str] = blocked_bili_urls | dropped_archive_urls | (dropped_highlight_urls - kept_highlight_urls) | seed_extra_urls
+    blocked_bvids: set[str] = {bvid for u in blocked_web_urls if (bvid := _bilibili_bvid(u))}
+    kept_bilibili_count = 0
+    kept_non_bili_web_count = 0
+    dropped_bilibili = False
+    dropped_non_bili_web = False
+    if isinstance(raw_web_sources, list):
+        bili_blocked_idx: set[int] = set()
+        for idx, entry in enumerate(raw_web_sources):
+            if not isinstance(entry, dict):
+                continue
+            provider = str(entry.get("provider") or "").strip().casefold()
+            cid = entry.get("channel_id")
+            url_str = entry.get("url").strip() if isinstance(entry.get("url"), str) else ""
+            norm_url = canonical_probe_url(url_str)
+            bvid = _bilibili_bvid(url_str)
+            if (provider == "bilibili" or bvid) and (
+                (isinstance(cid, str) and cid.strip() and blocked({"source": "bilibili", "channel_id": cid.strip()}))
+                or (url_str and (url_str in blocked_web_urls or norm_url in blocked_web_urls))
+                or (bvid and bvid in blocked_bvids)
+            ):
+                bili_blocked_idx.add(idx)
+                if url_str:
+                    blocked_web_urls.add(url_str)
+                    if provider == "bilibili":
+                        dropped_bilibili_urls.add(url_str)
+                if norm_url:
+                    blocked_web_urls.add(norm_url)
+                    if provider == "bilibili":
+                        dropped_bilibili_urls.add(norm_url)
+                if bvid:
+                    blocked_bvids.add(bvid)
+        for idx, entry in enumerate(raw_web_sources):
+            if not isinstance(entry, dict):
+                continue
+            provider = str(entry.get("provider") or "").strip().casefold()
+            url_str = entry.get("url").strip() if isinstance(entry.get("url"), str) else ""
+            norm_url = canonical_probe_url(url_str)
+            bvid = _bilibili_bvid(url_str)
+            if (
+                idx in bili_blocked_idx
+                or (url_str and (url_str in blocked_web_urls or norm_url in blocked_web_urls))
+                or (bvid and bvid in blocked_bvids)
+            ):
+                if provider == "bilibili":
+                    dropped_bilibili = True
+                    if url_str:
+                        dropped_bilibili_urls.add(url_str)
+                    if norm_url:
+                        dropped_bilibili_urls.add(norm_url)
+                else:
+                    dropped_non_bili_web = True
+                    if url_str:
+                        dropped_non_bili_web_urls.add(url_str)
+                    if norm_url:
+                        dropped_non_bili_web_urls.add(norm_url)
+                if bvid:
+                    blocked_bvids.add(bvid)
+                continue
+            if provider == "bilibili":
+                kept_bilibili_count += 1
+            else:
+                kept_non_bili_web_count += 1
+            kept_web_sources.append(entry)
+
+    if (
+        not dropped_highlights
+        and not blocked_finding_idx
+        and not dropped_bilibili
+        and not dropped_non_bili_web
+        and not dropped_archive
+        and not seed_extra_urls
+    ):
+        return dict(probe)
+
+    updated = dict(probe)
+    updated["chat_highlights"] = kept_highlights
+    if dropped_bilibili or dropped_non_bili_web:
+        updated["web_sources"] = kept_web_sources
+    if dropped_archive:
+        updated["archive_sources"] = kept_archive_sources
+    raw_counts = json_value(probe.get("counts"), {})
+    counts = dict(raw_counts) if isinstance(raw_counts, dict) else {}
+    if dropped_highlights:
+        counts["local_chat"] = len(kept_highlights)
+    if dropped_bilibili:
+        counts["bilibili"] = kept_bilibili_count
+    if dropped_non_bili_web:
+        counts["web"] = kept_non_bili_web_count
+    if dropped_archive:
+        counts["local_archive"] = len(kept_archive_sources)
+    updated["counts"] = counts
+
+    dropped_labels: set[str] = set()
+    kept_labels: set[str] = set()
+    dropped_urls: set[str] = dropped_bilibili_urls | dropped_archive_urls | dropped_non_bili_web_urls | seed_extra_urls
+    kept_urls: set[str] = set(kept_archive_urls)
+    dropped_snippets: list[str] = []
+    kept_snippets: list[str] = []
+    for item in dropped_highlights:
+        for key in ("source", "channel_name"):
+            if norm := _norm_channel_name(item.get(key)):
+                dropped_labels.add(norm)
+        if isinstance(url := item.get("url"), str) and url.strip():
+            dropped_urls.add(url.strip())
+            if nu := canonical_probe_url(url):
+                dropped_urls.add(nu)
+        if isinstance(snip := item.get("snippet"), str) and snip.strip():
+            dropped_snippets.append(snip)
+    for item in kept_highlights:
+        for key in ("source", "channel_name"):
+            if norm := _norm_channel_name(item.get(key)):
+                kept_labels.add(norm)
+        if isinstance(url := item.get("url"), str) and url.strip():
+            kept_urls.add(url.strip())
+            if nu := canonical_probe_url(url):
+                kept_urls.add(nu)
+        if isinstance(snip := item.get("snippet"), str) and snip.strip():
+            kept_snippets.append(snip)
+    for entry in kept_web_sources:
+        if isinstance(url := entry.get("url"), str) and url.strip():
+            kept_urls.add(url.strip())
+            if nu := canonical_probe_url(url):
+                kept_urls.add(nu)
+    blocked_finding_labels = dropped_labels - kept_labels
+    blocked_finding_urls = dropped_urls - kept_urls
+    kept_bvids = {bvid for u in kept_urls if (bvid := _bilibili_bvid(u))}
+    blocked_finding_bvids = (blocked_bvids | {bvid for u in blocked_finding_urls if (bvid := _bilibili_bvid(u))}) - kept_bvids
+
+    if isinstance(raw_findings, list):
+        kept_findings = []
+        kept_sources = [] if has_finding_sources else None
+        for idx, finding in enumerate(raw_findings):
+            if not isinstance(finding, dict):
+                continue
+            if idx in blocked_finding_idx:
+                continue
+            f_url = str(finding.get("url") or "").strip()
+            f_norm = canonical_probe_url(f_url)
+            f_bvid = _bilibili_bvid(f_url)
+            if (
+                (f_url and (f_url in blocked_finding_urls or f_norm in blocked_finding_urls))
+                or (f_bvid and f_bvid in blocked_finding_bvids)
+            ):
+                continue
+            if dropped_bilibili and finding.get("kind") in ("bilibili", "bilibili_search") and not kept_bilibili_count:
+                continue
+            if dropped_archive and finding.get("kind") == "local_archive" and not kept_archive_sources:
+                continue
+            if finding.get("kind") == "local_chat" and dropped_highlights:
+                if not kept_highlights:
+                    continue
+                f_src = _norm_channel_name(finding.get("source"))
+                f_claim = str(finding.get("claim") or "").strip()
+                if f_src and f_src in blocked_finding_labels:
+                    continue
+                if f_claim and any(f_claim in s for s in dropped_snippets) and not any(f_claim in s for s in kept_snippets):
+                    continue
+            kept_findings.append(finding)
+            if kept_sources is not None:
+                kept_sources.append(raw_finding_sources[idx])
+        updated["findings"] = kept_findings
+        if kept_sources is not None:
+            updated["finding_sources"] = kept_sources
+
+    if (
+        not dropped_highlights
+        and not blocked_finding_idx
+        and not dropped_bilibili
+        and not dropped_non_bili_web
+        and not dropped_archive
+        and (not isinstance(raw_findings, list) or len(updated.get("findings", [])) == len(raw_findings))
+    ):
+        return dict(probe)
+
+    local_chat = counts.get("local_chat", 0) or 0
+    local_archive = counts.get("local_archive", 0) or 0
+    bilibili = counts.get("bilibili", 0) or 0
+    web = counts.get("web", 0) or 0
+    if any(isinstance(v, int) and v > 0 for v in (local_chat, local_archive, bilibili, web)):
+        updated["summary"] = (
+            f"本次补查找到群聊线索 {local_chat} 条、本地存档 {local_archive} 条、"
+            f"B 站视频 {bilibili} 条、网页 {web} 条。"
+        )
+    else:
+        updated["summary"] = "本次补查未找到可补充的证据。"
+    return updated
 
 
 def _item_source(item: dict) -> dict:
@@ -274,21 +1351,55 @@ def deep_merge_meta(existing: object, patch: object) -> dict:
     return base
 
 
+def _merge_former_names(saved_names: object, *extra_names: object, current_name: object = "") -> list[str]:
+    current_norm = _norm_channel_name(current_name)
+    seen: set[str] = set()
+    names: list[str] = []
+    for name in (*(saved_names if isinstance(saved_names, list) else ()), *extra_names):
+        if isinstance(name, str) and (cleaned := name.strip()):
+            norm = _norm_channel_name(cleaned)
+            if norm and norm != current_norm and norm not in seen:
+                seen.add(norm)
+                names.append(cleaned)
+    return names
+
+
 def event_sources(saved: object, items: list[dict]) -> list[dict]:
     def source_key(source: dict, keys: tuple[str, ...]) -> tuple[str | None, ...]:
         fields = (source.get(key) for key in keys)
         return tuple(value if isinstance(value, str) else None for value in fields)
 
     legacy_fields = ("source", "channel_name", "timestamp", "url")
+    saved_entries = [entry for entry in json_value(saved, []) if isinstance(entry, dict)]
     remaining = {item["memory_id"]: _item_source(item) for item in items}
+    live_names_by_cid: dict[tuple[str, str], str] = {}
+    for row in remaining.values():
+        src = str(row.get("source") or "").strip()
+        cid = row.get("channel_id")
+        if src and isinstance(cid, str) and cid.strip():
+            live_names_by_cid[(src, cid.strip())] = _norm_channel_name(row.get("channel_name"))
+
+    extra_former_by_cid: dict[tuple[str, str], list[str]] = {}
+    for entry in saved_entries:
+        src = str(entry.get("source") or "").strip()
+        raw_cid = entry.get("channel_id")
+        cid = raw_cid.strip() if isinstance(raw_cid, str) else ""
+        if src and cid and (src, cid) in live_names_by_cid:
+            for prev in _merge_former_names(
+                entry.get("former_names"),
+                entry.get("channel_name"),
+                current_name=live_names_by_cid[(src, cid)],
+            ):
+                bucket = extra_former_by_cid.setdefault((src, cid), [])
+                if _norm_channel_name(prev) not in {_norm_channel_name(x) for x in bucket}:
+                    bucket.append(prev)
+
     legacy: dict[tuple[str | None, ...], list[dict]] = {}
     for row in remaining.values():
         legacy.setdefault(source_key(row, legacy_fields), []).append(row)
     sources = []
     seen: set[str | tuple[str | None, ...]] = set()
-    for source in json_value(saved, []):
-        if not isinstance(source, dict):
-            continue
+    for source in saved_entries:
         if not isinstance(item_id := source.get("item_id"), str) or not item_id:
             saved_cid = source.get("channel_id")
             item_id = None
@@ -303,27 +1414,85 @@ def event_sources(saved: object, items: list[dict]) -> list[dict]:
         if key in seen:
             continue
         seen.add(key)
-        sources.append({**source, **remaining.pop(item_id, {})})
-    return sources + list(remaining.values())
+        live = remaining.pop(item_id, None) if isinstance(item_id, str) else None
+        merged = {**source, **live} if live else dict(source)
+        if live:
+            src = str(merged.get("source") or "").strip()
+            raw_cid = merged.get("channel_id")
+            cid = raw_cid.strip() if isinstance(raw_cid, str) else ""
+            former = _merge_former_names(
+                source.get("former_names"),
+                source.get("channel_name"),
+                *extra_former_by_cid.get((src, cid), ()),
+                current_name=live.get("channel_name"),
+            )
+            if former:
+                merged["former_names"] = former
+            else:
+                merged.pop("former_names", None)
+        sources.append(merged)
+    for row in remaining.values():
+        src = str(row.get("source") or "").strip()
+        raw_cid = row.get("channel_id")
+        cid = raw_cid.strip() if isinstance(raw_cid, str) else ""
+        if src and cid and (former := extra_former_by_cid.get((src, cid))):
+            cleaned = _merge_former_names(former, current_name=row.get("channel_name"))
+            if cleaned:
+                row = {**row, "former_names": cleaned}
+        sources.append(row)
+    return sources
 
 
 def source_channels(sources: Iterable[dict], *, use_channel_names: bool = True) -> dict[str, set[str]]:
+    entries = [
+        entry for entry in sources
+        if isinstance(entry, dict) and isinstance(entry.get("source"), str) and entry["source"]
+    ]
+    identified_items: dict[tuple[str, str], str] = {}
+    for entry in entries:
+        channel = entry.get("channel_id")
+        if not (isinstance(channel, str) and channel.strip()):
+            continue
+        source = entry["source"]
+        _, norm_cid = _blacklist_key(source, channel)
+        if isinstance(iid := entry.get("item_id") or entry.get("memory_id"), str) and iid:
+            identified_items[(source, iid)] = norm_cid
+        for pid in json_value(entry.get("item_ids"), []):
+            if isinstance(pid, str) and pid:
+                identified_items[(source, pid)] = norm_cid
+
     channels: dict[str, set[str]] = {}
     identified_names: set[tuple[str, str]] = set()
     legacy_names: set[tuple[str, str]] = set()
-    for entry in sources:
-        if not isinstance(entry, dict) or not isinstance(source := entry.get("source"), str) or not source:
-            continue
+    for entry in entries:
+        source = entry["source"]
         identifiers = channels.setdefault(source, set())
         channel = entry.get("channel_id")
         name = entry.get("channel_name") if use_channel_names else None
         name = " ".join(unicodedata.normalize("NFKC", name).casefold().split()) if isinstance(name, str) else ""
+        if isinstance(channel, str) and channel.strip():
+            _, norm_cid = _blacklist_key(source, channel)
+            if name:
+                identified_names.add((source, name))
+            identifiers.add(norm_cid)
+            continue
+        matched_cids = {
+            identified_items[(source, pid)]
+            for pid in (
+                *([entry.get("item_id") or entry.get("memory_id")] if isinstance(entry.get("item_id") or entry.get("memory_id"), str) else ()),
+                *(pid for pid in json_value(entry.get("item_ids"), []) if isinstance(pid, str)),
+            )
+            if pid and (source, pid) in identified_items
+        }
+        if matched_cids:
+            identifiers.update(matched_cids)
+            if name:
+                identified_names.add((source, name))
+            continue
         if name:
-            if not isinstance(channel, str) or not channel:
-                legacy_names.add((source, name))
-                continue
-            identified_names.add((source, name))
-        identifiers.add(channel if isinstance(channel, str) else "")
+            legacy_names.add((source, name))
+            continue
+        identifiers.add("")
     # A name-only snapshot adds a channel only when no ID identifies that name on this source.
     for source, name in legacy_names - identified_names:
         channels[source].add(name)
@@ -333,16 +1502,31 @@ def source_channels(sources: Iterable[dict], *, use_channel_names: bool = True) 
 def event_corroboration(sources: Iterable[dict], base_score: float) -> tuple[float, dict]:
     channels = source_channels(sources)
     distinct_channels = sum(map(len, channels.values()))
-    bonus = round(min(0.06, 0.02 * max(0, distinct_channels - 1)), 4)
+    distinct_sources = len(channels)
+    if distinct_sources >= 2:
+        bonus = round(min(0.06, 0.03 * (distinct_sources - 1)), 4)
+    elif distinct_channels >= 2 and set(channels) != {"tg_group"}:
+        bonus = 0.01
+    else:
+        bonus = 0.0
     return min(0.98, round(base_score + bonus, 4)), {
         "base_score": base_score,
         "corroboration_bonus": bonus,
         "distinct_channels": distinct_channels,
-        "distinct_sources": len(channels),
+        "distinct_sources": distinct_sources,
     }
 
 
-def _refresh_event_corroboration(meta: dict, sources: list[dict], score: float, base_score: object) -> float:
+def _refresh_event_corroboration(
+    meta: dict,
+    sources: list[dict],
+    score: float,
+    base_score: object,
+    *,
+    blocked_channels: Callable[[Mapping[str, object]], bool] | None = None,
+    items: Iterable[dict] = (),
+    saved_sources: Iterable[dict] = (),
+) -> float:
     consolidation = meta.get("consolidation")
     if not isinstance(consolidation, dict):
         return score
@@ -350,9 +1534,58 @@ def _refresh_event_corroboration(meta: dict, sources: list[dict], score: float, 
         base_score = score
     if not 0 <= base_score <= 1:
         return score
-    score, patch = event_corroboration(sources, base_score)
+    raw_perspectives = [
+        entry for entry in json_value(consolidation.get("perspectives"), [])
+        if isinstance(entry, dict)
+    ]
+    raw_chat_channels = [
+        entry for entry in json_value(meta.get("chat_channels"), [])
+        if isinstance(entry, dict)
+    ]
+    if blocked_channels is not None:
+        eligible_sources, _, eligible_perspectives, eligible_chats, _ = filter_blocked_attribution(
+            sources, items, raw_perspectives, blocked_channels,
+            chat_channels=raw_chat_channels, saved_sources=saved_sources,
+        )
+    else:
+        eligible_sources = sources
+        eligible_perspectives = raw_perspectives
+        eligible_chats = raw_chat_channels
+    attributed_perspectives = [
+        entry for entry in eligible_perspectives
+        if isinstance(entry.get("source"), str) and entry.get("source")
+    ]
+    attributed_chats = [
+        entry for entry in eligible_chats
+        if isinstance(entry.get("source"), str) and entry.get("source")
+    ]
+    score, patch = event_corroboration([*eligible_sources, *attributed_perspectives, *attributed_chats], base_score)
     meta["consolidation"] = {**consolidation, **patch}
     return score
+
+
+def _norm_tier_id(source: object, cid: object) -> str:
+    if not isinstance(cid, str):
+        return ""
+    cleaned = cid.strip()
+    if source == "tg_group":
+        return _norm_tg_channel_id(cleaned)
+    return cleaned
+
+
+def has_attributable_survival(
+    sources: Iterable[dict],
+    items: Iterable[dict],
+    perspectives: Iterable[dict] = (),
+    chat_channels: Iterable[dict] = (),
+) -> bool:
+    """Return True when at least one surviving item or attributed channel entry remains."""
+    if any(True for _ in items):
+        return True
+    return any(
+        isinstance(entry, Mapping) and isinstance(src := entry.get("source"), str) and bool(src.strip())
+        for entry in (*sources, *perspectives, *chat_channels)
+    )
 
 
 class Database:
@@ -368,6 +1601,14 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
+        db.create_function(
+            "norm_blacklist_id",
+            2,
+            lambda src, cid: _blacklist_key(src, cid)[1] if isinstance(src, str) and isinstance(cid, str) else "",
+            deterministic=True,
+        )
+        db.create_function("norm_channel_name", 1, _norm_channel_name, deterministic=True)
+        db.create_function("norm_tier_id", 2, _norm_tier_id, deterministic=True)
         try:
             db.execute("PRAGMA foreign_keys=ON")
             with db:
@@ -455,9 +1696,12 @@ class Database:
         accepted = []
         stamp = now()
         with self.transaction(), self.connect() as db:
-            blocked = _BlacklistedChannels.read(db)
+            blocked = blocked_channel_matcher(
+                {"source": r["source"], "channel_id": r["channel_id"], "channel_name": r["channel_name"]}
+                for r in db.execute("SELECT source, channel_id, channel_name FROM channel_blacklist")
+            )
             for item, ocr in items:
-                if (item.source, item.channel_id) in blocked:
+                if blocked({"source": item.source, "channel_id": item.channel_id, "channel_name": item.channel_name}):
                     continue
                 memory_id = stable_id("item", item.source, item.channel_id, item.message_id)
                 media_json, extra_json = "[]", "{}"
@@ -536,14 +1780,15 @@ class Database:
             populated["extra_json"] = extra_json
         if not populated:
             return
+        unblocked_table_sql = UNBLOCKED_RAW_SQL.replace("r.", "raw_items.")
         identity = (source, channel_id, message_id)
         with self.connect() as db:
             if merge_images:
                 if not db.in_transaction:
                     db.execute("BEGIN IMMEDIATE")
-                stored = db.execute("""
+                stored = db.execute(f"""
                     SELECT ocr_text,media_json,extra_json FROM raw_items
-                    WHERE source=? AND channel_id=? AND message_id=? AND status IS NOT 'pruned'
+                    WHERE source=? AND channel_id=? AND message_id=? AND status IS NOT 'pruned' AND {unblocked_table_sql}
                     """, identity).fetchone()
                 if stored is None:
                     return
@@ -561,7 +1806,7 @@ class Database:
             changed = " OR ".join(f"{column} IS NOT ?" for column in populated)
             db.execute(f"""
                 UPDATE raw_items SET {assignments}
-                WHERE source=? AND channel_id=? AND message_id=? AND status IS NOT 'pruned' AND ({changed})
+                WHERE source=? AND channel_id=? AND message_id=? AND status IS NOT 'pruned' AND {unblocked_table_sql} AND ({changed})
                 """, (*populated.values(), *identity, *populated.values()))
 
     def register_media(self, url: str, source: str, role: str = "inline", caption: str = "") -> str:
@@ -612,8 +1857,15 @@ class Database:
 
     def channel_tier_map(self, sources: Iterable[str] | None = None) -> dict[tuple[str, str], str]:
         selected = None if sources is None else set(sources)
-        return {(row["source"], row["channel_id"]): row["tier"] for row in self.list_channel_tiers()
-                if selected is None or row["source"] in selected}
+        tiers: dict[tuple[str, str], str] = {}
+        for row in self.list_channel_tiers():
+            src = row["source"]
+            if selected is not None and src not in selected:
+                continue
+            key = (src, _norm_tier_id(src, row["channel_id"]))
+            if row["tier"] == "high" or key not in tiers:
+                tiers[key] = row["tier"]
+        return tiers
 
     def set_channel_tier(self, source: str, channel_id: str, tier: str, channel_name: str = "") -> dict:
         if source not in CHANNEL_TIER_SOURCES or tier not in ("high", "normal"):
@@ -621,18 +1873,38 @@ class Database:
         channel_id = channel_id.strip()
         if not channel_id or channel_id == OFFLINE_SYNC_CHANNEL_ID:
             raise ValueError("需要有效的群聊 ID。")
-        return self.rows("""
-            INSERT INTO channel_tiers(source, channel_id, channel_name, tier, updated_at)
-            VALUES (?1, ?2, coalesce(nullif(?3,''),
-                (SELECT nullif(channel_name,'') FROM channel_tiers WHERE source=?1 AND channel_id=?2),
-                (SELECT nullif(channel_name,'') FROM channel_watermarks WHERE source=?1 AND channel_id=?2), ?2), ?4, ?5)
-            ON CONFLICT(source,channel_id) DO UPDATE SET
-                channel_name=excluded.channel_name, tier=excluded.tier, updated_at=excluded.updated_at
-            RETURNING *
-            """, (source, channel_id, channel_name.strip(), tier, now()))[0]
+        with self.connect() as db:
+            existing_name = ""
+            if not channel_name.strip():
+                if source == "tg_group":
+                    row = db.execute(
+                        "SELECT channel_name FROM channel_tiers WHERE source=? AND norm_tier_id(source, channel_id)=norm_tier_id(source, ?) AND channel_name != '' LIMIT 1",
+                        (source, channel_id),
+                    ).fetchone()
+                else:
+                    row = db.execute(
+                        "SELECT channel_name FROM channel_tiers WHERE source=? AND channel_id=? AND channel_name != '' LIMIT 1",
+                        (source, channel_id),
+                    ).fetchone()
+                if row is not None:
+                    existing_name = row["channel_name"]
+            if source == "tg_group":
+                db.execute(
+                    "DELETE FROM channel_tiers WHERE source=? AND norm_tier_id(source, channel_id)=norm_tier_id(source, ?) AND channel_id != ?",
+                    (source, channel_id, channel_id),
+                )
+            return dict(db.execute("""
+                INSERT INTO channel_tiers(source, channel_id, channel_name, tier, updated_at)
+                VALUES (?1, ?2, coalesce(nullif(?3,''), nullif(?6,''),
+                    (SELECT nullif(channel_name,'') FROM channel_tiers WHERE source=?1 AND channel_id=?2),
+                    (SELECT nullif(channel_name,'') FROM channel_watermarks WHERE source=?1 AND channel_id=?2), ?2), ?4, ?5)
+                ON CONFLICT(source,channel_id) DO UPDATE SET
+                    channel_name=excluded.channel_name, tier=excluded.tier, updated_at=excluded.updated_at
+                RETURNING *
+                """, (source, channel_id, channel_name.strip(), tier, now(), existing_name)).fetchone())
 
     def recent_channel_activity(self, since: str, until: str) -> list[dict]:
-        return self.rows("""
+        return self.rows(f"""
             WITH recent_items AS (
                 SELECT r.source, r.channel_id, r.channel_name, r.timestamp AS last_active_at,
                     count(*) OVER (PARTITION BY r.source, r.channel_id) AS recent_7d_count,
@@ -640,8 +1912,7 @@ class Database:
                         ORDER BY r.timestamp DESC, r.memory_id) AS recency
                 FROM raw_items r WHERE r.status='active' AND r.timestamp BETWEEN ?1 AND ?2
                     AND r.source IN (SELECT value FROM json_each(?3)) AND r.channel_id != ?4
-                    AND NOT EXISTS (SELECT 1 FROM channel_blacklist b
-                                    WHERE b.source=r.source AND b.channel_id=r.channel_id)
+                    AND {UNBLOCKED_RAW_SQL}
             ), topic_counts AS (
                 SELECT r.source, r.channel_id, count(DISTINCT e.memory_id) AS recent_7d_topic_count
                 FROM events e JOIN event_items ei ON ei.event_id=e.memory_id
@@ -669,12 +1940,12 @@ class Database:
 
     @staticmethod
     def _matching_blacklist_ids(db: sqlite3.Connection, source: str, channel_id: str) -> list[str]:
-        if source != "xiaohongshu":
+        if source not in ("xiaohongshu", "tg_group"):
             return [channel_id]
-        key = channel_id.casefold()
+        key = _blacklist_key(source, channel_id)
         return [row["channel_id"] for row in db.execute("""
             SELECT channel_id FROM channel_blacklist WHERE source=? ORDER BY created_at DESC, channel_id
-            """, (source,)) if row["channel_id"].casefold() == key]
+            """, (source,)) if _blacklist_key(source, row["channel_id"]) == key]
 
     def blacklist_channel(self, source: str, channel_id: str, channel_name: str = "", reason: str = "") -> dict:
         cleaned_id = channel_id.strip()
@@ -689,10 +1960,15 @@ class Database:
             matches = self._matching_blacklist_ids(db, source, cleaned_id)
             if matches:
                 cleaned_id = matches[0]
+                if len(matches) > 1:
+                    db.executemany(
+                        "DELETE FROM channel_blacklist WHERE source=? AND channel_id=?",
+                        ((source, dup) for dup in matches[1:]),
+                    )
             if not cleaned_name:
                 existing = db.execute(
-                    "SELECT channel_name FROM channel_watermarks WHERE source=? AND channel_id=?",
-                    (source, cleaned_id),
+                    "SELECT channel_name FROM channel_watermarks WHERE source=? AND norm_blacklist_id(source, channel_id)=norm_blacklist_id(?, ?) AND channel_name != '' LIMIT 1",
+                    (source, source, cleaned_id),
                 ).fetchone()
                 cleaned_name = (existing["channel_name"] if existing else "") or cleaned_id
             db.execute("""
@@ -762,19 +2038,99 @@ class Database:
             """, ((event_id, item_id) for item_id in item_ids))
 
     @staticmethod
-    def _active_event_sources(db: sqlite3.Connection, event_id: str, preferred: str | list[dict],
-                              *, retain_snapshots: bool = False) -> list[dict]:
-        rows = [dict(row) for row in db.execute("""
+    def _active_event_items(db: sqlite3.Connection, event_id: str) -> list[dict]:
+        return [dict(row) for row in db.execute("""
             SELECT r.memory_id,r.source,r.channel_id,r.channel_name,r.author,r.timestamp,r.url
             FROM event_items ei JOIN raw_items r ON r.memory_id=ei.item_id
             WHERE ei.event_id=? AND r.status='active'
             ORDER BY r.timestamp DESC,r.memory_id
             """, (event_id,))]
-        sources = event_sources(preferred, rows)
+
+    @staticmethod
+    def _active_event_sources(db: sqlite3.Connection, event_id: str, preferred: str | list[dict],
+                              *, retain_snapshots: bool = False,
+                              rows: Sequence[dict] | None = None) -> list[dict]:
+        active_rows = list(Database._active_event_items(db, event_id) if rows is None else rows)
+        sources = event_sources(preferred, active_rows)
         if not retain_snapshots:
-            active_ids = {row["memory_id"] for row in rows}
+            active_ids = {row["memory_id"] for row in active_rows}
             sources = [source for source in sources if source.get("item_id") in active_ids]
         return sources
+
+    @staticmethod
+    def _preserve_saved_channel_ids(sources: list[dict], saved_sources: Iterable[dict]) -> list[dict]:
+        saved_cids: dict[tuple[str, str], str] = {}
+        saved_by_url_ts: dict[tuple[str, str, str], set[str]] = {}
+        saved_by_url: dict[tuple[str, str], set[str]] = {}
+        saved_by_ts: dict[tuple[str, str], set[str]] = {}
+        saved_by_name_ts: dict[tuple[str, str, str], set[str]] = {}
+        for entry in saved_sources:
+            if not isinstance(entry, dict):
+                continue
+            src = entry.get("source")
+            cid = entry.get("channel_id")
+            if not (isinstance(src, str) and src and isinstance(cid, str) and cid.strip()):
+                continue
+            clean_cid = cid.strip()
+            iid = entry.get("item_id") or entry.get("memory_id")
+            if isinstance(iid, str) and iid:
+                saved_cids[(src, iid)] = clean_cid
+                continue
+            url = str(entry.get("url") or "").strip()
+            ts = str(entry.get("timestamp") or "").strip()
+            if url and ts:
+                saved_by_url_ts.setdefault((src, url, ts), set()).add(clean_cid)
+            if url:
+                saved_by_url.setdefault((src, url), set()).add(clean_cid)
+            elif ts:
+                saved_by_ts.setdefault((src, ts), set()).add(clean_cid)
+                if norm_name := _norm_channel_name(entry.get("channel_name")):
+                    saved_by_name_ts.setdefault((src, norm_name, ts), set()).add(clean_cid)
+        if not (saved_cids or saved_by_url_ts or saved_by_url or saved_by_ts or saved_by_name_ts):
+            return sources
+        blank_url_ts: dict[tuple[str, str, str], int] = {}
+        blank_url: dict[tuple[str, str], int] = {}
+        blank_ts: dict[tuple[str, str], int] = {}
+        blank_name_ts: dict[tuple[str, str, str], int] = {}
+        for entry in sources:
+            src = entry.get("source")
+            if not (isinstance(src, str) and src):
+                continue
+            url = str(entry.get("url") or "").strip()
+            ts = str(entry.get("timestamp") or "").strip()
+            if url and ts:
+                blank_url_ts[(src, url, ts)] = blank_url_ts.get((src, url, ts), 0) + 1
+            if url:
+                blank_url[(src, url)] = blank_url.get((src, url), 0) + 1
+            elif ts:
+                blank_ts[(src, ts)] = blank_ts.get((src, ts), 0) + 1
+                if norm_name := _norm_channel_name(entry.get("channel_name")):
+                    blank_name_ts[(src, norm_name, ts)] = blank_name_ts.get((src, norm_name, ts), 0) + 1
+        preserved: list[dict] = []
+        for entry in sources:
+            cid = entry.get("channel_id")
+            if isinstance(cid, str) and cid.strip():
+                preserved.append(entry)
+                continue
+            src = entry.get("source")
+            iid = entry.get("item_id")
+            recovered = ""
+            if isinstance(src, str) and src:
+                if isinstance(iid, str) and (src, iid) in saved_cids:
+                    recovered = saved_cids[(src, iid)]
+                else:
+                    url = str(entry.get("url") or "").strip()
+                    ts = str(entry.get("timestamp") or "").strip()
+                    if url and ts and blank_url_ts.get((src, url, ts), 0) == 1 and len(matches := saved_by_url_ts.get((src, url, ts), set())) == 1:
+                        recovered = next(iter(matches))
+                    elif url and blank_url.get((src, url), 0) == 1 and len(matches := saved_by_url.get((src, url), set())) == 1:
+                        recovered = next(iter(matches))
+                    elif not url and ts and blank_ts.get((src, ts), 0) == 1 and len(matches := saved_by_ts.get((src, ts), set())) == 1:
+                        recovered = next(iter(matches))
+                    elif not url and ts and (norm_name := _norm_channel_name(entry.get("channel_name"))) and blank_name_ts.get((src, norm_name, ts), 0) == 1 and len(matches := saved_by_name_ts.get((src, norm_name, ts), set())) == 1:
+                        recovered = next(iter(matches))
+            preserved.append({**entry, "channel_id": recovered} if recovered else entry)
+        return preserved
 
     def link_event_items(self, event_id: str, item_ids: Iterable[str]) -> None:
         item_ids = tuple(dict.fromkeys(item_id for item_id in item_ids if item_id))
@@ -788,10 +2144,24 @@ class Database:
             if event is None:
                 return
             self._insert_event_items(db, event_id, item_ids)
-            sources = self._active_event_sources(db, event_id, event["sources"], retain_snapshots=True)
+            saved_sources = json_value(event["sources"], [])
+            active_rows = self._active_event_items(db, event_id)
+            sources = self._preserve_saved_channel_ids(
+                self._active_event_sources(
+                    db, event_id, event["sources"], retain_snapshots=True, rows=active_rows,
+                ),
+                saved_sources,
+            )
             meta = json_value(event["meta_json"], {})
             base_score = json_value(meta.get("consolidation"), {}).get("base_score")
-            score = _refresh_event_corroboration(meta, sources, event["score"], base_score)
+            blocked = blocked_channel_matcher(
+                {"source": r["source"], "channel_id": r["channel_id"], "channel_name": r["channel_name"]}
+                for r in db.execute("SELECT source, channel_id, channel_name FROM channel_blacklist")
+            )
+            score = _refresh_event_corroboration(
+                meta, sources, event["score"], base_score, blocked_channels=blocked,
+                items=active_rows, saved_sources=saved_sources,
+            )
             db.execute("UPDATE events SET sources=?,score=?,meta_json=? WHERE memory_id=?",
                        (json.dumps(sources, ensure_ascii=False), score, json.dumps(meta, ensure_ascii=False), event_id))
 
@@ -801,13 +2171,27 @@ class Database:
         self._insert_event_items(db, event_id, dict.fromkeys(item["memory_id"] for item in items))
         previous_meta = json_value(event["meta_json"], {})
         merged_meta = deep_merge_meta(previous_meta, meta)
+        saved_sources = json_value(event["sources"], [])
         preferred = [_item_source(item) for item in items]
         retain_snapshots = isinstance(previous_meta.get("consolidation"), dict)
         if retain_snapshots:
-            preferred = json_value(event["sources"], []) + preferred
-        sources = self._active_event_sources(db, event_id, preferred, retain_snapshots=retain_snapshots)
+            preferred = saved_sources + preferred
+        active_rows = self._active_event_items(db, event_id)
+        sources = self._preserve_saved_channel_ids(
+            self._active_event_sources(
+                db, event_id, preferred, retain_snapshots=retain_snapshots, rows=active_rows,
+            ),
+            saved_sources,
+        )
         base_score = json_value((meta or {}).get("consolidation"), {}).get("base_score")
-        score = _refresh_event_corroboration(merged_meta, sources, score, base_score)
+        blocked = blocked_channel_matcher(
+            {"source": r["source"], "channel_id": r["channel_id"], "channel_name": r["channel_name"]}
+            for r in db.execute("SELECT source, channel_id, channel_name FROM channel_blacklist")
+        )
+        score = _refresh_event_corroboration(
+            merged_meta, sources, score, base_score, blocked_channels=blocked,
+            items=active_rows, saved_sources=json_value(event["sources"], []),
+        )
         db.execute("""
             UPDATE events SET title=?,summary=?,score=?,sources=?,key_points=?,meta_json=? WHERE memory_id=?
             """, (title, summary, score, json.dumps(sources, ensure_ascii=False),
@@ -912,13 +2296,38 @@ class Database:
                 extra_meta.pop("consolidation", None)
                 absorbed_meta.append(extra_meta)
             merged_meta: dict = {}
+            merged_chats: dict[tuple[str, str, str], dict] = {}
+            saw_chat_channels = False
             for meta in (*absorbed_meta, json_value(canonical["meta_json"], {}), meta_patch):
                 if isinstance(meta, dict) and "story_link" in meta:
                     # The topic ID, slug, and story context describe the same link.
                     merged_meta.pop("story_link", None)
+                if isinstance(meta, dict) and isinstance(raw_chats := meta.get("chat_channels"), list):
+                    saw_chat_channels = True
+                    for ch in raw_chats:
+                        if not isinstance(ch, dict):
+                            continue
+                        src = str(ch.get("source") or "").strip()
+                        cid = str(ch.get("channel_id") or "").strip()
+                        cname = str(ch.get("channel_name") or "").strip()
+                        if not src or (not cid and not cname):
+                            continue
+                        ckey = (src, _blacklist_key(src, cid)[1] if cid else "", "" if cid else _norm_channel_name(cname))
+                        if ckey not in merged_chats:
+                            merged_chats[ckey] = {**ch, "source": src, "channel_id": cid, "channel_name": cname}
+                        else:
+                            if not merged_chats[ckey].get("channel_name") and cname:
+                                merged_chats[ckey]["channel_name"] = cname
+                            if ch.get("tier") == "high":
+                                merged_chats[ckey]["tier"] = "high"
                 merged_meta = deep_merge_meta(merged_meta, meta)
+            if saw_chat_channels:
+                merged_meta["chat_channels"] = list(merged_chats.values())
 
-            sources = self._active_event_sources(db, canonical_id, preferred, retain_snapshots=True)
+            sources = self._preserve_saved_channel_ids(
+                self._active_event_sources(db, canonical_id, preferred, retain_snapshots=True),
+                preferred,
+            )
             db.execute(
                 "UPDATE events SET title=?,summary=?,score=?,sources=?,key_points=?,meta_json=? WHERE memory_id=?",
                 (title, summary, score, json.dumps(sources, ensure_ascii=False),
@@ -980,7 +2389,7 @@ class Database:
         return grouped
 
     def get_event_detail(self, event_id: str, actor: str) -> dict | None:
-        from .pipeline.consolidate import extract_consolidation_blocks
+        from .pipeline.consolidate import extract_consolidation_blocks, prune_blocked_consolidation
 
         with self.connect() as db:
             if not db.in_transaction:
@@ -994,15 +2403,148 @@ class Database:
                 return None
             event = dict(row)
             items = self._event_items(db, [event_id], full=True).get(event_id, [])
-            sources = event_sources(event["sources"], items)
-            profiles = self._event_source_profiles(db, sources)
-        meta = json_value(event.get("meta_json"), {})
+            saved_sources = json_value(event["sources"], [])
+            sources = event_sources(saved_sources, items)
+            meta = json_value(event.get("meta_json"), {})
+            raw_perspectives = extract_consolidation_blocks(meta)["perspectives"]
+            raw_chat_channels = [entry for entry in json_value(meta.get("chat_channels"), []) if isinstance(entry, dict)]
+            blocked = blocked_channel_matcher(
+                {"source": r["source"], "channel_id": r["channel_id"], "channel_name": r["channel_name"]}
+                for r in db.execute("SELECT source, channel_id, channel_name FROM channel_blacklist")
+            )
+            eligible_sources, eligible_items, eligible_perspectives, eligible_chat_channels, blocked_entries = filter_blocked_attribution(
+                sources, items, raw_perspectives, blocked, chat_channels=raw_chat_channels, saved_sources=saved_sources,
+            )
+            if (sources or items or raw_perspectives or raw_chat_channels) and not has_attributable_survival(
+                eligible_sources, eligible_items, eligible_perspectives, eligible_chat_channels,
+            ):
+                return None
+            eligible_sources = self._preserve_saved_channel_ids(eligible_sources, saved_sources)
+            meta_updated = False
+            if isinstance(meta.get("story_link"), dict):
+                sanitized_link = self._sanitize_story_link(db, meta["story_link"], blocked)
+                if sanitized_link != meta["story_link"]:
+                    meta = {**meta, "story_link": sanitized_link}
+                    meta_updated = True
+            if raw_chat_channels and len(eligible_chat_channels) != len(raw_chat_channels):
+                meta = {**meta, "chat_channels": eligible_chat_channels}
+                meta_updated = True
+            if blocked_entries:
+                item_ids = collect_attribution_item_ids(items, sources, raw_perspectives)
+                deduped_item_ids = {
+                    r["item_id"]
+                    for r in db.execute(
+                        "SELECT item_id FROM reviewed_items WHERE disposition='deduped' AND item_id IN (SELECT value FROM json_each(?))",
+                        (json.dumps(item_ids),),
+                    )
+                } if item_ids else set()
+                consolidation_copy = dict(json_value(meta.get("consolidation"), {}))
+                if raw_perspectives:
+                    consolidation_copy["perspectives"] = eligible_perspectives
+                if consolidation_copy:
+                    meta = prune_blocked_consolidation(
+                        {**meta, "consolidation": consolidation_copy},
+                        blocked_entries,
+                        [*eligible_sources, *eligible_items, *eligible_perspectives, *eligible_chat_channels],
+                        deduped_item_ids=deduped_item_ids,
+                    )
+                meta_updated = True
+            if isinstance(meta.get("probe"), dict):
+                extra_blocked = self._blocked_raw_probe_urls(db, meta["probe"])
+                filtered_probe = filter_blocked_probe(meta["probe"], blocked, extra_blocked_urls=extra_blocked)
+                if filtered_probe != meta["probe"]:
+                    meta = {**meta, "probe": filtered_probe}
+                    meta_updated = True
+            consolidation = json_value(meta.get("consolidation"), {})
+            base_score = consolidation.get("base_score") if isinstance(consolidation, dict) else None
+            if type(base_score) in (int, float) and 0 <= base_score <= 1:
+                attributed_perspectives = [
+                    p for p in eligible_perspectives if isinstance(p.get("source"), str) and p.get("source")
+                ]
+                attributed_chats = [
+                    c for c in eligible_chat_channels if isinstance(c.get("source"), str) and c.get("source")
+                ]
+                recomputed, patch = event_corroboration(
+                    [*eligible_sources, *attributed_perspectives, *attributed_chats], float(base_score),
+                )
+                updated_consolidation = {**consolidation, **patch}
+                if event["score"] != recomputed or updated_consolidation != consolidation:
+                    meta_updated = True
+                meta = {**meta, "consolidation": updated_consolidation}
+                event["score"] = recomputed
+            if meta_updated:
+                event["meta_json"] = json.dumps(meta, ensure_ascii=False)
+            profiles = self._event_source_profiles(db, eligible_sources)
         blocks = extract_consolidation_blocks(meta)
-        event.update(sources=sources, key_points=json_value(event["key_points"], []), meta=meta, items=items,
-                     perspectives=blocks["perspectives"], verification=blocks["verification"],
-                     comparison=blocks["comparison"], story_link=json_value(meta.get("story_link"), {}) or None,
-                     source_profiles=profiles)
+        event.update(
+            sources=eligible_sources, key_points=json_value(event["key_points"], []), meta=meta, items=eligible_items,
+            perspectives=blocks["perspectives"], verification=blocks["verification"],
+            comparison=blocks["comparison"], story_link=json_value(meta.get("story_link"), {}) or None,
+            source_profiles=profiles,
+        )
         return event
+
+    @staticmethod
+    def _blocked_raw_probe_urls(db: sqlite3.Connection, probe: Mapping[str, object]) -> set[str]:
+        candidates: list[str] = []
+        for entry in json_value(probe.get("web_sources"), []):
+            if isinstance(entry, dict) and isinstance(u := entry.get("url"), str) and u.strip():
+                candidates.append(u.strip())
+        for finding in json_value(probe.get("findings"), []):
+            if isinstance(finding, dict) and isinstance(u := finding.get("url"), str) and u.strip():
+                candidates.append(u.strip())
+        if not candidates:
+            return set()
+        blocked_out, target_bvids = blocked_raw_probe_urls_for_conn(db, candidates)
+        if target_bvids:
+            for u in candidates:
+                if _bilibili_bvid(u) in target_bvids:
+                    blocked_out.add(u)
+        return blocked_out
+
+    def blocked_raw_probe_urls(self, probe: Mapping[str, object]) -> set[str]:
+        with self.connect() as db:
+            return self._blocked_raw_probe_urls(db, probe)
+
+    def event_ids_with_blocked_attribution(self, event_ids: Iterable[str]) -> set[str]:
+        from .pipeline.consolidate import extract_consolidation_blocks
+
+        ids = [eid for eid in dict.fromkeys(event_ids) if isinstance(eid, str) and eid]
+        if not ids:
+            return set()
+        with self.connect() as db:
+            if db.execute("SELECT 1 FROM channel_blacklist LIMIT 1").fetchone() is None:
+                return set()
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            events_rows = [
+                dict(row) for row in db.execute(
+                    "SELECT memory_id, sources, meta_json FROM events WHERE memory_id IN (SELECT value FROM json_each(?)) AND status='active'",
+                    (json.dumps(ids),),
+                )
+            ]
+            if not events_rows:
+                return set()
+            blocked = blocked_channel_matcher(
+                {"source": r["source"], "channel_id": r["channel_id"], "channel_name": r["channel_name"]}
+                for r in db.execute("SELECT source, channel_id, channel_name FROM channel_blacklist")
+            )
+            items_map = self._event_items(db, [row["memory_id"] for row in events_rows], full=False)
+            tainted: set[str] = set()
+            for row in events_rows:
+                eid = row["memory_id"]
+                ev_items = items_map.get(eid, [])
+                saved_sources = json_value(row["sources"], [])
+                meta = json_value(row["meta_json"], {})
+                persps = extract_consolidation_blocks(meta)["perspectives"]
+                chats = [e for e in json_value(meta.get("chat_channels"), []) if isinstance(e, dict)]
+                _, _, _, _, blk = filter_blocked_attribution(
+                    event_sources(saved_sources, ev_items), ev_items, persps, blocked,
+                    chat_channels=chats, saved_sources=saved_sources,
+                )
+                if blk:
+                    tainted.add(eid)
+            return tainted
 
     @staticmethod
     def _event_source_profiles(db: sqlite3.Connection, sources: list[dict]) -> list[dict]:
@@ -1043,23 +2585,194 @@ class Database:
         rows = self.rows(_CANONICAL_EVENT_SOURCES + "SELECT * FROM canonical_sources", (json.dumps(list(source_ids)),))
         return {row["source_id"]: row["event_id"] for row in rows}
 
+    def _surviving_event_ids(
+        self,
+        db: sqlite3.Connection,
+        event_ids: Sequence[str],
+        blocked: Callable[[Mapping[str, object]], bool],
+        *,
+        exclude_email_a: bool = False,
+    ) -> dict[str, tuple[str, bool]]:
+        """Map input IDs to (canonical_active_id, is_eligible_under_blacklist)."""
+        from .pipeline.consolidate import extract_consolidation_blocks
+
+        cleaned = [eid for eid in dict.fromkeys(event_ids) if isinstance(eid, str) and eid]
+        if not cleaned:
+            return {}
+        resolved_rows = db.execute(
+            _CANONICAL_EVENT_SOURCES + "SELECT * FROM canonical_sources",
+            (json.dumps(cleaned),),
+        ).fetchall()
+        resolved = {row["source_id"]: row["event_id"] for row in resolved_rows}
+        target_ids = sorted(set(resolved.values()))
+        if not target_ids:
+            return {}
+        email_guard = (
+            " AND coalesce(json_extract(CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END, '$.email.category'), '') != 'A'"
+            if exclude_email_a else ""
+        )
+        event_rows = {
+            row["memory_id"]: dict(row)
+            for row in db.execute(
+                f"SELECT memory_id, sources, meta_json FROM events WHERE status='active' AND memory_id IN (SELECT value FROM json_each(?)){email_guard}",
+                (json.dumps(target_ids),),
+            )
+        }
+        items_by_event = self._event_items(db, list(event_rows), full=False)
+        eligible_targets: set[str] = set()
+        for eid, row in event_rows.items():
+            saved_sources = json_value(row["sources"], [])
+            items = items_by_event.get(eid, [])
+            sources = event_sources(saved_sources, items)
+            meta = json_value(row["meta_json"], {})
+            raw_persp = extract_consolidation_blocks(meta)["perspectives"]
+            raw_chats = [e for e in json_value(meta.get("chat_channels"), []) if isinstance(e, dict)]
+            elig_src, elig_items, elig_persp, elig_chats, _ = filter_blocked_attribution(
+                sources, items, raw_persp, blocked, chat_channels=raw_chats, saved_sources=saved_sources,
+            )
+            if not (sources or items or raw_persp or raw_chats) or has_attributable_survival(
+                elig_src, elig_items, elig_persp, elig_chats,
+            ):
+                eligible_targets.add(eid)
+        return {sid: (cid, cid in eligible_targets) for sid, cid in resolved.items()}
+
+    def _sanitize_story_link(
+        self,
+        db: sqlite3.Connection,
+        story_link: object,
+        blocked: Callable[[Mapping[str, object]], bool],
+    ) -> object:
+        if not isinstance(story_link, dict) or not story_link:
+            return story_link
+        raw_rids = story_link.get("related_event_ids")
+        if not isinstance(raw_rids, list) or not raw_rids:
+            return story_link
+        clean_rids = [rid for rid in raw_rids if isinstance(rid, str) and rid]
+        if not clean_rids:
+            return {**story_link, "related_event_ids": [], "prev_context": "", "shift": ""}
+        dedup_rids = list(dict.fromkeys(clean_rids))
+        known_ids = {
+            row["memory_id"]
+            for row in db.execute(
+                "SELECT memory_id FROM events WHERE memory_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(clean_rids),),
+            )
+        }
+        state = self._surviving_event_ids(db, clean_rids, blocked)
+        live_rids = list(dict.fromkeys(
+            entry[0]
+            if (entry := state.get(rid)) is not None and entry[1]
+            else rid
+            for rid in clean_rids
+            if (rid not in known_ids and not _UUID_RE.match(rid))
+            or ((entry := state.get(rid)) is not None and entry[1])
+        ))
+        if live_rids != dedup_rids or live_rids != raw_rids:
+            updated = {**story_link, "related_event_ids": live_rids}
+            if live_rids != dedup_rids:
+                updated["prev_context"] = ""
+                updated["shift"] = ""
+            return updated
+        return story_link
+
+    def sanitize_story_link(self, story_link: object) -> object:
+        if not isinstance(story_link, dict) or not story_link.get("related_event_ids"):
+            return story_link
+        with self.connect() as db:
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            blocked = blocked_channel_matcher(
+                {"source": r["source"], "channel_id": r["channel_id"], "channel_name": r["channel_name"]}
+                for r in db.execute("SELECT source, channel_id, channel_name FROM channel_blacklist")
+            )
+            return self._sanitize_story_link(db, story_link, blocked)
+
+    def filter_eligible_event_ids(self, event_ids: Sequence[str]) -> list[str]:
+        if not event_ids:
+            return []
+        with self.connect() as db:
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            blocked = blocked_channel_matcher(
+                {"source": r["source"], "channel_id": r["channel_id"], "channel_name": r["channel_name"]}
+                for r in db.execute("SELECT source, channel_id, channel_name FROM channel_blacklist")
+            )
+            state = self._surviving_event_ids(db, event_ids, blocked, exclude_email_a=True)
+            return list(dict.fromkeys(
+                canonical
+                for eid in event_ids
+                if (entry := state.get(eid)) is not None and entry[1]
+                for canonical in (entry[0],)
+            ))
+
     def get_topic_events(self, topic_id: str, *, slug: str | None = None, source_ids: Sequence[str] = (),
                          limit: int = 30) -> list[dict]:
-        rows = self.rows(_CANONICAL_EVENT_SOURCES + """,
-            active_events AS (
-                SELECT memory_id,title,summary,score,created_at,sources,
-                    CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END AS meta
-                FROM events WHERE status='active'
+        from .pipeline.consolidate import extract_consolidation_blocks
+
+        if limit <= 0:
+            return []
+        source_json = json.dumps(list(source_ids))
+        page_size = max(limit, 100)
+        cursor_ts = ""
+        cursor_id = ""
+        results: list[dict] = []
+        with self.connect() as db:
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            blocked = blocked_channel_matcher(
+                {"source": r["source"], "channel_id": r["channel_id"], "channel_name": r["channel_name"]}
+                for r in db.execute("SELECT source, channel_id, channel_name FROM channel_blacklist")
             )
-            SELECT * FROM active_events
-            WHERE coalesce(json_extract(meta, '$.email.category'), '') != 'A' AND (
-                json_extract(meta, '$.story_link.topic_id') = ?
-                OR (coalesce(json_extract(meta, '$.story_link.topic_id'), '') = ''
-                    AND json_extract(meta, '$.story_link.topic_slug') = ?)
-                OR memory_id IN (SELECT event_id FROM canonical_sources)
-            ) ORDER BY created_at DESC, memory_id LIMIT ?
-            """, (json.dumps(list(source_ids)), topic_id, slug or None, limit))
-        for row in rows:
-            meta = json_value(row.pop("meta"), {})
-            row.update(sources=json_value(row["sources"], []), story_link=json_value(meta.get("story_link"), {}) or None)
-        return rows
+            while len(results) < limit:
+                page = [
+                    dict(row)
+                    for row in db.execute(_CANONICAL_EVENT_SOURCES + """,
+                        active_events AS (
+                            SELECT memory_id,title,summary,score,created_at,sources,
+                                CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END AS meta
+                            FROM events WHERE status='active'
+                        )
+                        SELECT * FROM active_events
+                        WHERE coalesce(json_extract(meta, '$.email.category'), '') != 'A' AND (
+                            json_extract(meta, '$.story_link.topic_id') = ?
+                            OR (coalesce(json_extract(meta, '$.story_link.topic_id'), '') = ''
+                                AND json_extract(meta, '$.story_link.topic_slug') = ?)
+                            OR memory_id IN (SELECT event_id FROM canonical_sources)
+                        ) AND (? = '' OR created_at < ? OR (created_at = ? AND memory_id > ?))
+                        ORDER BY created_at DESC, memory_id LIMIT ?
+                        """, (source_json, topic_id, slug or None, cursor_ts, cursor_ts, cursor_ts, cursor_id, page_size))
+                ]
+                if not page:
+                    break
+                items_by_event = self._event_items(db, [row["memory_id"] for row in page], full=False)
+                for row in page:
+                    saved_sources = json_value(row["sources"], [])
+                    items = items_by_event.get(row["memory_id"], [])
+                    sources = event_sources(saved_sources, items)
+                    meta = json_value(row.pop("meta"), {})
+                    raw_persp = extract_consolidation_blocks(meta)["perspectives"]
+                    raw_chats = [e for e in json_value(meta.get("chat_channels"), []) if isinstance(e, dict)]
+                    elig_src, elig_items, elig_persp, elig_chats, _ = filter_blocked_attribution(
+                        sources, items, raw_persp, blocked, chat_channels=raw_chats, saved_sources=saved_sources,
+                    )
+                    if (sources or items or raw_persp or raw_chats) and not has_attributable_survival(
+                        elig_src, elig_items, elig_persp, elig_chats,
+                    ):
+                        continue
+                    consolidation = json_value(meta.get("consolidation"), {})
+                    base_score = consolidation.get("base_score") if isinstance(consolidation, dict) else None
+                    if type(base_score) in (int, float) and 0 <= base_score <= 1:
+                        attr_persp = [e for e in elig_persp if isinstance(e.get("source"), str) and e.get("source")]
+                        attr_chats = [e for e in elig_chats if isinstance(e.get("source"), str) and e.get("source")]
+                        score, _ = event_corroboration([*elig_src, *attr_persp, *attr_chats], float(base_score))
+                        row["score"] = score
+                    story_link = self._sanitize_story_link(db, json_value(meta.get("story_link"), {}) or None, blocked)
+                    row.update(sources=elig_src, story_link=story_link)
+                    results.append(row)
+                    if len(results) >= limit:
+                        break
+                if len(page) < page_size:
+                    break
+                cursor_ts = page[-1]["created_at"]
+                cursor_id = page[-1]["memory_id"]
+        return results

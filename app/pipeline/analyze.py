@@ -55,8 +55,8 @@ BILIBILI_GUIDANCE = (
 REPORT_SYSTEM = (
     '你是个人信息雷达的简报编辑。constitution 只用于排序，亮点与分来源摘要只依据 by_source 中的当期事件。'
     '返回 JSON 对象 {"highlights":[],"by_source":[{"source":"","summary":""}]}。'
-    'highlights 用简洁的字符串提炼本期要点，尽量涵盖不同来源。每个来源用 1–2 句概括，'
-    'source 使用输入中的标识。不要重复标题或添加 [平台·频道 时间] 前缀。'
+    'highlights 用简洁的字符串提炼本期要点，必须在多生态来源间均衡选取（兼顾群聊讨论、公众号长文、社区动态与快讯），避免单一快讯来源包揽全部要点。'
+    '每个来源用 1–2 句概括，source 使用输入中的标识。不要重复标题或添加 [平台·频道 时间] 前缀。'
 )
 MAGPIE_ERRORS = (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, AttributeError, TypeError,
                  KeyError, IndexError, OverflowError, RuntimeError)

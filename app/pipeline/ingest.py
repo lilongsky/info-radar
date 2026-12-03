@@ -10,7 +10,7 @@ from pydantic import TypeAdapter
 
 from .. import media_cache
 from ..config import Settings
-from ..db import Database, stable_id
+from ..db import Database, blocked_channel_matcher, stable_id
 from ..schemas import CollectedItem, IngestItem
 from ..security import MAX_INLINE_CHARS, MediaRejected, image_bytes
 from .image_reader import merge_image_notes
@@ -80,8 +80,11 @@ def ingest_image(data: bytes, source: str, settings: Settings, db: Database, ocr
 def ingest(items: list[IngestItem], settings: Settings, db: Database, ocr: OCR | None = None, *,
            allow_vision: bool = True, strict_media: bool = True, allow_unread: bool = False,
            preserve_extra_on_duplicate: bool = False) -> list[str]:
-    blocked = db.blacklisted_channels()
-    eligible = [item for item in items if (item.source, item.channel_id) not in blocked]
+    blocked = blocked_channel_matcher(db.list_blacklisted_channels())
+    eligible = [
+        item for item in items
+        if not blocked({"source": item.source, "channel_id": item.channel_id, "channel_name": item.channel_name})
+    ]
     if not eligible:
         return []
     if strict_media and sum(_inline_size(image.ref) for item in eligible for image in item.images) > MAX_INLINE_CHARS:
@@ -147,9 +150,16 @@ def previous_items(db: Database, source: str, channel_id: str, message_ids: list
 
 def ingest_collected(items: list[CollectedItem], settings: Settings, db: Database, previous: dict[str, dict], *,
                      allow_vision: bool = True) -> list[str]:
-    ids = ingest(items, settings, db, allow_vision=allow_vision)
+    blocked = blocked_channel_matcher(db.list_blacklisted_channels())
+    eligible = [
+        item for item in items
+        if not blocked({"source": item.source, "channel_id": item.channel_id, "channel_name": item.channel_name})
+    ]
+    if not eligible:
+        return []
+    ids = ingest(eligible, settings, db, allow_vision=allow_vision)
     accepted = set(ids)
-    for item in items:
+    for item in eligible:
         if stable_id("item", item.source, item.channel_id, item.message_id) in accepted:
             continue
         extra_json = json.dumps(item.extra, ensure_ascii=False) if item.extra else None

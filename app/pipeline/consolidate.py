@@ -7,15 +7,16 @@ import re
 import unicodedata
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Container, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from heapq import nlargest
+from itertools import chain, groupby
 
 import numpy as np
 
 from ..config import Settings
-from ..db import Database, deep_merge_meta, event_corroboration, event_sources
+from ..db import Database, _blacklist_key, _norm_tier_id, blocked_channel_matcher, collect_attribution_item_ids, deep_merge_meta, event_corroboration, event_sources, filter_blocked_attribution, has_attributable_survival
 from ..memory.dedup import wechat_mp_article_key
 from ..memory.entities import update_entities
 from ..memory.reflect import CONSTITUTION_PROMPT_LIMIT, split_constitution_feedback
@@ -23,7 +24,7 @@ from ..memory.source_profiles import default_ecosystem_profile
 from .analyze import MAGPIE_ERRORS, PREFERENCE_FACTS, Analyzer, _clean, _clip, _distinct, _line
 from .embed import Embedder
 from .grounding import check_grounding, grounded_entities, has_content_overlap
-from .sanitize import json_value, redact, source_display_label
+from .sanitize import is_chat_group, is_tg_broadcast_item, json_value, redact, source_display_label
 
 log = logging.getLogger(__name__)
 
@@ -90,6 +91,7 @@ class EventCandidate:
     has_feedback: bool
     meta: dict
     created_at: str
+    is_tg_broadcast_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -108,7 +110,13 @@ def _source_key(value: object) -> str:
 
 
 def _channel_key(entry: dict) -> _ChannelKey:
-    return _source_key(entry.get("channel_id")), _source_key(entry.get("channel_name"))
+    src = _source_key(entry.get("source"))
+    raw_cid = entry.get("channel_id")
+    if src == "wechat_mp" and isinstance(raw_cid, str) and raw_cid.strip():
+        cid = " ".join(unicodedata.normalize("NFKC", raw_cid).split())
+    else:
+        cid = _source_key(raw_cid)
+    return cid, _source_key(entry.get("channel_name"))
 
 
 def _channels_by_source(sources: Sequence[dict]) -> dict[str, set[_ChannelKey]]:
@@ -128,22 +136,7 @@ def _may_share_channel(left: _ChannelKey, right: _ChannelKey) -> bool:
 
 
 def _blocked_channel_check(db: Database) -> Callable[[dict], bool]:
-    def channel_key(source: str, channel_id: str) -> tuple[str, str]:
-        return source, channel_id.casefold() if source == "xiaohongshu" else channel_id
-
-    entries = db.list_blacklisted_channels()
-    ids = {channel_key(entry["source"], entry["channel_id"]) for entry in entries}
-    names = {(entry["source"], name) for entry in entries if (name := _source_key(entry["channel_name"]))}
-
-    def blocked(entry: dict) -> bool:
-        source, channel_id = entry.get("source"), entry.get("channel_id")
-        if not isinstance(source, str):
-            return False
-        if isinstance(channel_id, str) and channel_id.strip():
-            return channel_key(source, channel_id.strip()) in ids
-        return (source, _source_key(entry.get("channel_name"))) in names
-
-    return blocked
+    return blocked_channel_matcher(db.list_blacklisted_channels())
 
 
 def _filter_sources(sources: list[dict], blocked: Callable[[dict], bool]) -> tuple[list[dict], set[str]]:
@@ -161,6 +154,107 @@ def _valid_score(value: object) -> float | None:
     if type(value) in (int, float) and 0.0 <= value <= 1.0:
         return float(value)
     return None
+
+
+_CLOCK_TIME_RE = re.compile(r"(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?!\d)")
+_DATE_TOKEN_RE = re.compile(
+    r"(?<!\d)(?:(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})|(\d{4})年(\d{1,2})月(\d{1,2})日?|(\d{1,2})月(\d{1,2})日)(?!\d)"
+)
+_SCALED_AMOUNT_RE = re.compile(
+    r"(?:(?<![0-9a-z_])(us\$|hk\$|nt\$|ca\$|au\$|nz\$|sg\$|s\$|c\$|a\$|rmb|cny|usd|eur|gbp|jpy|hkd)|([$€£¥₩]))?[ \t]*"
+    r"([+-]?\d+(?:[,，]\d{3})*(?:[.．]\d+)?)[ \t]*"
+    r"(万亿|亿|万|千|trillion|billion|million|thousand|mn|bn|tn|[tbmk])?[ \t]*"
+    r"(元|美元|欧元|英镑|日元|港元|人民币|rmb|cny|usd|eur|gbp|jpy|hkd)?(?![0-9a-z_])",
+    re.I,
+)
+_SCALE_WORD_CANON = {
+    "k": "thousand", "千": "thousand",
+    "m": "million", "mn": "million",
+    "b": "billion", "bn": "billion",
+    "t": "trillion", "tn": "trillion",
+}
+
+
+def extract_scaled_amounts(text: str) -> tuple[tuple[str, str, str, str], ...]:
+    """Return normalized (currency_prefix, digits, scale, currency_suffix) tuples."""
+    folded = _CLOCK_TIME_RE.sub(" ", _DATE_TOKEN_RE.sub(" ", unicodedata.normalize("NFKC", text)))
+    items: list[tuple[str, str, str, str]] = []
+    for cur_word, cur_sym, num, scale, unit in _SCALED_AMOUNT_RE.findall(folded):
+        cur = cur_word or cur_sym
+        if len(scale) == 1 and scale.islower() and not cur and not unit:
+            continue
+        if cur or scale or unit:
+            canon_scale = _SCALE_WORD_CANON.get(scale.casefold(), scale.casefold()) if scale else ""
+            items.append((
+                cur.casefold(),
+                num.replace(",", "").replace("，", ""),
+                canon_scale,
+                unit.casefold(),
+            ))
+    return tuple(items)
+
+
+def has_conflicting_scaled_amounts(left: str, right: str) -> bool:
+    """Return True when two texts differ in currency units or scale multipliers."""
+    la = tuple(key for key, _ in groupby(extract_scaled_amounts(left)))
+    ra = tuple(key for key, _ in groupby(extract_scaled_amounts(right)))
+    if la and ra and la != ra and (len(la) == len(ra) or bool({a[1] for a in la} & {b[1] for b in ra})):
+        return True
+    return has_conflicting_bare_scale_units(left, right)
+
+
+_BARE_UNIT_NUM_RE = re.compile(r"(?<![0-9a-zA-Z_])([+-]?\d+(?:[,，]\d{3})*(?:[.．]\d+)?)([kmbtKMBT])(?![0-9a-zA-Z_])")
+
+
+def has_conflicting_bare_scale_units(left: str, right: str) -> bool:
+    """Return True when two texts differ on bare k/m/b/t scaled numbers (e.g. 50m/50M vs 50b/50B)."""
+    def _extract(text: str) -> tuple[tuple[str, str], ...]:
+        folded = _CLOCK_TIME_RE.sub(" ", _DATE_TOKEN_RE.sub(" ", unicodedata.normalize("NFKC", text)))
+        return tuple(key for key, _ in groupby(
+            (num.replace(",", "").replace("，", ""), unit.casefold())
+            for num, unit in _BARE_UNIT_NUM_RE.findall(folded)
+        ))
+
+    la = _extract(left)
+    ra = _extract(right)
+    if not (la and ra and la != ra):
+        return False
+    if len(la) == len(ra):
+        return True
+    l_units: dict[str, set[str]] = defaultdict(set)
+    r_units: dict[str, set[str]] = defaultdict(set)
+    for num, unit in la:
+        l_units[num].add(unit)
+    for num, unit in ra:
+        r_units[num].add(unit)
+    return any(l_units[num] != r_units[num] for num in l_units.keys() & r_units.keys())
+
+
+_LANG_PLUS_RE = re.compile(r"(?<![0-9a-z_])([a-z])\+\+(?![0-9a-z_+])")
+_LANG_SHARP_RE = re.compile(r"(?<![0-9a-z_])([a-z])#(?![0-9a-z_#])")
+
+
+def has_conflicting_lang_tags(left: str, right: str) -> bool:
+    """Return True when two texts differ on C/C++/C#-style language tags."""
+    left_folded = unicodedata.normalize("NFKC", left).casefold()
+    right_folded = unicodedata.normalize("NFKC", right).casefold()
+    left_tags = frozenset({
+        *(f"{m[1]}plusplus" for m in _LANG_PLUS_RE.finditer(left_folded)),
+        *(f"{m[1]}sharp" for m in _LANG_SHARP_RE.finditer(left_folded)),
+    })
+    right_tags = frozenset({
+        *(f"{m[1]}plusplus" for m in _LANG_PLUS_RE.finditer(right_folded)),
+        *(f"{m[1]}sharp" for m in _LANG_SHARP_RE.finditer(right_folded)),
+    })
+    if left_tags == right_tags:
+        return False
+    if left_tags and right_tags:
+        return True
+    for tag in left_tags ^ right_tags:
+        other_text = right_folded if tag in left_tags else left_folded
+        if re.search(rf"(?<![0-9a-z_]){tag[0]}(?![0-9a-z_+#])", other_text):
+            return True
+    return False
 
 
 def _tokenize(text: str) -> Counter[str]:
@@ -460,6 +554,7 @@ def _survivor_key(candidate: EventCandidate) -> tuple:
     return (
         int(candidate.highlighted),
         int(candidate.has_feedback),
+        int(not candidate.is_tg_broadcast_only),
         candidate.base_score,
         richness,
         candidate.created_at,
@@ -475,6 +570,216 @@ def extract_consolidation_blocks(meta: dict) -> dict:
         "verification": json_value(consolidation.get("verification"), {}) or None,
         "comparison": json_value(consolidation.get("comparison"), {}) or None,
     }
+
+
+def _platform_alias_keys(source: str) -> tuple[str, ...]:
+    role = default_ecosystem_profile(source)["role"]
+    names = (source, source_display_label(source), role, *_SOURCE_ALIASES.get(source, ()))
+    return tuple(dict.fromkeys(key for label in names if (key := _source_key(label)) and key != "其他来源"))
+
+
+def prune_blocked_consolidation(
+    meta: dict,
+    blocked_entries: list[dict],
+    eligible_entries: list[dict],
+    *,
+    deduped_item_ids: Container[str] = (),
+) -> dict:
+    consolidation = json_value(meta.get("consolidation"), {})
+    if not consolidation or not blocked_entries:
+        return meta
+    raw_verif = json_value(consolidation.get("verification"), {})
+    raw_comp = json_value(consolidation.get("comparison"), {})
+    if not raw_verif and not raw_comp:
+        return meta
+
+    ids_by_item: dict[tuple[str, str], str] = {}
+    ids_by_name: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for entry in eligible_entries:
+        src = _clean(entry.get("source"))
+        raw_cid = _clean(entry.get("channel_id"))
+        cid = _blacklist_key(src.lower(), raw_cid)[1] if src and raw_cid else ""
+        cname = _source_key(entry.get("channel_name"))
+        if src and cid:
+            if isinstance(iid := entry.get("item_id") or entry.get("memory_id"), str) and iid:
+                ids_by_item[src, iid] = cid
+            for pid in json_value(entry.get("item_ids"), []):
+                if isinstance(pid, str) and pid:
+                    ids_by_item[src, pid] = cid
+            if cname:
+                ids_by_name[src, cname].add(cid)
+
+    eligible_channels: set[tuple[str, str, str]] = set()
+    item_backed_live_identities: set[tuple[str, str, str]] = set()
+    deduped_identities: set[tuple[str, str, str]] = set()
+    unlinked_identities: set[tuple[str, str, str]] = set()
+    channels_by_source: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
+    label_identities: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
+    eligible_platforms: set[str] = set()
+    active_labels: set[str] = set()
+    for entry in eligible_entries:
+        src = _clean(entry.get("source"))
+        raw_cid = _clean(entry.get("channel_id"))
+        cid = _blacklist_key(src.lower(), raw_cid)[1] if src and raw_cid else ""
+        cname = _clean(entry.get("channel_name"))
+        if raw_cid:
+            active_labels.add(_source_key(raw_cid))
+        if cname:
+            active_labels.add(_source_key(cname))
+        if not src:
+            continue
+        eligible_platforms.add(src)
+        active_labels.update(_platform_alias_keys(src))
+        norm_cname = _source_key(cname)
+        item_id = entry.get("item_id") or entry.get("memory_id")
+        p_item_ids = [iid for iid in json_value(entry.get("item_ids"), []) if isinstance(iid, str) and iid]
+        resolved_cid = cid
+        if not resolved_cid:
+            matched_item_cids = {
+                ids_by_item[src, pid]
+                for pid in (
+                    *([item_id] if isinstance(item_id, str) and item_id else ()),
+                    *p_item_ids,
+                )
+                if (src, pid) in ids_by_item
+            }
+            if len(matched_item_cids) == 1:
+                resolved_cid = next(iter(matched_item_cids))
+        if not resolved_cid and norm_cname:
+            matches = ids_by_name.get((src, norm_cname), ())
+            if len(matches) == 1:
+                resolved_cid = next(iter(matches))
+            elif len(matches) > 1:
+                continue
+        if not (resolved_cid or norm_cname):
+            continue
+        identity = (src, resolved_cid, "" if resolved_cid else norm_cname)
+        eligible_channels.add(identity)
+        channels_by_source[src].add(identity)
+        if raw_cid:
+            label_identities[_source_key(raw_cid)].add(identity)
+        if norm_cname:
+            label_identities[norm_cname].add(identity)
+        has_linked_items = (isinstance(item_id, str) and bool(item_id)) or bool(p_item_ids)
+        is_deduped_entry = (isinstance(item_id, str) and item_id in deduped_item_ids) or (
+            bool(p_item_ids) and all(iid in deduped_item_ids for iid in p_item_ids)
+        )
+        if is_deduped_entry:
+            deduped_identities.add(identity)
+        elif has_linked_items:
+            item_backed_live_identities.add(identity)
+        else:
+            unlinked_identities.add(identity)
+
+    deduped_only_identities = deduped_identities - item_backed_live_identities
+    consensus_channels = item_backed_live_identities | (unlinked_identities - deduped_only_identities)
+
+    for src, ch_set in channels_by_source.items():
+        if len(ch_set) == 1:
+            sole_id = next(iter(ch_set))
+            for alias in _platform_alias_keys(src):
+                label_identities[alias].add(sole_id)
+
+    blocked_labels: set[str] = set()
+    blocked_platforms: set[str] = set()
+    for entry in blocked_entries:
+        if cid := _clean(entry.get("channel_id")):
+            blocked_labels.add(_source_key(cid))
+        if cname := _clean(entry.get("channel_name")):
+            blocked_labels.add(_source_key(cname))
+        if (src := _clean(entry.get("source"))) and src not in eligible_platforms:
+            blocked_platforms.add(src)
+    blocked_platform_aliases = {
+        alias
+        for src in blocked_platforms
+        for alias in _platform_alias_keys(src)
+        if alias not in active_labels
+    }
+    blocked_labels.update(blocked_platform_aliases)
+    blocked_only = {k for k in blocked_labels - active_labels if k}
+    blocked_plat_tokens = {k for k in blocked_platform_aliases if k != "微信"}
+    platform_pattern = (
+        re.compile(
+            "|".join(
+                (r"(?<!\w)" if name[0].isascii() else "")
+                + re.escape(name)
+                + (r"(?!\w)" if name[-1].isascii() else "")
+                for name in sorted(blocked_plat_tokens, key=len, reverse=True)
+            ),
+            re.ASCII,
+        )
+        if blocked_plat_tokens else None
+    )
+
+    def _is_blocked_label(value: object) -> bool:
+        key = _source_key(value)
+        return bool(key and key in blocked_only)
+
+    def _position_identity(value: object) -> tuple[str, str, str] | None:
+        key = _source_key(value)
+        matches = label_identities.get(key, ())
+        return next(iter(matches)) if len(matches) == 1 else None
+
+    consolidation_copy = dict(consolidation)
+    if raw_verif:
+        consensus = (
+            [c for c in json_value(raw_verif.get("consensus"), []) if isinstance(c, str) and c.strip()]
+            if len(consensus_channels) >= 2 else []
+        )
+        single_source = [
+            entry for entry in json_value(raw_verif.get("single_source"), [])
+            if isinstance(entry, dict) and not _is_blocked_label(entry.get("source"))
+        ]
+        conflicts = []
+        if len(consensus_channels) >= 2:
+            for entry in json_value(raw_verif.get("conflicts"), []):
+                if not isinstance(entry, dict):
+                    continue
+                positions = []
+                identities: set[tuple[str, str, str]] = set()
+                for pos in json_value(entry.get("positions"), []):
+                    if not isinstance(pos, dict) or _is_blocked_label(pos.get("source")):
+                        continue
+                    identity = _position_identity(pos.get("source"))
+                    if identity is None or identity in deduped_only_identities:
+                        continue
+                    positions.append(pos)
+                    identities.add(identity)
+                if len(positions) >= 2 and len(identities) >= 2:
+                    conflicts.append({**entry, "positions": positions})
+        filtered_verif = {"consensus": consensus, "single_source": single_source, "conflicts": conflicts}
+        if any(filtered_verif.values()):
+            consolidation_copy["verification"] = filtered_verif
+        else:
+            consolidation_copy.pop("verification", None)
+
+    if raw_comp:
+        stances = []
+        for entry in json_value(raw_comp.get("stances"), []):
+            if not isinstance(entry, dict):
+                continue
+            kept_sources = [
+                src for src in json_value(entry.get("sources"), [])
+                if isinstance(src, str) and not _is_blocked_label(src)
+            ]
+            if kept_sources:
+                stances.append({**entry, "sources": kept_sources})
+        if len(eligible_platforms) < 2:
+            platform_diffs = []
+        else:
+            platform_diffs = [
+                entry for entry in json_value(raw_comp.get("platform_diffs"), [])
+                if isinstance(entry, dict)
+                and not _is_blocked_label(entry.get("platform"))
+                and not (platform_pattern and platform_pattern.search(_source_key(entry.get("platform"))))
+            ]
+        filtered_comp = {"stances": stances, "platform_diffs": platform_diffs}
+        if any(filtered_comp.values()):
+            consolidation_copy["comparison"] = filtered_comp
+        else:
+            consolidation_copy.pop("comparison", None)
+
+    return {**meta, "consolidation": consolidation_copy}
 
 
 def _filter_perspectives(perspectives: list[dict], blocked: Callable[[dict], bool],
@@ -495,7 +800,7 @@ def _candidate_text(candidate: EventCandidate) -> str:
     return "\n".join((candidate.title, candidate.summary, *candidate.key_points))
 
 
-def _build_perspectives(members: Sequence[EventCandidate]) -> list[dict]:
+def _build_perspectives(members: Sequence[EventCandidate], deduped_item_ids: Container[str] = ()) -> list[dict]:
     perspectives: dict[tuple[str, str, str], dict] = {}
 
     def add_entry(entry: dict, fallback_event_id: str = "") -> None:
@@ -521,7 +826,7 @@ def _build_perspectives(members: Sequence[EventCandidate]) -> list[dict]:
         by_channel: dict[tuple[str, str], dict] = {}
         for src in member.sources:
             item_id = src.get("item_id")
-            if isinstance(item_id, str) and item_id in covered:
+            if isinstance(item_id, str) and (item_id in covered or item_id in deduped_item_ids):
                 continue
             source = str(src.get("source") or "")
             channel_id = str(src.get("channel_id") or "")
@@ -559,8 +864,13 @@ def _corroboration_patch(
     verification: dict | None = None,
     comparison: dict | None = None,
 ) -> tuple[float, dict]:
+    attributed_perspectives = [
+        entry for entry in perspectives
+        if isinstance(entry.get("source"), str) and entry.get("source")
+    ]
     final_score, corroboration = event_corroboration(
-        merged_sources, max(member.base_score for member in members),
+        chain(merged_sources, attributed_perspectives),
+        max(member.base_score for member in members),
     )
     merged_ids = {member.event_id for member in members}
     for member in members:
@@ -584,33 +894,149 @@ def _corroboration_patch(
     return final_score, {"schema_version": schema_version, "consolidation": consolidation}
 
 
-def _merge_group(db: Database, group: ResolvedGroup, survivor: EventCandidate, absorbed: list[str]) -> bool:
-    perspectives = _build_perspectives(group.members)
+def _merge_group(
+    db: Database,
+    group: ResolvedGroup,
+    survivor: EventCandidate,
+    absorbed: list[str],
+    deduped_item_ids: Container[str] = (),
+) -> bool:
+    perspectives = _build_perspectives(group.members, deduped_item_ids)
     with db.transaction():
         blocked = _blocked_channel_check(db)
         # Verification may have used evidence from a channel blacklisted while it was running.
-        if any(blocked(source) for member in group.members for source in member.sources) or any(
-            blocked(view) for view in perspectives
-        ):
+        pre_merge_ids = [survivor.event_id, *absorbed]
+        live_rows = {
+            pre_row["memory_id"]: pre_row
+            for pre_row in db.rows(
+                "SELECT memory_id, sources, meta_json FROM events WHERE status='active' AND memory_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(pre_merge_ids),),
+            )
+        }
+        if len(live_rows) != len(pre_merge_ids):
             return False
+        live_items_map = db.event_items(pre_merge_ids, full=False)
+        pre_merge_saved = [
+            entry
+            for pre_row in live_rows.values()
+            for entry in json_value(pre_row["sources"], [])
+            if isinstance(entry, dict)
+        ]
+        pre_merge_blocked_item_ids: set[str] = set()
+        eligible_all_ids: set[str] = set()
+        # Reject merges if any member became blacklisted during verification or has zero live non-blocked attribution.
+        for member in group.members:
+            live_row = live_rows[member.event_id]
+            live_items = live_items_map.get(member.event_id, [])
+            live_saved = [e for e in json_value(live_row["sources"], []) if isinstance(e, dict)]
+            live_all_src = event_sources(live_saved, live_items)
+            live_meta = json_value(live_row["meta_json"], {})
+            live_persp = extract_consolidation_blocks(live_meta)["perspectives"]
+            live_chats = [e for e in json_value(live_meta.get("chat_channels"), []) if isinstance(e, dict)]
+
+            member_chats = [
+                e for e in json_value(member.meta.get("chat_channels"), []) if isinstance(e, dict)
+            ]
+            member_persp = extract_consolidation_blocks(member.meta)["perspectives"]
+            supplied_item_ids = {
+                iid for item in member.items
+                if isinstance(iid := item.get("memory_id"), str) and iid
+            }
+            supplied_attr_ids = set(collect_attribution_item_ids(member.items, member.sources, member_persp))
+            supplied_saved = [
+                e for e in live_saved
+                if (eid := e.get("item_id") or e.get("memory_id")) and eid in supplied_attr_ids
+            ]
+            if filter_blocked_attribution(
+                member.sources, member.items, member_persp, blocked,
+                chat_channels=member_chats, saved_sources=[*member.sources, *supplied_saved],
+            )[4]:
+                return False
+
+            m_src, m_items, m_persps, m_chats, m_blk = filter_blocked_attribution(
+                live_all_src, live_items, live_persp, blocked,
+                chat_channels=live_chats, saved_sources=pre_merge_saved,
+            )
+            eligible_m_ids = {item["memory_id"] for item in m_items}
+            eligible_all_ids.update(eligible_m_ids)
+            if not supplied_item_ids.issubset(eligible_m_ids):
+                return False
+            pre_merge_blocked_item_ids.update(
+                item["memory_id"] for item in live_items if item["memory_id"] not in eligible_m_ids
+            )
+            for b_entry in m_blk:
+                if isinstance(bid := b_entry.get("item_id") or b_entry.get("memory_id"), str) and bid:
+                    pre_merge_blocked_item_ids.add(bid)
+            had_member_attr = bool(live_all_src or live_items or live_persp or live_chats)
+            if m_blk and had_member_attr and not has_attributable_survival(m_src, m_items, m_persps, m_chats):
+                return False
+        for view in perspectives:
+            v_cid = view.get("channel_id")
+            v_has_cid = isinstance(v_cid, str) and bool(v_cid.strip())
+            v_items = [iid for iid in json_value(view.get("item_ids"), []) if isinstance(iid, str) and iid]
+            if not v_has_cid and v_items and all(iid in eligible_all_ids for iid in v_items):
+                continue
+            if blocked(view):
+                return False
         if not db.merge_events(survivor.event_id, absorbed, title=group.title, summary=group.summary,
                                score=survivor.base_score, key_points=group.key_points):
             return False
 
         # The database merge combines the current snapshots and links of all members.
         [row] = db.rows("SELECT sources,meta_json FROM events WHERE memory_id=?", (survivor.event_id,))
-        sources, blocked_item_ids = _filter_sources(json_value(row["sources"], []), blocked)
+        survivor_items = db.rows("""
+            SELECT r.memory_id, r.source, r.channel_id, r.channel_name, r.author, r.url, r.timestamp
+            FROM event_items ei JOIN raw_items r ON r.memory_id=ei.item_id
+            WHERE ei.event_id=? AND r.status='active'
+            """, (survivor.event_id,))
+        row_meta = json_value(row["meta_json"], {})
+        raw_chats = [e for e in json_value(row_meta.get("chat_channels"), []) if isinstance(e, dict)]
+        saved_sources = [*pre_merge_saved, *(e for e in json_value(row["sources"], []) if isinstance(e, dict))]
+        sources, _, perspectives, eligible_chats, blocked_entries = filter_blocked_attribution(
+            event_sources(row["sources"], survivor_items), survivor_items, perspectives, blocked,
+            extra_blocked_item_ids=pre_merge_blocked_item_ids,
+            chat_channels=raw_chats, saved_sources=saved_sources,
+        )
+        sources = db._preserve_saved_channel_ids(sources, saved_sources)
+        blocked_item_ids = sorted(pre_merge_blocked_item_ids | {
+            item_id
+            for entry in blocked_entries
+            if isinstance(item_id := entry.get("item_id") or entry.get("memory_id"), str) and item_id
+        })
         if blocked_item_ids:
-            # Event hydration supplements saved sources with linked items.
+            blocked_id_set = set(blocked_item_ids)
+            hidden_blocked_ids = sorted({
+                item["memory_id"]
+                for item in survivor_items
+                if item["memory_id"] in blocked_id_set and not blocked(item)
+            })
             db.execute("""
                 DELETE FROM event_items WHERE event_id=? AND item_id IN (SELECT value FROM json_each(?))
-                """, (survivor.event_id, json.dumps(sorted(blocked_item_ids))))
-            perspectives = _filter_perspectives(perspectives, blocked, blocked_item_ids)
+                """, (survivor.event_id, json.dumps(blocked_item_ids)))
+            if hidden_blocked_ids:
+                db.execute("""
+                    UPDATE raw_items SET status='pruned', content='', ocr_text='' WHERE memory_id IN (SELECT value FROM json_each(?))
+                    """, (json.dumps(hidden_blocked_ids),))
 
+        verif_out, comp_out = group.verification, group.comparison
+        if blocked_entries and (verif_out or comp_out):
+            pruned_analysis = prune_blocked_consolidation(
+                {"consolidation": {
+                    **({"verification": verif_out} if verif_out else {}),
+                    **({"comparison": comp_out} if comp_out else {}),
+                }},
+                blocked_entries,
+                [*sources, *perspectives, *eligible_chats],
+                deduped_item_ids=deduped_item_ids,
+            )
+            pruned_blocks = extract_consolidation_blocks(pruned_analysis)
+            verif_out, comp_out = pruned_blocks["verification"], pruned_blocks["comparison"]
         final_score, patch = _corroboration_patch(
-            survivor, group.members, sources, perspectives, group.verification, group.comparison,
+            survivor, group.members, [*sources, *eligible_chats], perspectives, verif_out, comp_out,
         )
-        meta = deep_merge_meta(json_value(row["meta_json"], {}), patch)
+        meta = deep_merge_meta(row_meta, patch)
+        if raw_chats and len(eligible_chats) != len(raw_chats):
+            meta["chat_channels"] = eligible_chats
         for key in ("verification", "comparison"):
             if key not in patch["consolidation"]:
                 meta["consolidation"].pop(key, None)
@@ -637,47 +1063,169 @@ def _split_highlighted(
     return [group for group in buckets.values() if len(group) >= 2]
 
 
-def _member_evidence(member: EventCandidate) -> str:
+def _canon_channel_ident(entry: dict, ids_by_name: Mapping[tuple[str, str], set[str]] | None = None) -> tuple[str, str, str] | None:
+    src = _source_key(entry.get("source"))
+    raw_cid = entry.get("channel_id")
+    cid = _blacklist_key(src, raw_cid)[1] if src and isinstance(raw_cid, str) and raw_cid.strip() else ""
+    name = _source_key(entry.get("channel_name"))
+    if not cid and name and ids_by_name is not None:
+        matches = ids_by_name.get((src, name), ())
+        if len(matches) > 1:
+            return None
+        cid = next(iter(matches), "")
+    return (src, cid, "" if cid else name) if (cid or name) else None
+
+
+def _is_deduped_perspective(view: dict, member: EventCandidate, deduped_item_ids: Container[str]) -> bool:
+    if not deduped_item_ids:
+        return False
+    view_item_ids = [iid for iid in json_value(view.get("item_ids"), []) if isinstance(iid, str) and iid]
+    if view_item_ids:
+        return all(iid in deduped_item_ids for iid in view_item_ids)
+    ids_by_name: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for entry in (*member.sources, *member.items):
+        src = _source_key(entry.get("source"))
+        raw_cid = entry.get("channel_id")
+        cid = _blacklist_key(src, raw_cid)[1] if src and isinstance(raw_cid, str) and raw_cid.strip() else ""
+        name = _source_key(entry.get("channel_name"))
+        if src and cid and name:
+            ids_by_name[src, name].add(cid)
+    deduped_channels: set[tuple[str, str, str]] = set()
+    live_channels: set[tuple[str, str, str]] = set()
+    for entry in (*member.sources, *member.items):
+        iid = entry.get("item_id") or entry.get("memory_id")
+        if not isinstance(iid, str) or not iid:
+            continue
+        ident = _canon_channel_ident(entry, ids_by_name)
+        if ident is None:
+            continue
+        if iid in deduped_item_ids:
+            deduped_channels.add(ident)
+        else:
+            live_channels.add(ident)
+    deduped_only = deduped_channels - live_channels
+    if ident := _canon_channel_ident(view, ids_by_name):
+        return ident in deduped_only
+    return bool(deduped_channels) and not live_channels
+
+
+def _member_evidence(member: EventCandidate, deduped_item_ids: Container[str] = ()) -> str:
     item_snippets = []
     for item in member.items[:6]:
+        if item.get("memory_id") in deduped_item_ids:
+            continue
         snippet = _clean(item.get("content"))[:400]
         if snippet:
             item_snippets.append(snippet)
     views = [
         _clean(value)
         for view in extract_consolidation_blocks(member.meta)["perspectives"]
+        if not _is_deduped_perspective(view, member, deduped_item_ids)
         for value in (view.get("channel_name"), view.get("title"), view.get("summary"),
                       *_key_points(view.get("key_points")))
     ]
     channel_labels = dict.fromkeys(
-        _clean(source.get(key)) for source in member.sources for key in ("source", "channel_name")
+        _clean(source.get(key))
+        for source in member.sources
+        if source.get("item_id") not in deduped_item_ids
+        for key in ("source", "channel_name")
     )
     return "\n".join((member.title, member.summary, *member.key_points, *channel_labels, *views, *item_snippets))
 
 
 def _participating_sources(
     members: Sequence[EventCandidate],
+    deduped_item_ids: Container[str] = (),
 ) -> tuple[dict[str, dict[_ChannelIdentity, str]], set[str]]:
-    entries = [(_source_key(entry.get("source")), _channel_key(entry), entry)
-               for member in members for entry in member.sources]
+    raw_perspectives = [
+        entry
+        for member in members
+        for entry in extract_consolidation_blocks(member.meta)["perspectives"]
+        if isinstance(entry.get("source"), str) and entry.get("source")
+    ]
+    all_source_entries = [src for member in members for src in member.sources]
+    ids_by_item: dict[tuple[str, str], str] = {}
     ids_by_name: dict[tuple[str, str], set[str]] = defaultdict(set)
-    for source, (channel_id, name), _ in entries:
-        if channel_id and name:
-            ids_by_name[source, name].add(channel_id)
+    item_backed_live_identities: set[_ChannelIdentity] = set()
+    deduped_identities: set[_ChannelIdentity] = set()
+    for entry in (*all_source_entries, *raw_perspectives):
+        src = _source_key(entry.get("source"))
+        raw_cid = entry.get("channel_id")
+        cid = _blacklist_key(src, raw_cid)[1] if src and isinstance(raw_cid, str) and raw_cid.strip() else ""
+        name = _source_key(entry.get("channel_name"))
+        if src and cid:
+            if isinstance(iid := entry.get("item_id") or entry.get("memory_id"), str) and iid:
+                ids_by_item[src, iid] = cid
+            for pid in json_value(entry.get("item_ids"), []):
+                if isinstance(pid, str) and pid:
+                    ids_by_item[src, pid] = cid
+            if name:
+                ids_by_name[src, name].add(cid)
+
+    def _resolved_ident(entry: dict) -> _ChannelIdentity | None:
+        src = _source_key(entry.get("source"))
+        raw_cid = entry.get("channel_id")
+        if src and not (isinstance(raw_cid, str) and raw_cid.strip()):
+            iid = entry.get("item_id") or entry.get("memory_id")
+            p_ids = [pid for pid in json_value(entry.get("item_ids"), []) if isinstance(pid, str) and pid]
+            matched = {
+                ids_by_item[src, pid]
+                for pid in (*([iid] if isinstance(iid, str) and iid else ()), *p_ids)
+                if (src, pid) in ids_by_item
+            }
+            if len(matched) == 1:
+                return src, next(iter(matched)), ""
+        return _canon_channel_ident(entry, ids_by_name)
+
+    for src_entry in all_source_entries:
+        ident = _resolved_ident(src_entry)
+        if ident is None:
+            continue
+        item_id = src_entry.get("item_id")
+        if isinstance(item_id, str) and item_id:
+            if item_id in deduped_item_ids:
+                deduped_identities.add(ident)
+            else:
+                item_backed_live_identities.add(ident)
+    for p_entry in raw_perspectives:
+        ident = _resolved_ident(p_entry)
+        if ident is None:
+            continue
+        p_item_ids = [iid for iid in json_value(p_entry.get("item_ids"), []) if isinstance(iid, str) and iid]
+        if p_item_ids:
+            if all(iid in deduped_item_ids for iid in p_item_ids):
+                deduped_identities.add(ident)
+            else:
+                item_backed_live_identities.add(ident)
+    deduped_only = deduped_identities - item_backed_live_identities
+
+    visible_sources = []
+    for src_entry in all_source_entries:
+        item_id = src_entry.get("item_id")
+        if isinstance(item_id, str) and item_id:
+            if item_id in deduped_item_ids:
+                continue
+        elif (ident := _resolved_ident(src_entry)) is not None and ident in deduped_only:
+            continue
+        visible_sources.append(src_entry)
+
+    perspectives = []
+    for entry in raw_perspectives:
+        p_item_ids = [iid for iid in json_value(entry.get("item_ids"), []) if isinstance(iid, str) and iid]
+        if p_item_ids and all(iid in deduped_item_ids for iid in p_item_ids):
+            continue
+        if not p_item_ids and (ident := _resolved_ident(entry)) is not None and ident in deduped_only:
+            continue
+        perspectives.append(entry)
 
     channels_by_source: dict[str, set[_ChannelIdentity]] = defaultdict(set)
     aliases: dict[str, dict[_ChannelIdentity, str]] = defaultdict(dict)
     preferred_names: dict[_ChannelIdentity, str] = {}
-    for source, (channel_id, name), entry in entries:
-        channels = channels_by_source[source]
-        if not channel_id:
-            matches = ids_by_name.get((source, name), ())
-            if len(matches) > 1:
-                continue  # A legacy display name cannot disambiguate multiple known channel IDs.
-            channel_id = next(iter(matches), "")
-        if not (channel_id or name):
+    for entry in chain(visible_sources, perspectives):
+        if (identity := _resolved_ident(entry)) is None:
             continue
-        identity = (source, channel_id, "" if channel_id else name)
+        source = identity[0]
+        channels = channels_by_source[source]
         channels.add(identity)
         channel_name = _line(entry.get("channel_name"))
         if channel_name:
@@ -711,7 +1259,11 @@ def _participating_sources(
 
 
 def _sanitize_analysis_blocks(
-    raw_verification: object, raw_comparison: object, combined_evidence: str, members: Sequence[EventCandidate],
+    raw_verification: object,
+    raw_comparison: object,
+    combined_evidence: str,
+    members: Sequence[EventCandidate],
+    deduped_item_ids: Container[str] = (),
 ) -> tuple[dict | None, dict | None]:
     def array(block: object, key: str) -> list:
         value = block.get(key) if isinstance(block, dict) else None
@@ -745,7 +1297,7 @@ def _sanitize_analysis_blocks(
     def claim(value: object) -> str:
         return supported.get(cleaned.get(value, ""), "") if isinstance(value, str) else ""
 
-    source_names, platform_names = _participating_sources(members)
+    source_names, platform_names = _participating_sources(members, deduped_item_ids)
 
     def source_matches(value: object) -> dict[_ChannelIdentity, str]:
         return source_names.get(_source_key(_line(value)), {})
@@ -754,8 +1306,17 @@ def _sanitize_analysis_blocks(
         matches = source_matches(value)
         return next(iter(matches.items())) if len(matches) == 1 else None
 
+    independent_identities = {
+        identity
+        for matches in source_names.values()
+        for identity in matches
+        if any(identity[1:])
+    }
     verification = {
-        "consensus": [text for value in consensus if (text := claim(value))],
+        "consensus": (
+            [text for value in consensus if (text := claim(value))]
+            if len(independent_identities) >= 2 else []
+        ),
         "single_source": [],
         "conflicts": [],
     }
@@ -821,19 +1382,27 @@ def _verify_cluster_llm(
     cluster: Sequence[EventCandidate],
     reference: str,
     thinking: bool,
+    deduped_item_ids: Container[str] = (),
 ) -> list[ResolvedGroup]:
     by_id = {f"E{idx}": member for idx, member in enumerate(cluster, 1)}
-    evidences = {eid: _member_evidence(member) for eid, member in by_id.items()}
-    payload_events = [
-        {
+    evidences = {eid: _member_evidence(member, deduped_item_ids) for eid, member in by_id.items()}
+    payload_events = []
+    for eid, member in by_id.items():
+        visible_sources = [src for src in member.sources if src.get("item_id") not in deduped_item_ids]
+        visible_persps = [
+            view for view in extract_consolidation_blocks(member.meta)["perspectives"]
+            if isinstance(view.get("source"), str) and view.get("source")
+        ]
+        primary_src = visible_sources[0] if visible_sources else (visible_persps[0] if visible_persps else {})
+        payload_events.append({
             "id": eid,
-            "source": member.sources[0].get("source", "") if member.sources else "",
-            "channel_name": _clean(member.sources[0].get("channel_name")) if member.sources else "",
+            "source": primary_src.get("source", ""),
+            "channel_name": _clean(primary_src.get("channel_name")),
             "sources": [
                 {"source": source, "channel_id": channel_id, "channel_name": channel_name}
                 for source, channel_id, channel_name in dict.fromkeys(
                     (_clean(src.get("source")), _clean(src.get("channel_id")), _clean(src.get("channel_name")))
-                    for src in member.sources
+                    for src in visible_sources
                 )
             ],
             "title": _clean(member.title),
@@ -846,10 +1415,9 @@ def _verify_cluster_llm(
                     "key_points": list(map(_clean, _key_points(view.get("key_points")))),
                 }
                 for view in extract_consolidation_blocks(member.meta)["perspectives"]
+                if not _is_deduped_perspective(view, member, deduped_item_ids)
             ],
-        }
-        for eid, member in by_id.items()
-    ]
+        })
     result = analyzer.structured_completion(
         CONSOLIDATE_SYSTEM,
         {"constitution": redact(reference), "events": payload_events},
@@ -899,7 +1467,7 @@ def _verify_cluster_llm(
             if isinstance(entity, str)
         )), combined_evidence)
         verification, comparison = _sanitize_analysis_blocks(
-            raw.get("verification"), raw.get("comparison"), combined_evidence, members,
+            raw.get("verification"), raw.get("comparison"), combined_evidence, members, deduped_item_ids,
         )
         verified.append(ResolvedGroup(members, title, summary, final_points, entities=entities,
                                       verification=verification, comparison=comparison))
@@ -930,6 +1498,7 @@ def consolidate_events(
     event_ids = [row["memory_id"] for row in events]
     event_ids_json = json.dumps(event_ids)
     blocked = _blocked_channel_check(db)
+    tg_tiers = db.channel_tier_map(["tg_group"])
     items_by_event = db.event_items(event_ids, full=False)
     feedback_ids = {
         row["event_id"]
@@ -944,21 +1513,66 @@ def consolidate_events(
     for row in events:
         eid = row["memory_id"]
         linked_items = items_by_event.get(eid, [])
-        all_sources = event_sources(row.get("sources"), linked_items)
-        sources, blocked_item_ids = _filter_sources(all_sources, blocked)
-        if all_sources and not sources:
-            continue
-        items = [item for item in linked_items if item["memory_id"] not in blocked_item_ids]
+        saved_sources = json_value(row.get("sources"), [])
+        all_sources = event_sources(saved_sources, linked_items)
         meta = json_value(row.get("meta_json"), {})
-        consolidation_meta = json_value(meta.get("consolidation"), {})
-        if perspectives := extract_consolidation_blocks(meta)["perspectives"]:
-            consolidation_meta["perspectives"] = _filter_perspectives(perspectives, blocked, blocked_item_ids)
+        consolidation_meta = dict(json_value(meta.get("consolidation"), {}))
+        raw_perspectives = extract_consolidation_blocks(meta)["perspectives"]
+        raw_chat_channels = [entry for entry in json_value(meta.get("chat_channels"), []) if isinstance(entry, dict)]
+        sources, items, filtered_perspectives, eligible_chat_channels, _ = filter_blocked_attribution(
+            all_sources, linked_items, raw_perspectives, blocked,
+            chat_channels=raw_chat_channels, saved_sources=saved_sources,
+        )
+        if raw_perspectives:
+            consolidation_meta["perspectives"] = filtered_perspectives
+            meta = {**meta, "consolidation": consolidation_meta}
+        if raw_chat_channels and len(eligible_chat_channels) != len(raw_chat_channels):
+            meta = {**meta, "chat_channels": eligible_chat_channels}
+        if (all_sources or raw_perspectives or raw_chat_channels) and not has_attributable_survival(
+            sources, items, filtered_perspectives, eligible_chat_channels,
+        ):
+            continue
         raw_score = _valid_score(row.get("score"))
         if raw_score is None:
             raw_score = 0.5
         base_score = _valid_score(consolidation_meta.get("base_score"))
         if base_score is None:
             base_score = raw_score
+        source_platforms = {
+            entry.get("source") for entry in (*sources, *filtered_perspectives, *eligible_chat_channels)
+            if isinstance(entry.get("source"), str) and entry.get("source")
+        }
+        has_non_tg = (
+            any(platform != "tg_group" for platform in source_platforms)
+            or any(item.get("source") != "tg_group" for item in items)
+        )
+        saved_tg_cids = {
+            iid: scid.strip()
+            for entry in saved_sources
+            if isinstance(entry, dict)
+            and entry.get("source") == "tg_group"
+            and isinstance(iid := entry.get("item_id") or entry.get("memory_id"), str) and iid
+            and isinstance(scid := entry.get("channel_id"), str) and scid.strip()
+        }
+        has_high_tg = any(
+            entry.get("source") == "tg_group" and (
+                tg_tiers[("tg_group", cid)] == "high"
+                if ("tg_group", cid := _norm_tier_id(
+                    "tg_group",
+                    str(entry.get("channel_id") or "").strip()
+                    or saved_tg_cids.get(entry.get("item_id") or entry.get("memory_id"), ""),
+                )) in tg_tiers
+                else entry.get("tier") == "high"
+            )
+            for entry in (*sources, *items, *filtered_perspectives, *eligible_chat_channels)
+        )
+        has_tg_human_group = any(item.get("source") == "tg_group" and is_chat_group(item) for item in items)
+        is_tg_broadcast_only = (
+            bool(source_platforms or items)
+            and not has_non_tg
+            and not has_high_tg
+            and not has_tg_human_group
+        )
         candidates.append(EventCandidate(
             event_id=eid,
             title=str(row.get("title") or ""),
@@ -972,6 +1586,7 @@ def consolidate_events(
             has_feedback=eid in feedback_ids,
             meta=meta,
             created_at=str(row.get("created_at") or ""),
+            is_tg_broadcast_only=is_tg_broadcast_only,
         ))
 
     if len(candidates) < 2:
@@ -1048,11 +1663,48 @@ def consolidate_events(
 
     reference, _ = split_constitution_feedback(constitution[:CONSTITUTION_PROMPT_LIMIT])
     thinking = settings.flag("CONSOLIDATE_THINKING_ENABLED", False)
+    tg_group_chat_ids = {
+        item["memory_id"]
+        for candidate in candidates
+        for item in candidate.items
+        if item.get("source") == "tg_group" and is_chat_group(item)
+    }
+    tg_broadcast_ids = sorted({
+        *(
+            item["memory_id"]
+            for candidate in candidates
+            for item in candidate.items
+            if is_tg_broadcast_item(item)
+        ),
+        *(
+            item_id
+            for candidate in candidates
+            for src in candidate.sources
+            if src.get("source") == "tg_group"
+            and isinstance(item_id := src.get("item_id"), str) and item_id
+            and item_id not in tg_group_chat_ids
+        ),
+        *(
+            item_id
+            for candidate in candidates
+            for persp in extract_consolidation_blocks(candidate.meta)["perspectives"]
+            if persp.get("source") == "tg_group"
+            for item_id in json_value(persp.get("item_ids"), [])
+            if isinstance(item_id, str) and item_id and item_id not in tg_group_chat_ids
+        ),
+    })
+    deduped_item_ids = {
+        row["item_id"]
+        for row in db.rows(
+            "SELECT item_id FROM reviewed_items WHERE disposition='deduped' AND item_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(tg_broadcast_ids),),
+        )
+    } if tg_broadcast_ids else set()
 
     def resolve_cluster(members: list[EventCandidate]) -> list[ResolvedGroup]:
         if has_gateway:
             try:
-                return _verify_cluster_llm(analyzer, members, reference, thinking)
+                return _verify_cluster_llm(analyzer, members, reference, thinking, deduped_item_ids)
             except MAGPIE_ERRORS as error:
                 log.warning("Consolidation LLM unavailable (%s); falling back to high-confidence merge.",
                             type(error).__name__)
@@ -1067,7 +1719,17 @@ def consolidate_events(
             cos_floor=0.82,
             lex_threshold=0.72,
             lex_floor=0.68,
-            compatible=lambda left, right: compatible(sub_indices[left], sub_indices[right]),
+            compatible=lambda left, right: (
+                compatible(sub_indices[left], sub_indices[right])
+                and not has_conflicting_scaled_amounts(
+                    candidate_texts[sub_indices[left]],
+                    candidate_texts[sub_indices[right]],
+                )
+                and not has_conflicting_lang_tags(
+                    candidate_texts[sub_indices[left]],
+                    candidate_texts[sub_indices[right]],
+                )
+            ),
         )
         fallback = []
         for group in tight:
@@ -1091,7 +1753,7 @@ def consolidate_events(
         for group in batch:
             survivor = max(group.members, key=_survivor_key)
             absorbed = [member.event_id for member in group.members if member.event_id != survivor.event_id]
-            if _merge_group(db, group, survivor, absorbed):
+            if _merge_group(db, group, survivor, absorbed, deduped_item_ids):
                 merged_groups += 1
                 absorbed_events += len(absorbed)
 

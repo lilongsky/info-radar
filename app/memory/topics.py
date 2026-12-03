@@ -14,11 +14,12 @@ from itertools import islice
 import httpx
 
 from ..config import Settings
-from ..db import Database, deep_merge_meta, parse_utc, stable_id
+from ..db import (Database, _norm_tier_id, blocked_channel_matcher, deep_merge_meta, event_sources,
+                  filter_blocked_attribution, has_attributable_survival, parse_utc, stable_id)
 from ..pipeline.analyze import MAGPIE_ERRORS, Analyzer, _clip, _line
 from ..pipeline.consolidate import _tokenize
 from ..pipeline.grounding import check_grounding
-from ..pipeline.sanitize import json_value, redact
+from ..pipeline.sanitize import is_chat_group, is_tg_broadcast_item, json_value, redact
 from .markdown_store import (MarkdownStore, MemoryNote, bounded_topic_sources, close_open_fences, split_topic_manual,
                              topic_manual_markdown, topic_timeline_entries)
 from .reflect import CONSTITUTION_PROMPT_LIMIT, LOCAL_ZONE
@@ -27,12 +28,13 @@ from .retriever import MemoryRetriever
 log = logging.getLogger(__name__)
 _LINK_BATCH_SIZE = 5
 _DREAM_TOPIC_LIMIT = 15
+_DREAM_TG_BROADCAST_LIMIT = 4
 _VECTOR_EVENT_LIMIT = 5
 _STATUS_HEADING = re.compile(r"^## 现状与定性[ \t]*$", re.M)
 _TIMELINE_LINE = re.compile(r"- \d{4}-\d{2}-\d{2}：[ \t]*\S")
 
 _ACTIVE_EVENTS = """
-    SELECT e.memory_id,e.title,e.summary,e.created_at,e.key_points,e.meta_json
+    SELECT e.memory_id,e.title,e.summary,e.created_at,e.key_points,e.sources,e.meta_json
     FROM events e
     WHERE e.status='active' AND coalesce(
         json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json ELSE '{}' END, '$.email.category'),
@@ -76,6 +78,9 @@ class _Event:
     meta: dict
     entities: dict[str, str]
     terms: set[str]
+    platforms: frozenset[str] = frozenset()
+    tg_broadcast_only: bool = False
+    eligible_item_ids: frozenset[str] = frozenset()
 
     @property
     def text(self) -> str:
@@ -127,22 +132,89 @@ def _rows_for_ids(db: Database, ids: Iterable[str]) -> list[dict]:
 def _load_events(db: Database, rows: Sequence[dict]) -> dict[str, _Event]:
     if not rows:
         return {}
+    event_ids_json = json.dumps([row["memory_id"] for row in rows])
     entities: dict[str, dict[str, str]] = defaultdict(dict)
     for row in db.rows("""
         SELECT ee.event_id,ee.entity_id,e.name FROM event_entities ee
         JOIN entities e ON e.memory_id=ee.entity_id
         WHERE e.status='active' AND ee.event_id IN (SELECT value FROM json_each(?))
         ORDER BY e.name,e.memory_id
-        """, (json.dumps([row["memory_id"] for row in rows]),)):
+        """, (event_ids_json,)):
         entities[row["event_id"]][row["entity_id"]] = row["name"]
+    linked_items: dict[str, list[dict]] = defaultdict(list)
+    for row in db.rows("""
+        SELECT ei.event_id,r.memory_id,r.source,r.channel_id,r.channel_name,r.url,r.timestamp,r.extra_json,
+            substr(r.content,1,500) AS content
+        FROM event_items ei JOIN raw_items r ON r.memory_id=ei.item_id
+        WHERE r.status='active' AND ei.event_id IN (SELECT value FROM json_each(?))
+        """, (event_ids_json,)):
+        linked_items[row["event_id"]].append(row)
+    tg_tiers = db.channel_tier_map(["tg_group"])
+    is_blocked = blocked_channel_matcher(db.list_blacklisted_channels())
     events = {}
     for row in rows:
         if (created_at := parse_utc(row["created_at"])) is not None:
             event_id, title, summary = row["memory_id"], row["title"], row["summary"]
             key_points = tuple(point for point in json_value(row["key_points"], []) if isinstance(point, str))
-            events[event_id] = _Event(event_id, title, summary, created_at, key_points,
-                                      json_value(row["meta_json"], {}), entities[event_id],
-                                      set(_tokenize(f"{title}\n{summary}")))
+            meta = json_value(row["meta_json"], {})
+            raw_items = linked_items.get(event_id, ())
+            saved_sources = json_value(row.get("sources"), [])
+            raw_sources = event_sources(saved_sources, list(raw_items))
+            raw_perspectives = [
+                entry for entry in json_value(json_value(meta.get("consolidation"), {}).get("perspectives"), [])
+                if isinstance(entry, dict)
+            ]
+            raw_chat_channels = [
+                entry for entry in (*json_value(row.get("chat_channels"), []), *json_value(meta.get("chat_channels"), []))
+                if isinstance(entry, dict)
+            ]
+            sources, items, perspectives, chat_channels, _ = filter_blocked_attribution(
+                raw_sources, raw_items, raw_perspectives, is_blocked,
+                chat_channels=raw_chat_channels, saved_sources=saved_sources,
+            )
+            had_attribution = bool(raw_sources or raw_items or raw_perspectives or raw_chat_channels)
+            if had_attribution and not has_attributable_survival(sources, items, perspectives, chat_channels):
+                continue
+            eligible_item_ids = frozenset(item["memory_id"] for item in items if isinstance(item.get("memory_id"), str))
+            platforms = frozenset(
+                source for entry in (*sources, *items, *perspectives, *chat_channels)
+                if isinstance(source := entry.get("source"), str) and source
+            )
+            has_non_tg = any(platform != "tg_group" for platform in platforms)
+            saved_tg_cids = {
+                iid: scid.strip()
+                for entry in saved_sources
+                if isinstance(entry, dict)
+                and entry.get("source") == "tg_group"
+                and isinstance(iid := entry.get("item_id") or entry.get("memory_id"), str) and iid
+                and isinstance(scid := entry.get("channel_id"), str) and scid.strip()
+            }
+            has_high_tg = any(
+                entry.get("source") == "tg_group" and (
+                    tg_tiers[("tg_group", cid)] == "high"
+                    if ("tg_group", cid := _norm_tier_id(
+                        "tg_group",
+                        str(entry.get("channel_id") or "").strip()
+                        or saved_tg_cids.get(entry.get("item_id") or entry.get("memory_id"), ""),
+                    )) in tg_tiers
+                    else entry.get("tier") == "high"
+                )
+                for entry in (*sources, *items, *perspectives, *chat_channels)
+            )
+            has_tg_group = any(item.get("source") == "tg_group" and is_chat_group(item) for item in items)
+            tg_broadcast_only = (
+                platforms == frozenset({"tg_group"})
+                and not has_non_tg
+                and not has_high_tg
+                and not has_tg_group
+                and (not items or all(is_tg_broadcast_item(item) for item in items))
+            )
+            events[event_id] = _Event(
+                event_id, title, summary, created_at, key_points,
+                meta, entities[event_id],
+                set(_tokenize(f"{title}\n{summary}")), platforms, tg_broadcast_only,
+                frozenset(item["memory_id"] for item in items if isinstance(item.get("memory_id"), str)),
+            )
     return events
 
 
@@ -286,10 +358,19 @@ def _apply_link(db: Database, notes: MarkdownStore, event: _Event, decision: dic
     with notes._write_lock():
         entries = list(notes._entries("topics")) if action == "create_topic" else []
         with db.transaction():
-            event_ids = (event.memory_id, *related_ids) if action == "create_topic" else (event.memory_id,)
-            rows = {row["memory_id"]: row["meta_json"] for row in _rows_for_ids(db, event_ids)}
+            event_ids = (event.memory_id, *related_ids)
+            live_rows = _rows_for_ids(db, event_ids)
+            rows = {row["memory_id"]: row["meta_json"] for row in live_rows}
             if (prior_json := rows.get(event.memory_id)) is None:
                 return None
+            live_events = _load_events(db, live_rows)
+            if event.memory_id not in live_events:
+                return None
+            live_ev = live_events[event.memory_id]
+            if (live_ev.title, live_ev.summary, live_ev.key_points) != (event.title, event.summary, event.key_points):
+                return None
+            live_related = [rid for rid in related_ids if rid in live_events]
+            live_linked = [live_events[event.memory_id], *(live_events[rid] for rid in live_related)]
 
             body = None
             if action == "link_topic":
@@ -302,15 +383,17 @@ def _apply_link(db: Database, notes: MarkdownStore, event: _Event, decision: dic
             else:
                 base = _normalize_slug(decision.get("topic_slug"))
                 story_topics = {key: _story_topic_id(json_value(value, {})) for key, value in rows.items()}
-                entry = _topic_for_create(entries, event.memory_id, base, related_ids, story_topics)
+                entry = _topic_for_create(entries, event.memory_id, base, live_related, story_topics)
                 if entry is None:
+                    if all(item.tg_broadcast_only for item in live_linked) and len({item.day for item in live_linked}) < 2:
+                        return None
                     title = _clip(_line(decision.get("topic_title")), 250)
                     description = _clip(_line(decision.get("topic_description")), 500)
-                    if not base or not related_ids or not title or not description:
+                    if not base or not live_related or len(live_related) != len(related_ids) or not title or not description:
                         return None
                     slug = _available_topic_slug(notes, base, {_topic_slug(item) for item in entries})
                     topic_id = stable_id("topic", slug)
-                    body = _initial_wiki(description, linked_events)
+                    body = _initial_wiki(description, live_linked)
 
             latest = event.created_at
             if entry is not None:
@@ -322,13 +405,45 @@ def _apply_link(db: Database, notes: MarkdownStore, event: _Event, decision: dic
             else:
                 previous_sources, names = (), []
 
-            source_ids = bounded_topic_sources((*previous_sources, *related_ids, event.memory_id))
+            unique_prev = list(dict.fromkeys(previous_sources))
+            resolved_prev = db.resolve_event_ids(unique_prev) if unique_prev else {}
+            canonical_prev = _canonical_sources(unique_prev, resolved_prev) if unique_prev else []
+            live_prev_set = _load_events(db, _rows_for_ids(db, canonical_prev)) if canonical_prev else {}
+            live_prev_sources = [sid for sid in canonical_prev if sid in live_prev_set]
+            lost_prev_sources = bool(
+                entry is not None
+                and unique_prev
+                and (len(live_prev_sources) < len(canonical_prev) or any(sid not in resolved_prev for sid in unique_prev))
+            )
+            if lost_prev_sources:
+                if not live_prev_sources and not live_related:
+                    return None
+                description = _clip(_line(live_linked[0].summary) or _line(live_linked[0].title), 500)
+                rebuild_events = list({
+                    ev.memory_id: ev
+                    for ev in (*live_linked, *(live_prev_set[sid] for sid in live_prev_sources))
+                }.values())
+                body = _initial_wiki(description, rebuild_events)
+                if manual := topic_manual_markdown(notes.read_body(note)):
+                    body = "\n\n".join((body, manual))
+            source_ids = bounded_topic_sources((*live_prev_sources, *live_related, event.memory_id))
             extra_meta = {"last_event_at": latest.isoformat(), "event_count": len(source_ids),
-                          "entity_names": _entity_names(names, linked_events)}
+                          "entity_names": _entity_names(names, live_linked)}
+            keep_rel_ctx = (
+                not lost_prev_sources
+                and len(live_related) == len(related_ids)
+                and all(
+                    (live_events[rid].title, live_events[rid].summary, live_events[rid].key_points)
+                    == (history[rid].title, history[rid].summary, history[rid].key_points)
+                    for rid in live_related
+                )
+            )
+            prev_context = _clip(_line(decision.get("prev_context")), 240) if keep_rel_ctx else ""
+            shift = _clip(_line(decision.get("shift")), 60) if keep_rel_ctx else ""
             story_link = {
                 "topic_id": topic_id, "topic_slug": slug, "topic_title": title,
-                "prev_context": _clip(_line(decision.get("prev_context")), 240), "delta": delta,
-                "shift": _clip(_line(decision.get("shift")), 60), "related_event_ids": related_ids, "linked_at": stamp,
+                "prev_context": prev_context, "delta": delta,
+                "shift": shift, "related_event_ids": live_related, "linked_at": stamp,
             }
             meta = deep_merge_meta(json_value(prior_json, {}), {"story_link": story_link})
             committed_json = json.dumps(meta, ensure_ascii=False)
@@ -376,7 +491,13 @@ def link_events_to_topics(settings: Settings, db: Database, notes: MarkdownStore
     recent = _load_events(db, _recent_rows(db, until, 14, batch_ids))
     index = _entity_index(recent)
     catalog: dict[str, _TopicEntry] = {}
+    topic_partial_blocked: set[str] = set()
     for entry in notes.active_topics():
+        note = entry[0]
+        if note.source_ids:
+            elig = db.filter_eligible_event_ids(note.source_ids)
+            if len(elig) < len(note.source_ids):
+                topic_partial_blocked.add(note.memory_id)
         catalog.setdefault(_topic_slug(entry), entry)
     topic_features = {slug: _topic_features(entry) for slug, entry in catalog.items()}
     unmatched = []
@@ -421,8 +542,11 @@ def link_events_to_topics(settings: Settings, db: Database, notes: MarkdownStore
         result["candidate_events"] += len(batch)
         payload = {"constitution": redact(constitution[:CONSTITUTION_PROMPT_LIMIT]), "events": [
             {**event.prompt(),
-             "candidate_topics": [{**_topic_prompt(entry), "wiki_excerpt": _clip(_wiki_text(entry[0]), 1000)}
-                                  for entry in topics.values()],
+             "candidate_topics": [{
+                 **_topic_prompt(entry),
+                 **({"description": ""} if entry[0].memory_id in topic_partial_blocked else {}),
+                 "wiki_excerpt": "" if entry[0].memory_id in topic_partial_blocked else _clip(_wiki_text(entry[0]), 1000),
+             } for entry in topics.values()],
              "candidate_events": [previous.prompt() for previous in history.values()]}
             for event, topics, history in batch
         ]}
@@ -455,6 +579,10 @@ def link_events_to_topics(settings: Settings, db: Database, notes: MarkdownStore
                 slug = _topic_slug(entry)
                 catalog[slug] = entry
                 topic_features[slug] = _topic_features(entry)
+                if len(db.filter_eligible_event_ids(entry[0].source_ids)) == len(entry[0].source_ids):
+                    topic_partial_blocked.discard(entry[0].memory_id)
+                else:
+                    topic_partial_blocked.add(entry[0].memory_id)
                 result["linked_events"] += 1
                 if created:
                     result["created_topics"] += 1
@@ -549,27 +677,72 @@ def _clusters(recent: dict[str, _Event], active: Sequence[_TopicEntry], resolved
 
 
 def _positive_events(db: Database, events: dict[str, _Event]) -> set[str]:
-    return {row["event_id"] for row in db.rows("""
-        WITH eligible AS (SELECT value FROM json_each(?))
-        SELECT event_id FROM feedbacks WHERE status='active' AND vote=1 AND event_id IN (SELECT value FROM eligible)
-        UNION
-        SELECT ei.event_id FROM event_items ei JOIN raw_items r ON r.memory_id=ei.item_id
-        WHERE r.status='active' AND r.highlighted=1 AND ei.event_id IN (SELECT value FROM eligible)
-        """, (json.dumps(list(events)),))}
+    event_ids_json = json.dumps(list(events))
+    positive = {row["event_id"] for row in db.rows("""
+        SELECT event_id FROM feedbacks WHERE status='active' AND vote=1 AND event_id IN (SELECT value FROM json_each(?))
+        """, (event_ids_json,))}
+    for row in db.rows("""
+        SELECT ei.event_id, r.memory_id
+        FROM event_items ei JOIN raw_items r ON r.memory_id=ei.item_id
+        WHERE r.status='active' AND r.highlighted=1 AND ei.event_id IN (SELECT value FROM json_each(?))
+        """, (event_ids_json,)):
+        if row["memory_id"] in events[row["event_id"]].eligible_item_ids:
+            positive.add(row["event_id"])
+    return positive
 
 
 def _cluster_rank(cluster: _Cluster, evidence: dict[str, _Event], positive: set[str]) -> tuple:
-    days = {evidence[event_id].day for event_id in cluster.event_ids}
-    return (bool(cluster.entry and cluster.entry[1]["pinned"]), len((set(cluster.source_ids) | cluster.event_ids) & positive),
-            len(days) > 1, len(cluster.event_ids), len(days), max(days), cluster.memory_id)
+    events = [evidence[event_id] for event_id in cluster.event_ids]
+    days = {event.day for event in events}
+    platforms = {platform for event in events for platform in event.platforms}
+    tg_broadcast_only = bool(events) and all(event.tg_broadcast_only for event in events)
+    return (
+        bool(cluster.entry and cluster.entry[1]["pinned"]),
+        len((set(cluster.source_ids) | cluster.event_ids) & positive),
+        len(days) > 1,
+        len(platforms) >= 2,
+        not tg_broadcast_only,
+        len(platforms),
+        len(days),
+        min(len(cluster.event_ids), 6),
+        max(days),
+        cluster.memory_id,
+    )
+
+
+def _select_dream_clusters(clusters: Iterable[_Cluster], evidence: dict[str, _Event], positive: set[str]) -> list[_Cluster]:
+    ranked = sorted(
+        (cluster for cluster in clusters if cluster.event_ids),
+        key=lambda cluster: _cluster_rank(cluster, evidence, positive),
+        reverse=True,
+    )
+    selected: list[_Cluster] = []
+    tg_broadcast_count = 0
+    for cluster in ranked:
+        if len(selected) >= _DREAM_TOPIC_LIMIT:
+            break
+        pinned = bool(cluster.entry and cluster.entry[1]["pinned"])
+        has_positive = bool((set(cluster.source_ids) | cluster.event_ids) & positive)
+        tg_broadcast_only = all(evidence[event_id].tg_broadcast_only for event_id in cluster.event_ids)
+        if tg_broadcast_only and not pinned and not has_positive:
+            if tg_broadcast_count >= _DREAM_TG_BROADCAST_LIMIT:
+                continue
+            tg_broadcast_count += 1
+        selected.append(cluster)
+    return selected
 
 
 def _dream_payload(cluster: _Cluster, evidence: dict[str, _Event]) -> dict:
     existing = None
     if cluster.entry:
         note, _ = cluster.entry
-        existing = {**_topic_prompt(cluster.entry), "body": _wiki_text(note),
-                    "source_ids": [key for key in cluster.source_ids if key in evidence]}
+        live_sources = [key for key in cluster.source_ids if key in evidence]
+        existing = {
+            **_topic_prompt(cluster.entry),
+            **({"description": ""} if len(live_sources) < len(cluster.source_ids) else {}),
+            "body": _wiki_text(note) if len(live_sources) == len(cluster.source_ids) else "",
+            "source_ids": live_sources,
+        }
     events = sorted((evidence[key] for key in cluster.event_ids), key=lambda event: (event.created_at, event.memory_id))
     return {"slug": cluster.slug, "title": redact(cluster.title), "current_topic": existing,
             "events": [event.prompt() for event in events]}
@@ -592,16 +765,36 @@ def _compiled_topic(db: Database, notes: MarkdownStore, cluster: _Cluster, curre
         return None
     previous_sources = current[0].source_ids if current else ()
     cited = (*previous_sources, *selected)
-    canonical = _canonical_sources(cited, db.resolve_event_ids(cited))
-    if missing := set(canonical) - evidence.keys():
-        evidence = {**evidence, **_load_events(db, _rows_for_ids(db, missing))}
-    source_ids = list(bounded_topic_sources(key for key in canonical if key in evidence))
-    if not source_ids:
+    resolved = db.resolve_event_ids((*cited, *cluster.event_ids))
+    canonical = _canonical_sources(cited, resolved)
+    live_evidence = _load_events(db, _rows_for_ids(db, (*canonical, *cluster.event_ids)))
+    live_selected = [key for key in _canonical_sources(selected, resolved) if key in live_evidence]
+    live_cluster_ids = [
+        canonical_id
+        for key in cluster.event_ids
+        if (canonical_id := resolved.get(key, key)) in live_evidence
+    ]
+    source_ids = list(bounded_topic_sources(key for key in canonical if key in live_evidence))
+    if len(live_selected) != len(selected) or not live_cluster_ids or not source_ids:
         return None
-    latest = max(evidence[key].created_at for key in cluster.event_ids)
+    offered_in_prompt = {eid for eid in (*cluster.event_ids, *cluster.source_ids) if eid in evidence}
+    if any(
+        (canon := resolved.get(eid, eid)) not in live_evidence
+        or canon != eid
+        or (live_evidence[canon].title, live_evidence[canon].summary, live_evidence[canon].key_points)
+        != (evidence[eid].title, evidence[eid].summary, evidence[eid].key_points)
+        for eid in offered_in_prompt
+    ):
+        return None
+    latest = max(live_evidence[key].created_at for key in live_cluster_ids)
     if current:
         note, meta = current
-        title, description = note.title, note.description
+        lost_citation = any(resolved.get(sid, sid) not in live_evidence for sid in previous_sources)
+        title = note.title
+        if lost_citation:
+            description = _clip(_line(output.get("description")) or live_evidence[source_ids[0]].summary or title, 500)
+        else:
+            description = note.description
         if manual := topic_manual_markdown(notes.read_body(note)):
             body = "\n\n".join((body, manual))
         latest = max(latest, parse_utc(meta["last_event_at"]) or latest)
@@ -611,7 +804,7 @@ def _compiled_topic(db: Database, notes: MarkdownStore, cluster: _Cluster, curre
     names = current[1]["entity_names"] if current else []
     extra_meta = {
         "last_event_at": latest.isoformat(), "event_count": len(source_ids),
-        "entity_names": _entity_names(names, (evidence[key] for key in source_ids)),
+        "entity_names": _entity_names(names, (live_evidence[key] for key in source_ids)),
     }
     return {"memory_id": cluster.memory_id, "slug": _topic_slug(current) if current else cluster.slug,
             "title": title, "description": description, "body": body, "source_ids": source_ids, **extra_meta}
@@ -644,8 +837,7 @@ def dream_topics(settings: Settings, db: Database, notes: MarkdownStore, *, mome
     evidence = {**_load_events(db, _rows_for_ids(db, saved_ids)), **recent} if saved_ids else recent
     clusters = _clusters(recent, active, resolved, evidence)
     positive = _positive_events(db, evidence) if evidence else set()
-    eligible = sorted((cluster for cluster in clusters if cluster.event_ids),
-                      key=lambda cluster: _cluster_rank(cluster, evidence, positive), reverse=True)[:_DREAM_TOPIC_LIMIT]
+    eligible = _select_dream_clusters(clusters, evidence, positive)
     result["candidate_topics"] = len(eligible)
     if eligible:
         result["status"] = "fallback"

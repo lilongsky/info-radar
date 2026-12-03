@@ -27,7 +27,7 @@ VISION_PREFIX = "[画面解读] "
 IMAGE_OCR_LIMIT = 400
 SHORTCUT_URL = re.compile(r"https?://[^\s<>\"'{}|\\^`【】「」『』《》〈〉，。；！、（）]+", re.I)
 _SHORTCUT_LINK = re.compile(r"\[([^\[\]\n]+)\]\((https?://[^\s)]+)\)|(" + SHORTCUT_URL.pattern + r")", re.I)
-_TRAILING_URL_PUNCT = "】》）」』”’.,;:!?]}，。；：！？、"
+_TRAILING_URL_PUNCT = "】》）」』”’.,;:!?)]}，。；：！？、"
 _SHORTCUT_CLIPBOARD = re.compile(
     r"(?im)^\s*Clipboard\s+\d{4}年\d{1,2}月\d{1,2}日\s+\d{1,2}[.:：]\d{2}(?:[.:：]\d{2})?[ \t]*"
 )
@@ -110,7 +110,11 @@ def is_chat_group(row: dict) -> bool:
     kind = json_value(row.get("extra_json", row.get("extra")), {}).get("tg_kind")
     if kind == "channel" or kind == "group":
         return kind == "group"
-    return bool(CHAT_SPEAKER_PREFIX.search(row.get("content") or ""))
+    return bool(CHAT_SPEAKER_PREFIX.search(strip_source_prefix(row.get("content") or "")))
+
+
+def is_tg_broadcast_item(row: dict) -> bool:
+    return row.get("source") == "tg_group" and not is_chat_group(row)
 
 _MEDIA_PLAYER_STRONG_CONTROLS = {
     "已关注", "重播", "退出全屏", "切换到竖屏全屏", "切换到横屏全屏", "倍速",

@@ -406,8 +406,8 @@ def test_corroboration_matches_legacy_names_to_modern_channel_ids(reverse, legac
 
     assert score == 0.80
     assert meta == {"base_score": 0.80, "corroboration_bonus": 0.0, "distinct_channels": 1, "distinct_sources": 1}
-    assert event_corroboration([*sources, {**modern, "channel_id": "-100002"}], 0.80)[0] == 0.82
-    assert event_corroboration([*sources, {**legacy, "source": "wechat_mp"}], 0.80)[0] == 0.82
+    assert event_corroboration([*sources, {**modern, "channel_id": "-100002"}], 0.80)[0] == 0.80
+    assert event_corroboration([*sources, {**legacy, "source": "wechat_mp"}], 0.80)[0] == 0.83
 
 
 @pytest.mark.parametrize(("canonical_story", "patch"), [
@@ -449,7 +449,11 @@ def test_event_detail_uses_live_story_link_and_consolidation(settings, db):
     initial, updated = before.json(), after.json()
     assert initial["story_link"] == old_story
     assert initial["verification"] == verification and initial["comparison"] == comparison
-    assert updated["meta"] == live_meta and updated["story_link"] == live_story
+    expected_meta = {
+        **live_meta,
+        "consolidation": {"base_score": 0.7, "corroboration_bonus": 0.0, "distinct_channels": 0, "distinct_sources": 0},
+    }
+    assert updated["meta"] == expected_meta and updated["story_link"] == live_story
     assert updated["verification"] is None and updated["comparison"] is None
 
 

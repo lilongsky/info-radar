@@ -258,9 +258,18 @@ function renderSourceCoverage(event, displayedSource = null) {
       badge.dataset.source = source;
       coverage.append(badge);
     }
-  }
-  if (summary.channel_count > 1) {
-    coverage.append(element("span", `整合 ${summary.channel_count} 个来源`, "consolidation-badge"));
+    const sourceCount = Math.max(summary.channel_count, summary.platform_count);
+    coverage.append(element(
+      "span",
+      `跨 ${summary.platform_count} 平台 · ${sourceCount} 来源`,
+      "consolidation-badge cross-platform-badge",
+    ));
+  } else if (summary.channel_count > 1) {
+    coverage.append(element(
+      "span",
+      `同源折叠 ${summary.channel_count} 频道`,
+      "consolidation-badge same-source-badge",
+    ));
   }
   return coverage;
 }
