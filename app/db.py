@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .pipeline.sanitize import (clean_lines, json_value, merge_image_entries, merge_ocr_text, redact,
-                                strip_media_player_noise, strip_source_prefix)
+                                source_display_label, strip_media_player_noise, strip_source_prefix)
 from .schemas import (CHANNEL_TIER_SOURCES, OFFLINE_SYNC_CHANNEL_ID, OFFLINE_SYNC_LABELS, WECHAT_MP_ACTIVE_FEED_ID,
                       CollectedItem, IngestItem, SyncHeartbeat, is_offline_channel_watermark)
 
@@ -175,6 +175,95 @@ CREATE TABLE IF NOT EXISTS source_profiles (
     notes TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     PRIMARY KEY (source, channel_id)
+);
+CREATE TABLE IF NOT EXISTS undercurrent_scans (
+    item_id TEXT PRIMARY KEY REFERENCES raw_items(memory_id) ON DELETE CASCADE,
+    scanned_at TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    segment_id TEXT,
+    disposition TEXT NOT NULL CHECK(disposition IN ('scanned','prefiltered','skipped_budget','blacklisted','failed')),
+    prefilter_rule TEXT
+);
+CREATE INDEX IF NOT EXISTS undercurrent_scans_at ON undercurrent_scans(scanned_at);
+CREATE TABLE IF NOT EXISTS undercurrent_findings (
+    memory_id TEXT PRIMARY KEY,
+    segment_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    channel_name TEXT NOT NULL DEFAULT '',
+    label TEXT NOT NULL CHECK(label IN ('POLICY_INDUSTRY','LOCAL_BREAKING','RUMOR_INTEL','GROUP_CONFLICT')),
+    confidence REAL NOT NULL,
+    rank_score REAL NOT NULL,
+    key_claim TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    features_json TEXT NOT NULL DEFAULT '{}',
+    cluster_key TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    model TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','suppressed')),
+    suppress_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS undercurrent_findings_created ON undercurrent_findings(created_at DESC);
+CREATE TABLE IF NOT EXISTS undercurrent_finding_items (
+    finding_id TEXT NOT NULL REFERENCES undercurrent_findings(memory_id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL REFERENCES raw_items(memory_id) ON DELETE CASCADE,
+    PRIMARY KEY (finding_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS undercurrent_finding_items_by_item ON undercurrent_finding_items(item_id);
+CREATE TABLE IF NOT EXISTS undercurrent_deliveries (
+    report_id TEXT NOT NULL,
+    finding_id TEXT NOT NULL REFERENCES undercurrent_findings(memory_id) ON DELETE CASCADE,
+    delivered_at TEXT NOT NULL,
+    PRIMARY KEY (report_id, finding_id)
+);
+CREATE INDEX IF NOT EXISTS undercurrent_deliveries_by_finding ON undercurrent_deliveries(finding_id);
+CREATE TABLE IF NOT EXISTS undercurrent_group_stats (
+    source TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    day TEXT NOT NULL,
+    segments INTEGER NOT NULL DEFAULT 0,
+    prefiltered INTEGER NOT NULL DEFAULT 0,
+    scanned INTEGER NOT NULL DEFAULT 0,
+    positives INTEGER NOT NULL DEFAULT 0,
+    judged INTEGER NOT NULL DEFAULT 0,
+    judged_true INTEGER NOT NULL DEFAULT 0,
+    user_up INTEGER NOT NULL DEFAULT 0,
+    user_down INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (source, channel_id, day)
+);
+CREATE TABLE IF NOT EXISTS undercurrent_judgments (
+    subject_id TEXT NOT NULL,
+    judge_model TEXT NOT NULL,
+    rubric_version TEXT NOT NULL,
+    verdict TEXT NOT NULL CHECK(verdict IN ('TRUE_SIGNAL','BORDERLINE','FALSE_POSITIVE','NEGATIVE_OK','MISSED')),
+    reason_code TEXT,
+    is_anchor INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (subject_id, judge_model, rubric_version)
+);
+CREATE TABLE IF NOT EXISTS undercurrent_audit_metrics (
+    run_id TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    value REAL NOT NULL,
+    n INTEGER NOT NULL,
+    ci_low REAL,
+    ci_high REAL,
+    prompt_version TEXT NOT NULL,
+    judge_model TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, metric, scope)
+);
+CREATE TABLE IF NOT EXISTS undercurrent_feedbacks (
+    memory_id TEXT PRIMARY KEY,
+    finding_id TEXT NOT NULL REFERENCES undercurrent_findings(memory_id) ON DELETE CASCADE,
+    actor TEXT NOT NULL,
+    vote INTEGER NOT NULL CHECK(vote IN (-1,1)),
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','suppressed')),
+    UNIQUE(finding_id, actor)
 );
 """
 
@@ -2776,3 +2865,210 @@ class Database:
                 cursor_ts = page[-1]["created_at"]
                 cursor_id = page[-1]["memory_id"]
         return results
+
+    def get_undercurrent_guidance(self) -> str:
+        row = self.rows("SELECT value FROM job_state WHERE name='undercurrent.user_rules'")
+        return str(row[0]["value"]) if row else ""
+
+    def save_undercurrent_guidance(self, text: str) -> str:
+        cleaned = (text or "").strip()[:2000]
+        with self.transaction(), self.connect() as db:
+            db.execute(
+                "INSERT INTO job_state(name, value) VALUES ('undercurrent.user_rules', ?) "
+                "ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                (cleaned,),
+            )
+        return cleaned
+
+    def save_undercurrent_feedback(self, finding_id: str, actor: str, vote: int, note: str = "") -> dict | None:
+        stamp = now()
+        day = stamp[:10]
+        trimmed_note = (note or "").strip()[:500]
+        with self.transaction(), self.connect() as db:
+            finding = db.execute(
+                "SELECT memory_id, source, channel_id, created_at FROM undercurrent_findings WHERE memory_id=? AND status='active'",
+                (finding_id,),
+            ).fetchone()
+            if finding is None:
+                return None
+            prev = db.execute(
+                "SELECT vote FROM undercurrent_feedbacks WHERE finding_id=? AND actor=? AND status='active'",
+                (finding_id, actor),
+            ).fetchone()
+            prev_vote = int(prev["vote"]) if prev else 0
+            fb_id = stable_id("ucfb", finding_id, actor)
+            db.execute("""
+                INSERT INTO undercurrent_feedbacks(memory_id, finding_id, actor, vote, note, created_at, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'active')
+                ON CONFLICT(finding_id, actor) DO UPDATE SET
+                    vote=excluded.vote, note=excluded.note, created_at=excluded.created_at, status='active'
+            """, (fb_id, finding_id, actor, vote, trimmed_note, stamp))
+
+            if prev_vote != vote:
+                delta_up = (1 if vote == 1 else 0) - (1 if prev_vote == 1 else 0)
+                delta_down = (1 if vote == -1 else 0) - (1 if prev_vote == -1 else 0)
+                stat_day = (finding["created_at"] or day)[:10]
+                db.execute("""
+                    INSERT INTO undercurrent_group_stats(source, channel_id, day, user_up, user_down)
+                    VALUES (?, ?, ?, MAX(0, ?), MAX(0, ?))
+                    ON CONFLICT(source, channel_id, day) DO UPDATE SET
+                        user_up=MAX(0, undercurrent_group_stats.user_up + ?),
+                        user_down=MAX(0, undercurrent_group_stats.user_down + ?)
+                """, (finding["source"], finding["channel_id"], stat_day, delta_up, delta_down, delta_up, delta_down))
+            return {"memory_id": fb_id, "finding_id": finding_id, "vote": vote, "note": trimmed_note}
+
+    def list_undercurrent_feedback_examples(self, *, limit: int = 24) -> list[dict]:
+        capped = max(1, min(int(limit), 100))
+        with self.connect() as db:
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            blocked = blocked_channel_matcher(
+                {"source": r["source"], "channel_id": r["channel_id"], "channel_name": r["channel_name"]}
+                for r in db.execute("SELECT source, channel_id, channel_name FROM channel_blacklist")
+            )
+            rows = [
+                dict(row)
+                for row in db.execute("""
+                    SELECT uf.finding_id, uf.vote, uf.note, uf.created_at,
+                           f.label, f.source, f.channel_id, f.channel_name, f.key_claim
+                    FROM undercurrent_feedbacks uf
+                    JOIN undercurrent_findings f ON f.memory_id = uf.finding_id
+                    WHERE uf.status='active' AND f.status='active'
+                      AND EXISTS (
+                          SELECT 1 FROM undercurrent_finding_items fi
+                          JOIN raw_items r ON r.memory_id = fi.item_id
+                          WHERE fi.finding_id = f.memory_id AND r.status='active'
+                      )
+                    ORDER BY uf.created_at DESC
+                    LIMIT ?
+                """, (min(capped * 3, 300),))
+            ]
+        results = []
+        for row in rows:
+            if blocked({
+                "source": row["source"], "channel_id": row["channel_id"], "channel_name": row["channel_name"],
+            }):
+                continue
+            results.append(row)
+            if len(results) >= capped:
+                break
+        return results
+
+    def record_undercurrent_deliveries(self, report_id: str, finding_ids: Sequence[str], *,
+                                       delivered_at: str | None = None) -> None:
+        ids = [fid for fid in finding_ids if fid]
+        if not ids:
+            return
+        stamp = delivered_at or now()
+        with self.transaction(), self.connect() as db:
+            db.execute("DELETE FROM undercurrent_deliveries WHERE report_id=?", (report_id,))
+            db.executemany(
+                "INSERT OR REPLACE INTO undercurrent_deliveries(report_id, finding_id, delivered_at) VALUES (?,?,?)",
+                ((report_id, fid, stamp) for fid in ids),
+            )
+
+    def list_undercurrent_findings(self, actor: str, *, limit: int = 40,
+                                   include_suppressed: bool = False) -> list[dict]:
+        with self.connect() as db:
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            blocked = blocked_channel_matcher(
+                {"source": r["source"], "channel_id": r["channel_id"], "channel_name": r["channel_name"]}
+                for r in db.execute("SELECT source, channel_id, channel_name FROM channel_blacklist")
+            )
+            status_sql = "" if include_suppressed else "AND uf.status='active'"
+            rows = [dict(row) for row in db.execute(f"""
+                SELECT uf.*, fb.vote, coalesce(fb.note, '') AS note,
+                       (SELECT MAX(d.report_id) FROM undercurrent_deliveries d WHERE d.finding_id=uf.memory_id) AS report_id,
+                       (SELECT COUNT(*) FROM undercurrent_finding_items fi
+                        JOIN raw_items r ON r.memory_id=fi.item_id
+                        WHERE fi.finding_id=uf.memory_id AND r.status='active') AS active_item_count
+                FROM undercurrent_findings uf
+                LEFT JOIN undercurrent_feedbacks fb ON fb.finding_id=uf.memory_id AND fb.actor=? AND fb.status='active'
+                WHERE EXISTS (
+                    SELECT 1 FROM undercurrent_finding_items fi
+                    JOIN raw_items r ON r.memory_id=fi.item_id
+                    WHERE fi.finding_id=uf.memory_id AND r.status='active'
+                ) {status_sql}
+                ORDER BY uf.created_at DESC, uf.rank_score DESC
+                LIMIT ?
+            """, (actor, max(1, min(int(limit) * 2, 200))))]
+
+            results = []
+            for row in rows:
+                if not row["report_id"] and blocked({
+                    "source": row["source"], "channel_id": row["channel_id"], "channel_name": row["channel_name"],
+                }):
+                    continue
+                row["features"] = json_value(row.pop("features_json", "{}"), {})
+                row["source_label"] = source_display_label(row["source"])
+                results.append(row)
+                if len(results) >= limit:
+                    break
+            return results
+
+    def get_undercurrent_finding_detail(self, finding_id: str, actor: str) -> dict | None:
+        with self.connect() as db:
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            row = db.execute("""
+                SELECT uf.*, fb.vote, coalesce(fb.note, '') AS note,
+                       (SELECT MAX(d.report_id) FROM undercurrent_deliveries d WHERE d.finding_id=uf.memory_id) AS report_id
+                FROM undercurrent_findings uf
+                LEFT JOIN undercurrent_feedbacks fb ON fb.finding_id=uf.memory_id AND fb.actor=? AND fb.status='active'
+                WHERE uf.memory_id=? AND uf.status='active'
+            """, (actor, finding_id)).fetchone()
+            if row is None:
+                return None
+            finding = dict(row)
+            blocked = blocked_channel_matcher(
+                {"source": r["source"], "channel_id": r["channel_id"], "channel_name": r["channel_name"]}
+                for r in db.execute("SELECT source, channel_id, channel_name FROM channel_blacklist")
+            )
+            if not finding["report_id"] and blocked({
+                "source": finding["source"], "channel_id": finding["channel_id"], "channel_name": finding["channel_name"],
+            }):
+                return None
+            raw_rows = [dict(r) for r in db.execute("""
+                SELECT r.memory_id,r.source,r.channel_id,r.channel_name,r.message_id,
+                       r.author,r.timestamp,r.content,r.url,r.ocr_text,r.highlighted,r.media_json,r.extra_json
+                FROM undercurrent_finding_items fi
+                JOIN raw_items r ON r.memory_id=fi.item_id
+                WHERE fi.finding_id=? AND r.status='active'
+                ORDER BY r.timestamp DESC, r.memory_id
+            """, (finding_id,))]
+            if not raw_rows:
+                return None
+            media_ids = sorted({
+                ref["media_id"]
+                for item in raw_rows
+                for ref in json_value(item.get("media_json"), [])
+                if isinstance(ref, dict) and isinstance(ref.get("media_id"), str)
+            })
+            assets = {}
+            for start in range(0, len(media_ids), 500):
+                batch = tuple(media_ids[start:start + 500])
+                marks = ",".join("?" for _ in batch)
+                for asset in db.execute(f"""
+                    SELECT media_id,role,caption,ocr_text,vision_text,width,height FROM media_assets
+                    WHERE media_id IN ({marks})
+                """, batch):
+                    assets[asset["media_id"]] = {**asset, "proxy_url": f"/api/media/{asset['media_id']}"}
+            items = []
+            for item in raw_rows:
+                images = []
+                for ref in json_value(item.pop("media_json"), []):
+                    if isinstance(ref, dict) and (asset := assets.get(ref.get("media_id"))):
+                        images.append({**asset, "role": ref.get("role") or asset["role"],
+                                       "caption": ref.get("caption") or asset["caption"]})
+                item.update(
+                    images=images,
+                    extra=json_value(item.pop("extra_json"), {}),
+                    source_label=source_display_label(item["source"]),
+                    content=clean_lines(strip_media_player_noise(strip_source_prefix(item["content"]))),
+                )
+                items.append(item)
+            finding["features"] = json_value(finding.pop("features_json", "{}"), {})
+            finding["source_label"] = source_display_label(finding["source"])
+            finding["items"] = items
+            return finding

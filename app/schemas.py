@@ -71,6 +71,14 @@ class BatchMeta(BaseModel):
     expected_interval_hours: float | None = Field(default=None, gt=0, le=720)
 
 
+class ChatSyncMeta(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    forward_hashes: list[str] = Field(default_factory=list, max_length=20)
+    forward_parse: Literal["ok", "recovered", "regex", "failed"] | None = None
+    uncached_image_md5s: list[str] = Field(default_factory=list, max_length=32)
+
+
 class IngestItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -84,6 +92,7 @@ class IngestItem(BaseModel):
     url: str | None = Field(default=None, max_length=4000)
     images: list[ImageRef] = Field(default_factory=list, max_length=12)
     batch_meta: BatchMeta = Field(default_factory=BatchMeta)
+    chat_meta: ChatSyncMeta | None = None
 
     @field_validator("timestamp")
     @classmethod

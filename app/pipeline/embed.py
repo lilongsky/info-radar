@@ -29,15 +29,16 @@ def _ollama_batch(client, url: str, model: str, texts: list[str]) -> list[list[f
 
 
 @contextmanager
-def gpu_slot(settings: Settings, wait_seconds: float = 0.0):
+def gpu_slot(settings: Settings, wait_seconds: float = 0.0, *, shared: bool = False):
     path = settings.path("HEAVY_GPU_LOCK_FILE", "/tmp/macmini_heavy_gpu.lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    mode = (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB
     with os.fdopen(fd, "w") as lock:
         deadline = time.monotonic() + max(0.0, wait_seconds)
         while True:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, mode)
                 break
             except BlockingIOError:
                 remaining = deadline - time.monotonic()

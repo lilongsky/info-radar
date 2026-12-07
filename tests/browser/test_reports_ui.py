@@ -11,7 +11,7 @@ def mocked_report(app, events):
     report = [{"memory_id": "r1", "day": "2026-11-29", "edition": "pm", "created_at": "2026-11-29T10:00:00Z",
                "content": {"headline": "晚报", "llm_enabled": True,
                            "overview": {"highlights": ["要点"], "by_source": []}, "events": events}}]
-    app.page.route("**/api/reports/latest", lambda route: route.fulfill(
+    app.page.route("**/api/reports/latest*", lambda route: route.fulfill(
         status=200, content_type="application/json", body=json.dumps(report, ensure_ascii=False)))
     app.page.reload()
     expect(app.page.locator(".event-card").first).to_be_visible()
@@ -91,7 +91,7 @@ def test_phone_swipe_reveals_then_hides_the_block_button(open_app):
 
 
 def failing_first_load(app):
-    reports = app.hold("/api/reports/latest", "GET")
+    reports = app.hold("/api/reports/latest*", "GET")
     app.page.reload()
     reports.fail(0, status=503)
     expect(app.page.locator(".report-error")).to_be_visible()
@@ -137,3 +137,52 @@ def test_a_superseded_refresh_does_not_claim_success(app):
     assert "日报已是最新" not in (app.toast.text_content() or "")
     expect(app.page.locator(".event-card")).to_have_count(0)
     expect(app.page.locator(".report-error")).to_be_visible()
+
+
+def test_rapid_historical_report_switching_out_of_order_clears_loading(app, radar):
+    for rid, day, edition, ts, title, body in [
+        ("rep-a", "2026-12-01", "pm", "2026-12-01T10:00:00+00:00", "历史甲事件", "历史甲摘要"),
+        ("rep-b", "2026-12-01", "am", "2026-12-01T02:00:00+00:00", "历史乙事件", "历史乙摘要"),
+    ]:
+        payload = {
+            "headline": f"日报-{rid}",
+            "llm_enabled": True,
+            "overview": {"highlights": [title], "by_source": []},
+            "events": [{
+                "memory_id": f"ev-{rid}", "title": title, "summary": body,
+                "source": "qq_group", "channel_name": f"群-{rid}",
+                "sources": [{"source": "qq_group", "channel_name": f"群-{rid}"}],
+                "has_full_content": False,
+            }],
+        }
+        radar.db.execute(
+            "INSERT INTO reports VALUES (?,?,?,?,?)",
+            (rid, day, edition, ts, json.dumps(payload, ensure_ascii=False)),
+        )
+
+    gate_a = app.hold("/api/reports/rep-a", "GET")
+    gate_b = app.hold("/api/reports/rep-b", "GET")
+
+    app.page.reload()
+    expect(app.page.locator(".event-card").first).to_be_visible()
+    chips = app.page.locator("#sidebar-reports .rail-card").first.locator(".rail-btn")
+    expect(chips).to_have_count(3)
+
+    # Switch A -> B -> A while both historical requests are still in flight
+    chips.nth(1).click()
+    gate_a.wait(1)
+    chips.nth(2).click()
+    gate_b.wait(1)
+    chips.nth(1).click()
+
+    # B resolves first while A is active, then A resolves
+    gate_b.release(0)
+    gate_a.release(0)
+    gate_a.close()
+    gate_b.close()
+
+    expect(app.page.locator(".event-card .event-title")).to_have_text(["历史甲事件"])
+    expect(app.page.locator("#reports .report-note")).to_have_count(0)
+
+    chips.nth(2).click()
+    expect(app.page.locator(".event-card .event-title")).to_have_text(["历史乙事件"])

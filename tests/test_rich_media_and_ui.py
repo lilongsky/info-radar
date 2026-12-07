@@ -286,9 +286,12 @@ const proxyImages = images => images || [];
 const imageButton = () => element("button");
 const renderVideoDetails = () => element("div", "video");
 const detailSection = (_title, content) => content;
+const isChatItem = () => false;
+const renderChatTranscript = () => null;
 const render = vm.runInNewContext(source.slice(source.indexOf("function renderEventDetail("),
   source.indexOf("const readerList =")) + "renderEventDetail;",
-  {document, element, renderProse, renderMeta, proxyImages, imageButton, renderVideoDetails, detailSection});
+  {document, element, renderProse, renderMeta, proxyImages, imageButton, renderVideoDetails, detailSection,
+    isChatItem, renderChatTranscript});
 const empty = {source: "email", content: "Subject", images: [], extra: {}};
 const status = render({items: [empty]}, "Subject").children[0].children[0];
 assert.equal(status.className, "detail-status");
@@ -604,8 +607,9 @@ function assertTab(name) {
   assert.equal(readerBody.getAttribute("aria-labelledby"), tab(name).id);
 }
 
-respond("/api/reports/latest", []);
+respond("/api/reports/latest?full_limit=1", []);
 respond("/api/email/actions?limit=1", {pending_count: 0});
+respond("/api/undercurrent?limit=1", {findings: [], count: 0});
 const context = vm.createContext({
   document, fetch, AbortController, URL, navigator: {},
   window: Object.assign(new EventTarget(), {innerWidth: 1200, scrollY: 0, scrollTo() {}}),
@@ -667,7 +671,7 @@ const events = [
   {title: "缺少计数", has_probe: true},
   {title: "尚未深挖", has_probe: false, probe_counts: {web: 2}},
 ].map((event, index) => ({memory_id: "event-" + index, source: "coolapk", ...event}));
-respond("/api/reports/latest", [{day: "2026-11-24", edition: "am", content: {events}}]);
+respond("/api/reports/latest?full_limit=1", [{day: "2026-11-24", edition: "am", content: {events}}]);
 assert.equal(await reports(), true);
 const badges = $("#reports").querySelectorAll(".event-card").map(card => card.querySelector(".probe-badge"));
 assert.deepEqual(badges.filter(badge => !badge.hidden).map(badge => badge.textContent),
@@ -683,7 +687,7 @@ const event = {memory_id: "release/v3 +1", title: "开始推送", source: "coola
 const eventPath = "/api/events/release%2Fv3%20%2B1";
 const path = eventPath + "/probe";
 const comparison = summary => ({stances: [{label: "实测反馈", summary, sources: ["酷安论坛"]}]});
-const reportsPath = "/api/reports/latest";
+const reportsPath = "/api/reports/latest?full_limit=1";
 const report = {day: "2026-11-24", edition: "am", content: {events: [event]}};
 const otherEdition = {...report, edition: "pm", content: {events: [{...event}]}};
 respond(reportsPath, [report, otherEdition]);
@@ -888,7 +892,7 @@ assert.match(readerBody.querySelector(".probe-panel").textContent, /对比了两
 def test_pwa_probe_completion_during_report_reload_leaves_cards_and_other_reader_unchanged(run_reader_js):
     run_reader_js(r"""
 const event = {memory_id: "release", title: "开始推送", source: "coolapk", has_probe: false};
-const reportsPath = "/api/reports/latest";
+const reportsPath = "/api/reports/latest?full_limit=1";
 const edition = event => [{day: "2026-11-24", edition: "am", content: {events: [{...event}]}}];
 respond(reportsPath, edition(event));
 assert.equal(await reports(), true);
@@ -932,7 +936,7 @@ def test_pwa_delayed_probe_keeps_refreshed_report_unverified_after_reader_closes
     run_reader_js(r"""
 const event = {memory_id: "release", title: "开始推送", source: "coolapk"};
 const eventPath = "/api/events/release";
-const reportsPath = "/api/reports/latest";
+const reportsPath = "/api/reports/latest?full_limit=1";
 const edition = entry => [{day: "2026-11-24", edition: "am", content: {events: [entry]}}];
 const readEvent = () => $("#reports").querySelector(".expand-button").click();
 respond(reportsPath, edition(event));
@@ -988,7 +992,7 @@ def test_pwa_delayed_probe_discards_detail_after_report_reload(run_reader_js, ke
         f"const keepReaderOpen = {json.dumps(keep_reader_open)};\n"
         + r"""
 const event = {memory_id: "release", title: "开始推送"};
-const reportsPath = "/api/reports/latest";
+const reportsPath = "/api/reports/latest?full_limit=1";
 const eventPath = "/api/events/release";
 const edition = () => [{day: "2026-11-24", edition: "am", content: {events: [{...event}]}}];
 const readEvent = () => $("#reports").querySelector(".expand-button").click();
@@ -1035,11 +1039,56 @@ assert.match(standaloneProbe.textContent, /刷新的深挖摘要/);
     )
 
 
+def test_pwa_reader_opens_undercurrent_detail_with_get_and_signal(run_reader_js):
+    run_reader_js(r"""
+const ucPath = "/api/undercurrent/uc%2F1";
+respond(ucPath, {
+  memory_id: "uc/1",
+  source: "wechat_group",
+  items: [{source: "wechat_group", content: "群友讨论原始记录"}],
+});
+await openReader({
+  memory_id: "uc/1",
+  title: "群聊异动标题",
+  source: "wechat_group",
+  _isUndercurrent: true,
+});
+const req = requests.at(-1);
+assert.equal(req.method, "GET");
+assert.equal(req.path, ucPath);
+assert.ok(req.signal);
+assert.equal(req.signal.aborted, false);
+assert.equal(req.headers["X-Radar-Request"], undefined);
+assert.match(readerBody.textContent, /群友讨论原始记录/);
+assert.equal(probeButton.hidden, true);
+
+dialog.close();
+const late = deferred();
+respond("/api/undercurrent/uc%2F2", late.promise);
+const pendingOpen = openReader({
+  memory_id: "uc/2",
+  title: "关闭中断测试",
+  source: "wechat_group",
+  _isUndercurrent: true,
+});
+const abortReq = requests.at(-1);
+assert.equal(abortReq.method, "GET");
+assert.equal(abortReq.path, "/api/undercurrent/uc%2F2");
+assert.equal(abortReq.signal.aborted, false);
+dialog.close();
+assert.equal(abortReq.signal.aborted, true);
+late.resolve({memory_id: "uc/2", source: "wechat_group", items: [{source: "wechat_group", content: "迟到的群聊记录"}]});
+await pendingOpen;
+await settle();
+assert.doesNotMatch(readerBody.textContent, /迟到的群聊记录/);
+""")
+
+
 def test_pwa_delayed_probe_updates_report_badge_after_event_reopens(run_reader_js):
     run_reader_js(r"""
 const event = {memory_id: "release", title: "开始推送", has_probe: false};
 const eventPath = "/api/events/release";
-respond("/api/reports/latest", [{day: "2026-11-24", edition: "am", content: {events: [event]}}]);
+respond("/api/reports/latest?full_limit=1", [{day: "2026-11-24", edition: "am", content: {events: [event]}}]);
 assert.equal(await reports(), true);
 const card = $("#reports").querySelector(".event-card");
 const badge = card.querySelector(".probe-badge");
@@ -1105,7 +1154,7 @@ const event = {
   probe_counts: previousProbe.counts, probe_summary: previousProbe.summary,
 };
 const eventPath = "/api/events/release";
-respond("/api/reports/latest", [{day: "2026-11-24", edition: "am", content: {events: [event]}}]);
+respond("/api/reports/latest?full_limit=1", [{day: "2026-11-24", edition: "am", content: {events: [event]}}]);
 assert.equal(await reports(), true);
 const card = $("#reports").querySelector(".event-card");
 const reportBadge = card.querySelector(".probe-badge");
@@ -1158,7 +1207,7 @@ const event = {
   meta: {probe: previous, classification: "news"},
 };
 const path = "/api/events/release";
-respond("/api/reports/latest", [{day: "2026-11-24", edition: "am", content: {events: [event]}}]);
+respond("/api/reports/latest?full_limit=1", [{day: "2026-11-24", edition: "am", content: {events: [event]}}]);
 assert.equal(await reports(), true);
 const card = $("#reports").querySelector(".event-card");
 const expand = card.querySelector(".expand-button");
@@ -1322,7 +1371,7 @@ for (const [resource, fetchDetail] of [["events", fetchEventDetail], ["topics", 
   const requestSignal = signal();
   const pending = fetchDetail("in-flight", requestSignal);
   const pendingInvalidated = fetchDetail("invalidated", signal());
-  respond("/api/reports/latest", []);
+  respond("/api/reports/latest?full_limit=1", []);
   assert.equal(await reports(), true);
   assert.equal(requestSignal.aborted, false);
 
@@ -1355,7 +1404,7 @@ assert.match(readerBody.textContent, /正在加载专题时间线/);
 const original = requests.at(-1);
 assert.equal(original.path, topicPath);
 
-respond("/api/reports/latest", []);
+respond("/api/reports/latest?full_limit=1", []);
 assert.equal(await reports(), true);
 assert.equal(original.signal.aborted, false);
 
@@ -1394,7 +1443,7 @@ def test_pwa_report_reload_uses_current_story_link_in_open_timeline(run_reader_j
     run_reader_js(
         f"const [newKeyField, responseOrder] = {json.dumps([new_key_field, response_order])};\n"
         + r"""
-const reportsPath = "/api/reports/latest";
+const reportsPath = "/api/reports/latest?full_limit=1";
 const event = {
   memory_id: "release", title: "开始推送", source: "manual",
   story_link: {topic_id: topic.memory_id, topic_title: topic.title, delta: "旧专题增量"},
@@ -1478,7 +1527,7 @@ if (responseOrder === "superseded") {
 def test_pwa_feedback_after_report_reload_only_updates_attached_cards(run_reader_js):
     run_reader_js(r"""
 const event = {memory_id: "mail", title: "账单扣费失败", source: "email"};
-const path = "/api/reports/latest";
+const path = "/api/reports/latest?full_limit=1";
 const report = {day: "2026-11-24", edition: "am", content: {events: [event]}};
 const reportCard = () => $("#reports").querySelector(".event-card");
 const vote = card => card.querySelector(".vote-btn");
@@ -1686,6 +1735,224 @@ $("#note-form").dispatchEvent(new Event("submit", {cancelable: true}));
 await settle();
 assert.deepEqual(requests.at(-1).body, {text});
 assert.equal($("#note-dirty").textContent, "已保存");
+""")
+
+
+def test_pwa_reader_formats_tg_group_chat_transcript(run_reader_js):
+    run_reader_js(r"""
+const event = {memory_id: "tg-chat", title: "工具链运行时架构讨论", source: "tg_group"};
+const longQuote = "确实，但很多人把“接入底层能力”和“完成稳定交付”这两件事混为一谈了。实际上决定可靠性的往往是执行循环、上下文压缩、权限隔离与失败恢复等外围编排机制。";
+const content = [
+  `[13:06 用户甲]: (回复 ${longQuote}) 请问能把本地执行循环做到线上同款稳定性吗？`,
+  "[13:06 用户甲]: 补充一句，调用成本也很关键。",
+  "[13:06 ~成员乙~]: (回复 请问能把本地执行循环做到线上同款稳定性吗？) 可以接近可用水平，但仍存在明显边界。",
+  "- 差距集中在工程化细节：基准测试通过率约为 50.0%–66.7%。",
+  "- 关键瓶颈在于全链路协同调优。",
+  "",
+  "总结：想要体验接近可以做到，代价是持续的维护投入。",
+  "https://example.test/runtime-eval",
+  "javascript:alert(1)",
+  "转发自 示例科技圈",
+].join("\n");
+respond("/api/events/tg-chat", {
+  items: [{source: "tg_group", extra: {tg_kind: "group"}, content}],
+});
+await openReader(event, new Element("button"));
+
+const transcript = readerBody.querySelector(".chat-transcript");
+assert.ok(transcript);
+assert.equal(transcript.tag, "ol");
+assert.equal(readerBody.querySelector(".reader-prose"), null);
+const messages = transcript.querySelectorAll(".chat-message");
+assert.equal(messages.length, 3);
+assert.equal(messages[0].classList.contains("is-continuation"), false);
+assert.equal(messages[0].querySelector(".chat-speaker").textContent, "用户甲");
+assert.equal(messages[0].querySelector(".chat-time").textContent, "13:06");
+assert.equal(messages[1].classList.contains("is-continuation"), true);
+assert.equal(messages[1].querySelector(".chat-message-head"), null);
+assert.equal(messages[1].querySelector(".chat-text").textContent, "补充一句，调用成本也很关键。");
+
+const expandableQuote = messages[0].querySelector(".chat-reply");
+assert.equal(expandableQuote.classList.contains("is-expandable"), true);
+assert.equal(expandableQuote.getAttribute("aria-expanded"), "false");
+assert.equal(expandableQuote.querySelector(".chat-reply-author").textContent, "回复");
+assert.equal(expandableQuote.querySelector(".chat-reply-text").textContent, longQuote);
+expandableQuote.click();
+assert.equal(expandableQuote.classList.contains("is-expanded"), true);
+assert.equal(expandableQuote.getAttribute("aria-expanded"), "true");
+const spaceEvent = new Event("keydown");
+spaceEvent.key = " ";
+expandableQuote.dispatchEvent(spaceEvent);
+assert.equal(expandableQuote.classList.contains("is-expanded"), false);
+assert.equal(expandableQuote.getAttribute("aria-expanded"), "false");
+
+const shortQuote = messages[2].querySelector(".chat-reply");
+assert.equal(shortQuote.classList.contains("is-expandable"), false);
+const bulletList = messages[2].querySelector(".chat-list");
+assert.equal(bulletList.tag, "ul");
+assert.equal(bulletList.querySelectorAll("li").map(li => li.textContent).join("|"),
+  "差距集中在工程化细节：基准测试通过率约为 50.0%–66.7%。|关键瓶颈在于全链路协同调优。");
+const link = messages[2].querySelector(".chat-link");
+assert.equal(link.tag, "a");
+assert.equal(link.href, "https://example.test/runtime-eval");
+assert.equal(link.target, "_blank");
+assert.equal(link.rel, "noopener noreferrer");
+assert.equal(messages[2].querySelectorAll(".chat-link").length, 1);
+assert.match(messages[2].textContent, /javascript:alert\(1\)/);
+assert.equal(messages[2].querySelector(".chat-forward").textContent, "转发自 示例科技圈");
+""")
+
+
+def test_pwa_reader_formats_qq_and_wechat_group_edge_cases(run_reader_js):
+    run_reader_js(r"""
+const event = {memory_id: "qq-chat", title: "群聊讨论", source: "qq_group"};
+const qqContent = [
+  "[22:49 成员甲[北区/一队]]: 有谁整理过配置说明吗？",
+  "[23:01 成员乙[南区]] (回复 成员甲[北区/一队]「有谁整理过配置说明吗？」): @成员甲[北区/一队] 直接看示例文档",
+  "[18:13 成员丙] (回复 群友丁(临时备注「那个示例标题 (测试截断…」): 正常的",
+].join("\n");
+const wechatContent = [
+  "[00:35 路人戊]: 新工具链太好用了。",
+  "[00:36 路人己] (回复 路人庚「这个套餐恢复原价之后消耗真快」): 现在调整方案了吗",
+].join("\n");
+respond("/api/events/qq-chat", {
+  items: [
+    {source: "qq_group", channel_name: "测试技术群", author: "成员甲", timestamp: "2026-12-01T14:49:00Z", content: qqContent},
+    {source: "wechat_group", channel_name: "测试交流群", author: "路人己", timestamp: "2026-12-01T16:35:00Z", content: wechatContent},
+  ],
+});
+await openReader(event, new Element("button"));
+
+const transcripts = readerBody.querySelectorAll(".chat-transcript");
+assert.equal(transcripts.length, 2);
+const qqMessages = transcripts[0].querySelectorAll(".chat-message");
+assert.equal(qqMessages.length, 3);
+assert.equal(qqMessages[0].querySelector(".chat-speaker").textContent, "成员甲[北区/一队]");
+assert.equal(qqMessages[1].querySelector(".chat-speaker").textContent, "成员乙[南区]");
+assert.equal(qqMessages[1].querySelector(".chat-reply-author").textContent, "回复 · 成员甲[北区/一队]");
+assert.equal(qqMessages[1].querySelector(".chat-reply-text").textContent, "有谁整理过配置说明吗？");
+assert.equal(qqMessages[1].querySelector(".chat-text").textContent, "@成员甲[北区/一队] 直接看示例文档");
+
+assert.equal(qqMessages[2].querySelector(".chat-speaker").textContent, "成员丙");
+assert.equal(qqMessages[2].querySelector(".chat-reply-author").textContent, "回复 · 群友丁(临时备注");
+assert.equal(qqMessages[2].querySelector(".chat-reply-text").textContent, "那个示例标题 (测试截断…");
+assert.equal(qqMessages[2].querySelector(".chat-text").textContent, "正常的");
+
+const wechatMessages = transcripts[1].querySelectorAll(".chat-message");
+assert.equal(wechatMessages.length, 2);
+assert.equal(wechatMessages[1].querySelector(".chat-reply-author").textContent, "回复 · 路人庚");
+assert.equal(wechatMessages[1].querySelector(".chat-reply-text").textContent, "这个套餐恢复原价之后消耗真快");
+""")
+
+
+def test_pwa_reader_keeps_tg_channel_and_articles_in_prose(run_reader_js):
+    run_reader_js(r"""
+const channelEvent = {memory_id: "tg-chan", title: "频道公告", source: "tg_group"};
+respond("/api/events/tg-chan", {
+  items: [
+    {source: "tg_group", extra: {tg_kind: "channel"}, content: "[10:00 频道播报]: 这是一条单行频道快讯。\n\n第二段正文内容。"},
+    {source: "wechat_mp", extra: {}, content: "前言\n[10:00 引用]: 这不是群聊。"},
+  ],
+});
+await openReader(channelEvent, new Element("button"));
+
+assert.equal(readerBody.querySelector(".chat-transcript"), null);
+assert.equal(readerBody.querySelectorAll(".reader-prose").length, 2);
+""")
+
+
+def test_pwa_probe_formats_chat_highlights_and_escapes_html(run_reader_js):
+    run_reader_js(r"""
+const xss = "<img src=x onerror=alert(1)>";
+const event = {memory_id: "probe-chat", title: "深度讨论", source: "coolapk"};
+const probe = {
+  trigger: "manual",
+  summary: "补充群聊讨论。",
+  chat_highlights: [
+    {
+      channel_name: "示例科技群",
+      source: "tg_group",
+      channel_tier: "high",
+      snippet: `[13:06 管理员] (回复 ${xss}) 实测可用。\n[13:07 群友] 同感\n第一点结论`,
+    },
+    {
+      channel_name: "测试微信群",
+      source: "wechat_group",
+      channel_tier: "normal",
+      snippet: "[09:12 张三]: 微信群也能结构化渲染",
+    },
+    {
+      channel_name: "纯文本群",
+      source: "qq_group",
+      channel_tier: "normal",
+      snippet: "第一行纯文本\n第二行纯文本",
+    },
+  ],
+};
+respond("/api/events/probe-chat", {items: [{source: "coolapk", content: "正文"}], probe});
+await openReader(event, new Element("button"));
+
+const list = standaloneProbe.querySelector(".chat-transcript");
+assert.ok(list);
+assert.equal(list.tag, "ol");
+assert.equal(list.classList.contains("is-compact"), true);
+const cards = standaloneProbe.querySelectorAll(".probe-card");
+assert.equal(cards.length, 3);
+const tgMsgs = cards[0].querySelectorAll(".chat-message");
+assert.equal(tgMsgs.length, 2);
+assert.equal(tgMsgs[0].querySelector(".chat-speaker").textContent, "管理员");
+assert.equal(tgMsgs[0].querySelector(".chat-reply-text").textContent, xss);
+assert.equal(tgMsgs[0].querySelector(".chat-text").textContent, "实测可用。");
+assert.equal(tgMsgs[1].querySelector(".chat-text").textContent, "同感\n第一点结论");
+assert.equal(cards[0].querySelector("img"), null);
+
+const wechatList = cards[1].querySelector(".chat-transcript");
+assert.ok(wechatList);
+assert.equal(wechatList.classList.contains("is-compact"), true);
+assert.equal(cards[1].querySelector(".chat-speaker").textContent, "张三");
+assert.equal(cards[2].querySelector(".chat-transcript"), null);
+assert.equal(cards[2].querySelector(".probe-chat-plain").textContent, "第一行纯文本\n第二行纯文本");
+""")
+
+
+def test_pwa_chat_styles_define_transcript_and_plain_fallback():
+    css = (Path(__file__).resolve().parents[1] / "app" / "web" / "styles.css").read_text(encoding="utf-8")
+    for token in (".chat-transcript", ".chat-message", ".chat-reply", ".chat-list", ".probe-chat-plain"):
+        assert token in css
+    assert "white-space: pre-wrap" in css
+
+
+def test_pwa_historical_report_stub_loads_on_selection(run_reader_js):
+    run_reader_js(r"""
+const newest = {
+  memory_id: "rep-new",
+  day: "2026-12-03",
+  edition: "pm",
+  content: {headline: "晚报", events: [{memory_id: "ev-new", title: "最新事件", source: "coolapk"}]},
+};
+const olderStub = {
+  memory_id: "rep-old",
+  day: "2026-12-03",
+  edition: "am",
+  summary_only: true,
+  event_count: 1,
+  content: {headline: "早报", overview: {}, events: []},
+};
+const olderFull = {
+  memory_id: "rep-old",
+  day: "2026-12-03",
+  edition: "am",
+  content: {headline: "早报", overview: {}, events: [{memory_id: "ev-old", title: "历史事件正文", source: "coolapk"}]},
+};
+respond("/api/reports/latest?full_limit=1", [newest, olderStub]);
+respond("/api/reports/rep-old", olderFull);
+assert.equal(await reports(), true);
+const chips = $("#reports").querySelectorAll(".edition-chip");
+assert.equal(chips.length, 2);
+chips[1].click();
+await settle();
+assert.equal(requests.some(r => r.path === "/api/reports/rep-old"), true);
+assert.match($("#reports").textContent, /历史事件正文/);
 """)
 
 

@@ -192,7 +192,7 @@ def test_report_email_metadata_digest_note_and_detail_fallback(app):
                                {"memory_id": "mail-b", "title": "周报", "summary": "s", "source": "email",
                                 "meta": {"email": {"category": "B"}}},
                            ]}}]
-    app.page.route("**/api/reports/latest", lambda route: route.fulfill(
+    app.page.route("**/api/reports/latest*", lambda route: route.fulfill(
         status=200, content_type="application/json", body=json.dumps(report, ensure_ascii=False)))
     app.page.route("**/api/events/mail-a", lambda route: route.fulfill(
         status=200, content_type="application/json",

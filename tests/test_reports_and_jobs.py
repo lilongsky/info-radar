@@ -106,6 +106,21 @@ def test_gpu_slot_creates_parent_and_waits_for_brief_contention(settings, tmp_pa
             holder.close()
 
 
+def test_gpu_slot_shared_allows_concurrent_readers_and_yields_to_exclusive(settings, tmp_path: Path):
+    lock_path = tmp_path / "gpu.lock"
+    cfg = replace(settings, values={**settings.values, "HEAVY_GPU_LOCK_FILE": str(lock_path)})
+    with gpu_slot(cfg, wait_seconds=0, shared=True):
+        with gpu_slot(cfg, wait_seconds=0, shared=True):
+            with pytest.raises(BlockingIOError):
+                with gpu_slot(cfg, wait_seconds=0):
+                    pass
+
+    with gpu_slot(cfg, wait_seconds=0):
+        with pytest.raises(BlockingIOError):
+            with gpu_slot(cfg, wait_seconds=0, shared=True):
+                pass
+
+
 def test_reports_preserve_actor_feedback_beyond_latest_50_events(settings, db):
     oldest_id = stable_id("ev-r6", "0")
     for idx in range(60):
@@ -1106,3 +1121,76 @@ def test_digest_syncs_changed_memory_vectors_after_entities(settings, db, item, 
     assert result["events"] == 1
     assert calls == ["ensure", "events", "memory"]
     assert db.rows("SELECT name FROM entities")[0]["name"] == "Mac mini"
+
+
+def test_pwa_gzip_compression_and_static_etag_304(settings):
+    with TestClient(create_app(settings), base_url="https://radar.test") as client:
+        health = client.get("/health", headers={"Accept-Encoding": "gzip"})
+        assert health.status_code == 200
+        assert "content-encoding" not in health.headers
+
+        for path in ("/", "/app.js"):
+            first = client.get(path, headers={"Accept-Encoding": "gzip"})
+            assert first.status_code == 200
+            assert first.headers.get("content-encoding") == "gzip"
+            assert first.headers.get("cache-control") == "no-cache"
+            etag = first.headers.get("etag")
+            assert etag and etag.startswith('W/"')
+
+            cached = client.get(path, headers={"If-None-Match": etag, "Accept-Encoding": "gzip"})
+            assert cached.status_code == 304
+            assert cached.content == b""
+            assert cached.headers.get("etag") == etag
+            assert cached.headers.get("cache-control") == "no-cache"
+
+
+def test_latest_reports_stubs_historical_editions_and_hydrates_on_demand(settings, db, item):
+    moment = datetime(2026, 12, 1, 8, tzinfo=timezone.utc)
+    auth_headers = {"Tailscale-User-Login": "owner@example.test", "X-Radar-Token": settings.get("PWA_ACCESS_TOKEN")}
+    created_reports = []
+    for idx in range(3):
+        stamp = (moment + timedelta(hours=12 * idx)).isoformat()
+        day = (moment + timedelta(hours=12 * idx)).date().isoformat()
+        edition = "am" if idx % 2 == 0 else "pm"
+        [raw_id] = db.ingest([(IngestItem.model_validate({
+            **item, "message_id": f"m-{idx}", "content": f"第 {idx} 期正式事件。", "timestamp": stamp,
+        }), "")])
+        ev_id = db.add_event(f"事件标题-{idx}", f"事件摘要-{idx}", 0.9, db.rows("SELECT * FROM raw_items WHERE memory_id=?", (raw_id,)))
+        db.execute("UPDATE events SET created_at=? WHERE memory_id=?", (stamp, ev_id))
+        rep_id = stable_id("report", day, edition)
+        content = {"headline": f"日报-{idx}", "llm_enabled": True, "overview": {"highlights": [f"要点-{idx}"]}, "events": [{"memory_id": ev_id}]}
+        db.execute("INSERT INTO reports VALUES (?,?,?,?,?)", (rep_id, day, edition, stamp, json.dumps(content, ensure_ascii=False)))
+        created_reports.append((rep_id, ev_id))
+
+    with TestClient(create_app(settings), base_url="https://radar.test", headers=auth_headers) as client:
+        assert client.post(
+            "/api/feedback",
+            headers={**auth_headers, "X-Radar-Request": "1"},
+            json={"event_id": created_reports[0][1], "vote": 1, "note": "历史反馈备注"},
+        ).status_code == 200
+        res = client.get("/api/reports/latest?full_limit=1", headers={"Accept-Encoding": "gzip"})
+        assert res.status_code == 200
+        assert res.headers.get("content-encoding") == "gzip"
+        rows = res.json()
+        assert len(rows) == 3
+        assert "summary_only" not in rows[0]
+        assert rows[0]["content"]["events"][0]["memory_id"] == created_reports[2][1]
+        for older_row in rows[1:]:
+            assert older_row["summary_only"] is True
+            assert older_row["event_count"] == 1
+            assert older_row["content"]["events"] == []
+            assert older_row["content"]["overview"] == {}
+
+        oldest_id, oldest_ev_id = created_reports[0]
+        detail_res = client.get(f"/api/reports/{oldest_id}")
+        assert detail_res.status_code == 200
+        detail = detail_res.json()
+        assert "summary_only" not in detail
+        assert detail["content"]["events"][0]["memory_id"] == oldest_ev_id
+        assert detail["content"]["events"][0]["vote"] == 1
+        assert detail["content"]["events"][0]["note"] == "历史反馈备注"
+
+        all_full = client.get("/api/reports/latest").json()
+        assert all("summary_only" not in r and len(r["content"]["events"]) == 1 for r in all_full)
+        all_full_explicit = client.get("/api/reports/latest?full_limit=3").json()
+        assert all("summary_only" not in r and len(r["content"]["events"]) == 1 for r in all_full_explicit)

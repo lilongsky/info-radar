@@ -114,17 +114,27 @@ def ingest(items: list[IngestItem], settings: Settings, db: Database, ocr: OCR |
                 if strict_media:
                     raise
                 log.warning("Skipping rejected ingest image %d from %s: %s", index, item.source, error)
-        if refs:
+        chat_extra = (
+            {k: v for k, v in item.chat_meta.model_dump(exclude_none=True).items() if v}
+            if getattr(item, "chat_meta", None) is not None else {}
+        )
+        if refs or chat_extra:
             readings = [{key: ref[key] for key in ("media_id", "ocr_text", "vision_text")} for ref in refs
                         if ref["ocr_text"] or ref["vision_text"]]
             if isinstance(item, CollectedItem):
-                enriched = item.model_copy(update={"media": merge_image_entries(item.media, refs),
-                                                   "extra": item.extra.copy()})
+                merged_extra = {**chat_extra, **item.extra}
+                enriched = item.model_copy(update={
+                    "media": merge_image_entries(item.media, refs) if refs else item.media,
+                    "extra": merged_extra,
+                })
             else:
-                enriched = CollectedItem(**item.model_dump(), media=merge_image_entries([], refs))
-            merge_image_notes(enriched, readings)
+                enriched = CollectedItem(**item.model_dump(), media=merge_image_entries([], refs) if refs else [],
+                                         extra=chat_extra)
+            if readings:
+                merge_image_notes(enriched, readings)
             item = enriched
-            enrichments.append(enriched)
+            if refs:
+                enrichments.append(enriched)
         prepared.append((item, ""))
 
     ids = db.ingest(prepared)

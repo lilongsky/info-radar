@@ -20,6 +20,7 @@ from python_socks.sync import Proxy
 from .. import security
 from ..config import Settings
 from ..db import Database
+from .embed import gpu_slot
 from .ocr import OCR, OCRUnavailable
 from .sanitize import merge_ocr_text
 from .shortcut_html import ParsedLink, enough_text, has_article_text, rendered_article
@@ -130,44 +131,49 @@ def render_url(settings: Settings, db: Database, url: str, *, deadline: float,
     try:
         url = target_url(url).geturl()
         settings.data.mkdir(parents=True, exist_ok=True)
-        with (settings.data / ".shortcut-browser.lock").open("ab") as lock, ExitStack() as stack:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            args = stack.enter_context(_browser_network(settings, deadline, addresses))
-            playwright = stack.enter_context(sync_playwright())
-            browser = playwright.chromium.launch(executable_path=str(chrome), headless=True, args=args,
-                                                  chromium_sandbox=True, timeout=min(8, remaining(deadline)) * 1000)
-            stack.callback(browser.close)
-            context = browser.new_context(viewport={"width": 1280, "height": 1800}, service_workers="block")
-            stack.callback(context.close)
-            context.route("**/*", lambda route: _route(route, addresses))
-            page = context.new_page()
-            stack.callback(page.close)
-            response = None
-            with suppress(PlaywrightTimeout):
-                response = page.goto(url, wait_until="domcontentloaded", timeout=min(18, remaining(deadline)) * 1000)
-            if response is not None and not response.ok:
-                return None
-            with suppress(PlaywrightTimeout):
-                page.wait_for_load_state("networkidle", timeout=min(3.5, remaining(deadline)) * 1000)
-            for frame in page.frames:
-                try:
-                    target = target_url(frame.url)
-                    if target.hostname == "turing.captcha.gtimg.com":
-                        restricted = True
+        with ExitStack() as gpu_stack:
+            try:
+                gpu_stack.enter_context(gpu_slot(settings, wait_seconds=0, shared=True))
+            except BlockingIOError:
+                return ParsedLink(url, "playwright", status="failed", reason="gpu_busy")
+            with (settings.data / ".shortcut-browser.lock").open("ab") as lock, ExitStack() as stack:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                args = stack.enter_context(_browser_network(settings, deadline, addresses))
+                playwright = stack.enter_context(sync_playwright())
+                browser = playwright.chromium.launch(executable_path=str(chrome), headless=True, args=args,
+                                                      chromium_sandbox=True, timeout=min(8, remaining(deadline)) * 1000)
+                stack.callback(browser.close)
+                context = browser.new_context(viewport={"width": 1280, "height": 1800}, service_workers="block")
+                stack.callback(context.close)
+                context.route("**/*", lambda route: _route(route, addresses))
+                page = context.new_page()
+                stack.callback(page.close)
+                response = None
+                with suppress(PlaywrightTimeout):
+                    response = page.goto(url, wait_until="domcontentloaded", timeout=min(18, remaining(deadline)) * 1000)
+                if response is not None and not response.ok:
+                    return None
+                with suppress(PlaywrightTimeout):
+                    page.wait_for_load_state("networkidle", timeout=min(3.5, remaining(deadline)) * 1000)
+                for frame in page.frames:
+                    try:
+                        target = target_url(frame.url)
+                        if target.hostname == "turing.captcha.gtimg.com":
+                            restricted = True
+                            continue
+                        addresses(target.hostname)
+                        result = rendered_article(frame, target, timeout=min(1, remaining(deadline)) * 1000)
+                    except (ValueError, OSError, PlaywrightError):
                         continue
-                    addresses(target.hostname)
-                    result = rendered_article(frame, target, timeout=min(1, remaining(deadline)) * 1000)
-                except (ValueError, OSError, PlaywrightError):
-                    continue
-                restricted |= result.reason == "access_restricted"
-                rank = (result.status == "parsed", len(result.body))
-                if result.status != "failed" and (best is None or rank > (best.status == "parsed", len(best.body))):
-                    best = replace(result, url=page.url)
-            if restricted and (best is None or not enough_text(best)):
-                return ParsedLink(page.url, "playwright", status="failed", reason="access_restricted")
-            if best is None or not enough_text(best):
-                with suppress(PlaywrightError):
-                    png = page.screenshot(timeout=min(3, remaining(deadline)) * 1000)
+                    restricted |= result.reason == "access_restricted"
+                    rank = (result.status == "parsed", len(result.body))
+                    if result.status != "failed" and (best is None or rank > (best.status == "parsed", len(best.body))):
+                        best = replace(result, url=page.url)
+                if restricted and (best is None or not enough_text(best)):
+                    return ParsedLink(page.url, "playwright", status="failed", reason="access_restricted")
+                if best is None or not enough_text(best):
+                    with suppress(PlaywrightError):
+                        png = page.screenshot(timeout=min(3, remaining(deadline)) * 1000)
     except (OSError, FetchError, PlaywrightError):
         pass
     if png:

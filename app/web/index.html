@@ -77,6 +77,10 @@
           <svg class="icon" aria-hidden="true"><use href="#i-envelope"/></svg><span>事务邮件</span>
           <span class="nav-count-badge" data-mail-actions-badge hidden></span>
         </button>
+        <button type="button" data-view="undercurrent" aria-pressed="false">
+          <svg class="icon" aria-hidden="true"><use href="#i-antenna"/></svg><span>群聊异动</span>
+          <span class="nav-count-badge" data-undercurrent-badge hidden></span>
+        </button>
         <button type="button" data-view="memory" aria-pressed="false">
           <svg class="icon" aria-hidden="true"><use href="#i-sparkles"/></svg><span>记忆</span>
         </button>
@@ -115,6 +119,37 @@
             <button type="button" id="mail-actions-toggle" class="btn-tinted btn-small" aria-pressed="false" hidden></button>
           </div>
           <div id="mail-actions-list" class="mail-actions-list" aria-label="事务邮件列表"></div>
+        </section>
+
+        <section id="undercurrent" class="view" hidden aria-labelledby="undercurrent-title">
+          <div class="large-title-block">
+            <h2 class="large-title" id="undercurrent-title">群聊异动与暗流</h2>
+            <p class="large-subtitle">独立于个人兴趣宪法，专捕跨领域突发预警、规则风控变更与未公开传闻；你的点赞、踩和批注会直接校准后续筛选。</p>
+          </div>
+          <div class="mail-actions-toolbar">
+            <span id="undercurrent-count" class="status-pill neutral" role="status"></span>
+            <span id="undercurrent-drift-pill" class="status-pill warn" hidden>裁判漂移自动保护中</span>
+          </div>
+          <details class="tier-review uc-guidance-box" id="undercurrent-guidance-box">
+            <summary class="tier-review-summary">
+              <span class="row-icon" data-tone="indigo" aria-hidden="true"><svg class="icon"><use href="#i-pencil"/></svg></span>
+              <span class="row-text">
+                <span class="row-title">筛选偏好与备注规则</span>
+                <span class="row-subtitle">在此写下补充排除项或偏好说明，立即作用于下一轮群聊暗流筛选</span>
+              </span>
+              <svg class="icon tier-review-chevron" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+            </summary>
+            <div class="tier-review-body">
+              <form id="undercurrent-guidance-form" class="uc-guidance-form">
+                <label for="undercurrent-guidance-text" class="sr-only">群聊异动筛选规则与备注</label>
+                <textarea id="undercurrent-guidance-text" class="editor-text uc-guidance-textarea" rows="3" placeholder="例：某特定广告群水聊忽略；优先保留本地高校/停水停电/AI平台封号与限额变动……"></textarea>
+                <div class="uc-guidance-actions">
+                  <button type="submit" id="undercurrent-guidance-save" class="btn-filled btn-small">保存规则</button>
+                </div>
+              </form>
+            </div>
+          </details>
+          <div id="undercurrent-list" class="mail-actions-list" aria-label="群聊异动列表"></div>
         </section>
 
         <section id="memory" class="view" hidden aria-labelledby="memory-title">
@@ -283,6 +318,12 @@
           <svg class="icon" aria-hidden="true"><use href="#i-envelope"/></svg>
           <span class="tab-badge" data-mail-actions-badge hidden></span>
         </span><span>事务</span>
+      </button>
+      <button type="button" data-view="undercurrent" aria-pressed="false">
+        <span class="tab-icon-wrap">
+          <svg class="icon" aria-hidden="true"><use href="#i-antenna"/></svg>
+          <span class="tab-badge" data-undercurrent-badge hidden></span>
+        </span><span>异动</span>
       </button>
       <button type="button" data-view="memory" aria-pressed="false">
         <svg class="icon" aria-hidden="true"><use href="#i-sparkles"/></svg><span>记忆</span>

@@ -675,6 +675,326 @@ function renderProse(text, skipTitle) {
   return box;
 }
 
+const chatGroupSources = new Set(["qq_group", "wechat_group"]);
+
+function isChatItem(item) {
+  if (!item?.source) return false;
+  if (chatGroupSources.has(item.source)) return true;
+  return item.source === "tg_group" && item.extra?.tg_kind !== "channel";
+}
+
+function speakerTone(author) {
+  let hash = 0;
+  for (let index = 0; index < author.length; index += 1) {
+    hash = (hash * 31 + author.charCodeAt(index)) >>> 0;
+  }
+  return String(hash % 6);
+}
+
+function splitReplyTarget(rawReply) {
+  const trimmed = (rawReply || "").trim();
+  if (!trimmed.endsWith("」")) return {replyAuthor: "", replyText: trimmed};
+  const idx = trimmed.indexOf("「");
+  if (idx >= 1 && idx <= 80) {
+    return {
+      replyAuthor: trimmed.slice(0, idx).trim(),
+      replyText: trimmed.slice(idx + 1, -1).trim(),
+    };
+  }
+  return {replyAuthor: "", replyText: trimmed};
+}
+
+function extractInlineReply(text) {
+  if (!/^\(回复[ \t]+/.test(text)) return {reply: "", body: text};
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === "(") depth += 1;
+    else if (text[i] === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        const after = text.slice(i + 1);
+        if (!after || /^[ \t]+/.test(after)) {
+          return {
+            reply: text.slice(1, i).replace(/^回复[ \t]+/, "").trim(),
+            body: after.trimStart(),
+          };
+        }
+        break;
+      }
+    }
+  }
+  const limit = Math.min(text.length, 260);
+  for (let i = 4; i < limit; i += 1) {
+    if (text[i] === ")") {
+      const after = text.slice(i + 1);
+      if (!after || /^[ \t]+/.test(after)) {
+        return {
+          reply: text.slice(1, i).replace(/^回复[ \t]+/, "").trim(),
+          body: after.trimStart(),
+        };
+      }
+    }
+  }
+  return {reply: "", body: text};
+}
+
+function parseChatLineHeader(line, {allowBareHeader = false} = {}) {
+  const lead = /^[ \t]*\[(\d{1,2}:\d{2})[ \t]+/.exec(line);
+  if (!lead) return null;
+  const time = lead[1];
+  const authorStart = lead[0].length;
+  let closeIdx = -1;
+  let depth = 1;
+  for (let i = authorStart; i < line.length; i += 1) {
+    if (line[i] === "[") depth += 1;
+    else if (line[i] === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        closeIdx = i;
+        break;
+      }
+    }
+  }
+  if (closeIdx === -1) {
+    const tailRe = allowBareHeader
+      ? /^(?:[ \t]*\(回复[ \t]+|[ \t]*[:：]|[ \t]+\S)/
+      : /^(?:[ \t]*\(回复[ \t]+|[ \t]*[:：])/;
+    for (let i = authorStart; i < line.length; i += 1) {
+      if (line[i] === "]" && tailRe.test(line.slice(i + 1))) {
+        closeIdx = i;
+        break;
+      }
+    }
+  }
+  if (closeIdx === -1) return null;
+  const author = line.slice(authorStart, closeIdx).trim();
+  if (!author) return null;
+  const rest = line.slice(closeIdx + 1);
+
+  const headerReply = /^[ \t]*\(回复[ \t]+/.exec(rest);
+  if (headerReply) {
+    const openIdx = rest.indexOf("(");
+    const quoteStart = openIdx + 1;
+    let replyEnd = -1;
+    let bodyStart = -1;
+    const quoteClose = /」\)[ \t]*[:：][ \t]*/.exec(rest.slice(headerReply[0].length));
+    if (quoteClose) {
+      replyEnd = headerReply[0].length + quoteClose.index + 1;
+      bodyStart = headerReply[0].length + quoteClose.index + quoteClose[0].length;
+    } else {
+      let parenDepth = 0;
+      for (let i = openIdx; i < rest.length; i += 1) {
+        if (rest[i] === "(") parenDepth += 1;
+        else if (rest[i] === ")") {
+          parenDepth -= 1;
+          if (parenDepth === 0) {
+            const colon = /^[ \t]*[:：][ \t]*/.exec(rest.slice(i + 1));
+            if (colon) {
+              replyEnd = i;
+              bodyStart = i + 1 + colon[0].length;
+            }
+            break;
+          }
+        }
+      }
+      if (replyEnd === -1) {
+        const fallback = /\)[ \t]*[:：][ \t]*/.exec(rest.slice(headerReply[0].length));
+        if (fallback) {
+          replyEnd = headerReply[0].length + fallback.index;
+          bodyStart = replyEnd + fallback[0].length;
+        }
+      }
+    }
+    if (replyEnd !== -1) {
+      const rawReply = rest.slice(quoteStart, replyEnd).replace(/^回复[ \t]+/, "").trim();
+      const {replyAuthor, replyText} = splitReplyTarget(rawReply);
+      return {time, author, replyAuthor, reply: replyText, body: rest.slice(bodyStart)};
+    }
+  }
+
+  const colonMatch = /^[ \t]*[:：][ \t]*/.exec(rest);
+  if (colonMatch) {
+    const afterColon = rest.slice(colonMatch[0].length);
+    const {reply, body} = extractInlineReply(afterColon);
+    const {replyAuthor, replyText} = splitReplyTarget(reply);
+    return {time, author, replyAuthor, reply: replyText, body};
+  }
+
+  if (allowBareHeader) {
+    const bareMatch = /^[ \t]+(\S[\s\S]*)$/.exec(rest);
+    if (bareMatch) {
+      const {reply, body} = extractInlineReply(bareMatch[1]);
+      const {replyAuthor, replyText} = splitReplyTarget(reply);
+      return {time, author, replyAuthor, reply: replyText, body};
+    }
+  }
+  return null;
+}
+
+function parseChatMessages(text, {allowBareHeader = false, requireMultiple = false} = {}) {
+  if (typeof text !== "string" || !text.trim()) return null;
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const preamble = [];
+  const messages = [];
+  for (const line of lines) {
+    const parsed = parseChatLineHeader(line, {allowBareHeader});
+    if (parsed) {
+      messages.push({
+        time: parsed.time,
+        author: parsed.author,
+        replyAuthor: parsed.replyAuthor,
+        reply: parsed.reply,
+        lines: parsed.body ? [parsed.body] : [],
+      });
+    } else if (messages.length) {
+      messages[messages.length - 1].lines.push(line);
+    } else {
+      preamble.push(line);
+    }
+  }
+  while (preamble.length && !preamble[0].trim()) preamble.shift();
+  while (preamble.length && !preamble[preamble.length - 1].trim()) preamble.pop();
+  if (!messages.length) return null;
+  if (requireMultiple && (messages.length < 2 || preamble.length > 0)) return null;
+  return {preamble, messages};
+}
+
+function renderChatMessageBody(lines) {
+  const trimmed = [...lines];
+  while (trimmed.length && !trimmed[0].trim()) trimmed.shift();
+  while (trimmed.length && !trimmed[trimmed.length - 1].trim()) trimmed.pop();
+  const forwards = [];
+  while (trimmed.length && /^[ \t]*转发自[ \t]+(\S[\s\S]*)$/.test(trimmed[trimmed.length - 1])) {
+    forwards.unshift(trimmed.pop().trim());
+    while (trimmed.length && !trimmed[trimmed.length - 1].trim()) trimmed.pop();
+  }
+  const fragment = document.createDocumentFragment();
+  let paragraphLines = [];
+  let listNode = null;
+  let listOrdered = null;
+
+  function flushParagraph() {
+    if (!paragraphLines.length) return;
+    fragment.append(element("p", paragraphLines.join("\n"), "chat-text"));
+    paragraphLines = [];
+  }
+  function flushList() {
+    if (!listNode) return;
+    fragment.append(listNode);
+    listNode = null;
+    listOrdered = null;
+  }
+
+  for (const line of trimmed) {
+    const stripped = line.trim();
+    if (!stripped) {
+      flushParagraph();
+      flushList();
+      continue;
+    }
+    if (/^https?:\/\/\S+$/i.test(stripped)) {
+      const link = probeLink(stripped, stripped, "chat-link");
+      if (link) {
+        flushParagraph();
+        flushList();
+        const row = element("p", null, "chat-link-row");
+        row.append(link);
+        fragment.append(row);
+        continue;
+      }
+    }
+    const bulletMatch = /^[ \t]*[-*•·][ \t]+(\S[\s\S]*)$/.exec(line);
+    if (bulletMatch) {
+      flushParagraph();
+      if (!listNode || listOrdered !== false) {
+        flushList();
+        listNode = element("ul", null, "chat-list");
+        listOrdered = false;
+      }
+      listNode.append(element("li", bulletMatch[1]));
+      continue;
+    }
+    const orderedMatch = /^[ \t]*(\d{1,2})[.、）)][ \t]+(\S[\s\S]*)$/.exec(line);
+    if (orderedMatch) {
+      flushParagraph();
+      if (!listNode || listOrdered !== true) {
+        flushList();
+        listNode = element("ol", null, "chat-list is-ordered");
+        const start = Number(orderedMatch[1]);
+        if (start !== 1) listNode.start = start;
+        listOrdered = true;
+      }
+      listNode.append(element("li", orderedMatch[2]));
+      continue;
+    }
+    flushList();
+    paragraphLines.push(line.trimEnd());
+  }
+  flushParagraph();
+  flushList();
+  for (const forward of forwards) {
+    fragment.append(element("p", forward, "chat-forward"));
+  }
+  return fragment;
+}
+
+function renderChatTranscript(text, {compact = false, allowBareHeader = false, requireMultiple = false} = {}) {
+  const parsed = parseChatMessages(text, {allowBareHeader, requireMultiple});
+  if (!parsed) return null;
+  const list = element("ol", null, compact ? "chat-transcript is-compact" : "chat-transcript");
+  list.setAttribute("role", "list");
+  if (parsed.preamble.length) {
+    const preambleItem = element("li", null, "chat-preamble-item");
+    preambleItem.append(element("p", parsed.preamble.join("\n"), "chat-preamble"));
+    list.append(preambleItem);
+  }
+  let prevAuthor = "";
+  let prevTime = "";
+  for (const msg of parsed.messages) {
+    const isContinuation = Boolean(prevAuthor && msg.author === prevAuthor && msg.time === prevTime);
+    const item = element("li", null, isContinuation ? "chat-message is-continuation" : "chat-message");
+    if (!isContinuation) {
+      const head = element("div", null, "chat-message-head");
+      const speaker = element("span", msg.author, "chat-speaker");
+      speaker.dataset.speakerTone = speakerTone(msg.author);
+      head.append(speaker, element("time", msg.time, "chat-time"));
+      item.append(head);
+    }
+    const bubble = element("div", null, "chat-bubble");
+    if (msg.reply) {
+      const quote = element("blockquote", null, "chat-reply");
+      quote.append(
+        element("span", msg.replyAuthor ? `回复 · ${msg.replyAuthor}` : "回复", "chat-reply-author"),
+        element("span", msg.reply, "chat-reply-text"),
+      );
+      if (msg.reply.length > 72) {
+        quote.classList.add("is-expandable");
+        quote.tabIndex = 0;
+        quote.setAttribute("role", "button");
+        quote.setAttribute("aria-expanded", "false");
+        const toggle = () => {
+          const expanded = quote.classList.toggle("is-expanded");
+          quote.setAttribute("aria-expanded", String(expanded));
+        };
+        quote.addEventListener("click", toggle);
+        quote.addEventListener("keydown", event => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            toggle();
+          }
+        });
+      }
+      bubble.append(quote);
+    }
+    bubble.append(renderChatMessageBody(msg.lines));
+    if (bubble.childElementCount) item.append(bubble);
+    list.append(item);
+    prevAuthor = msg.author;
+    prevTime = msg.time;
+  }
+  return list;
+}
+
 function detailSection(title, content, className = "") {
   const section = element("section", null, `detail-section ${className}`.trim());
   section.append(element("h4", title), content);
@@ -750,7 +1070,11 @@ function renderEventDetail(detail, eventTitle) {
       section.append(renderMeta(item, video));
     }
     const contentStart = section.childElementCount;
-    const prose = renderProse(item.content, index === 0 ? eventTitle : "");
+    const chatTranscript = renderChatTranscript(item.content, {
+      allowBareHeader: false,
+      requireMultiple: !isChatItem(item),
+    });
+    const prose = chatTranscript || renderProse(item.content, index === 0 ? eventTitle : "");
     if (prose) section.append(prose);
 
     const images = itemImages[index];
@@ -967,7 +1291,8 @@ function renderProbePanel(probe) {
     }
     if (chat.source) channel.append(element("span", chatChannelLabels.get(chat.source) || sourceLabel(chat.source)));
     if (channel.childElementCount) row.append(channel);
-    row.append(element("p", chat.snippet));
+    const transcript = renderChatTranscript(chat.snippet, {compact: true, allowBareHeader: true});
+    row.append(transcript || element("p", chat.snippet, "probe-chat-plain"));
     highlights.append(row);
   }
 
@@ -1265,7 +1590,7 @@ function renderReaderEntry(entry, previousStory) {
 }
 
 function canProbeReader(entry) {
-  if (!entry?.event.memory_id || entry.event.has_full_content === false) return false;
+  if (!entry?.event.memory_id || entry.event._isUndercurrent || entry.event.has_full_content === false) return false;
   const {event, detail} = entry;
   return Object.hasOwn(event, "has_probe") || Object.hasOwn(event, "probe")
     || (detail != null && Object.hasOwn(detail, "probe"));
@@ -1425,11 +1750,16 @@ async function loadReaderDetail(entry) {
   const {event} = entry;
   try {
     let detail;
-    do {
-      await fetchEventDetail(event.memory_id, request.signal);
+    if (event._isUndercurrent) {
+      detail = await api(`/api/undercurrent/${encodeURIComponent(event.memory_id)}`, "GET", undefined, request.signal);
       if (!isCurrent()) return;
-      detail = eventDetailCache.get(event.memory_id);
-    } while (!detail);
+    } else {
+      do {
+        await fetchEventDetail(event.memory_id, request.signal);
+        if (!isCurrent()) return;
+        detail = eventDetailCache.get(event.memory_id);
+      } while (!detail);
+    }
     const previousStory = entry.detail?.story_link;
     entry.detail = detail;
     renderReaderEntry(entry, previousStory);
@@ -1853,7 +2183,47 @@ function renderEvent(event, images, mediaOptions) {
 /* Reports View */
 let latestReports = [];
 let activeReportIndex = 0;
+const inFlightReportLoads = new Map();
 const renderedReportEvents = new WeakMap();
+
+async function loadHistoricalReport(idx, focusTarget) {
+  const rep = latestReports[idx];
+  const reportId = rep?.memory_id;
+  if (!rep?.summary_only || !reportId) return;
+  const listRef = latestReports;
+  rep._loading = true;
+  delete rep._loadError;
+  renderActiveReport(focusTarget);
+  const existing = inFlightReportLoads.get(reportId);
+  if (existing) {
+    existing.focusTarget = focusTarget;
+    return existing.promise;
+  }
+  const entry = {focusTarget, promise: null};
+  entry.promise = (async () => {
+    try {
+      const full = await api(`/api/reports/${encodeURIComponent(reportId)}`);
+      if (latestReports !== listRef) return;
+      const curIdx = latestReports.findIndex(item => item?.memory_id === reportId);
+      if (curIdx === -1) return;
+      latestReports[curIdx] = full;
+      if (activeReportIndex === curIdx) renderActiveReport(entry.focusTarget);
+    } catch (error) {
+      if (latestReports !== listRef) return;
+      const curIdx = latestReports.findIndex(item => item?.memory_id === reportId);
+      if (curIdx === -1) return;
+      const target = latestReports[curIdx];
+      target._loading = false;
+      target._loadError = error.message || "加载失败，请稍后重试。";
+      if (activeReportIndex === curIdx) renderActiveReport(entry.focusTarget);
+      status(error.message);
+    } finally {
+      if (inFlightReportLoads.get(reportId) === entry) inFlightReportLoads.delete(reportId);
+    }
+  })();
+  inFlightReportLoads.set(reportId, entry);
+  return entry.promise;
+}
 
 function applyReportProbe(reports, eventId, fields) {
   for (const report of reports) {
@@ -2029,9 +2399,10 @@ function renderActiveReport(focusTarget) {
   const hero = element("header", null, "large-title-block report-hero");
   const highlightedCount = events.filter(event => event.highlighted).length;
   const regularCount = events.length - highlightedCount;
+  const totalCount = row.summary_only && typeof row.event_count === "number" ? row.event_count : events.length;
   const countLabel = highlightedCount
     ? `主报 ${numberFormat.format(regularCount)} 条 · 投喂 ${numberFormat.format(highlightedCount)} 条`
-    : `共 ${numberFormat.format(events.length)} 条`;
+    : `共 ${numberFormat.format(totalCount)} 条`;
   const meta = element("p", null, "hero-meta");
   meta.append(element("span", countLabel));
   if (content.llm_enabled === false) meta.append(element("span", "本地规则摘要", "status-pill"));
@@ -2049,12 +2420,17 @@ function renderActiveReport(focusTarget) {
 
   const selectEdition = (idx, focus) => {
     activeReportIndex = idx;
-    renderActiveReport(focus);
+    const target = latestReports[idx];
+    if (target?.summary_only) {
+      loadHistoricalReport(idx, focus);
+    } else {
+      renderActiveReport(focus);
+    }
     window.scrollTo({top: 0, behavior: "smooth"});
   };
   latestReports.forEach((rep, idx) => {
     const label = editionShortLabel(rep);
-    const count = (rep.content?.events || []).length;
+    const count = typeof rep.event_count === "number" ? rep.event_count : (rep.content?.events || []).length;
     const stripBtn = createButton(label, "edition-chip");
     stripBtn.setAttribute("aria-pressed", String(idx === activeReportIndex));
     stripBtn.addEventListener("click", () => selectEdition(idx, "strip"));
@@ -2070,6 +2446,26 @@ function renderActiveReport(focusTarget) {
   });
   railEditionCard.append(railEditionList);
   editionStrip.hidden = latestReports.length <= 1;
+
+  if (row.summary_only) {
+    const bodyCard = element("div", null, row._loadError ? "report-overview report-error" : "report-overview");
+    if (row._loadError) {
+      const retry = createButton("重试", "btn-tinted");
+      retry.addEventListener("click", () => loadHistoricalReport(activeReportIndex, focusTarget));
+      bodyCard.append(element("p", row._loadError, "report-note"), retry);
+    } else {
+      bodyCard.append(element("p", "正在加载该期日报…", "report-note"));
+    }
+    sidebar.append(railEditionCard);
+    workspace.append(hero, editionStrip, bodyCard);
+    container.replaceChildren(workspace);
+    $("#sidebar-reports").replaceChildren(sidebar);
+    $("#sidebar-reports").hidden = currentView !== "reports";
+    if (focusTarget === "strip") nextStripFocus?.focus({preventScroll: true});
+    else if (focusTarget === "rail") nextRailFocus?.focus({preventScroll: true});
+    updateScrollState();
+    return;
+  }
 
   /* Source filters: sticky chips on phone, sidebar on desktop */
   const filters = element("div", null, "report-filters");
@@ -2267,10 +2663,11 @@ async function reports() {
   const probeUpdates = new Map();
   pendingReportReload.probeUpdates = probeUpdates;
   try {
-    const data = await api("/api/reports/latest");
+    const data = await api("/api/reports/latest?full_limit=1");
     if (version !== reportsRequestVersion) return false;
     // 保留刷新日报期间完成的手动深挖。
     for (const [eventId, fields] of probeUpdates) applyReportProbe(data, eventId, fields);
+    inFlightReportLoads.clear();
     latestReports = data;
   } catch (error) {
     // 已有更新的日报请求时，较早的失败不再生效；登录失效等其他情况照常抛出。
@@ -2280,6 +2677,9 @@ async function reports() {
     if (version === reportsRequestVersion) finishReportReload();
   }
   renderActiveReport();
+  if (latestReports[activeReportIndex]?.summary_only) {
+    await loadHistoricalReport(activeReportIndex);
+  }
   // 日报成功渲染后，之前的加载失败提示已不再成立。
   if ($("#status .status-text")?.textContent?.startsWith("日报加载失败")) status("");
   return true; // 本次结果已生效
@@ -2287,6 +2687,7 @@ async function reports() {
 
 function clearReports() {
   reportsRequestVersion += 1;
+  inFlightReportLoads.clear();
   finishReportReload();
   readerRequest?.abort();
   readerTopicRequest?.abort();
@@ -4022,9 +4423,208 @@ mailActionsToggle.addEventListener("click", () => {
   loadEmailActions().catch(error => status(error.message));
 });
 
+/* Independent Undercurrent Tab (群聊异动与暗流) */
+let undercurrentLoadVersion = 0;
+const undercurrentList = $("#undercurrent-list");
+const undercurrentCount = $("#undercurrent-count");
+const undercurrentDriftPill = $("#undercurrent-drift-pill");
+const undercurrentGuidanceForm = $("#undercurrent-guidance-form");
+const undercurrentGuidanceText = $("#undercurrent-guidance-text");
+const undercurrentGuidanceSave = $("#undercurrent-guidance-save");
+
+const UNDERCURRENT_LABELS = {
+  POLICY_INDUSTRY: ["政策/规则", "policy"],
+  LOCAL_BREAKING: ["本地突发", "breaking"],
+  RUMOR_INTEL: ["暗流/爆料", "rumor"],
+  GROUP_CONFLICT: ["群内冲突", "conflict"],
+};
+
+function updateUndercurrentBadge(count) {
+  const total = Number.isFinite(count) ? Math.max(0, count) : 0;
+  for (const badge of document.querySelectorAll("[data-undercurrent-badge]")) {
+    badge.textContent = total > 99 ? "99+" : String(total);
+    badge.hidden = total === 0;
+  }
+  for (const tab of document.querySelectorAll('[data-view="undercurrent"]')) {
+    tab.setAttribute("aria-label", total ? `群聊异动，${total} 条发现` : "群聊异动");
+  }
+}
+
+async function refreshUndercurrentBadge() {
+  const data = await api("/api/undercurrent?limit=1");
+  if (signedIn()) updateUndercurrentBadge(data.count || 0);
+}
+
+function renderUndercurrentCard(finding) {
+  const card = element("article", null, "event undercurrent-card");
+  const head = element("div", null, "event-header");
+  const metaRow = element("div", null, "event-meta");
+  const srcBadge = element("span", finding.source_label || sourceLabel(finding.source), "source-badge");
+  if (finding.source) srcBadge.dataset.source = finding.source;
+  metaRow.append(srcBadge);
+  if (finding.channel_name) metaRow.append(element("span", finding.channel_name, "event-channel"));
+
+  const [lblText, lblCls] = UNDERCURRENT_LABELS[finding.label] || [finding.label || "异动", "conflict"];
+  metaRow.append(element("span", lblText, `uc-label-badge ${lblCls}`));
+  if (finding.features?.probe_e?.length) {
+    metaRow.append(element("span", `跨群热传(${finding.features.probe_e.length})`, "uc-label-badge rumor"));
+  }
+  if (finding.features?.fermenting) {
+    metaRow.append(element("span", "持续发酵", "uc-label-badge policy"));
+  }
+  if (finding.created_at) {
+    const rel = formatFeedTime(finding.created_at);
+    if (rel) metaRow.append(element("span", rel, "event-time"));
+  }
+
+  const title = element("h3", finding.key_claim || finding.summary, "event-title");
+  head.append(metaRow, title);
+  card.append(head);
+  if (finding.summary && finding.summary !== finding.key_claim) {
+    card.append(element("p", finding.summary, "event-summary"));
+  }
+
+  const footer = element("div", null, "event-actions");
+  const curate = element("div", null, "event-curate");
+  const openBtn = createButton("原始群聊", "btn-tinted btn-small");
+  openBtn.addEventListener("click", () => {
+    openReader({
+      memory_id: finding.memory_id,
+      title: finding.key_claim,
+      source: finding.source,
+      source_label: finding.source_label,
+      channel_name: finding.channel_name,
+      timestamp: finding.created_at,
+      _isUndercurrent: true,
+    }, openBtn);
+  });
+
+  const noteBar = element("form", null, "feedback-note-bar");
+  noteBar.hidden = !(finding.note || "").trim();
+  const noteInput = element("input");
+  noteInput.type = "text";
+  noteInput.placeholder = "写下针对该条异动的偏好批注…";
+  noteInput.enterKeyHint = "done";
+  noteInput.setAttribute("aria-label", "异动批注");
+  noteInput.value = finding.note || "";
+  const noteSave = element("button", "保存", "primary");
+  noteSave.type = "submit";
+  noteBar.append(noteInput, noteSave);
+
+  const noteToggle = createButton(null, "note-toggle-btn");
+  noteToggle.append(icon("pencil"));
+  const syncNoteBtn = () => {
+    const hasNote = Boolean((finding.note || "").trim());
+    noteToggle.dataset.hasNote = String(hasNote);
+    noteToggle.setAttribute("aria-label", hasNote ? "已批注" : "批注");
+    noteToggle.title = hasNote ? "已批注" : "批注";
+  };
+  syncNoteBtn();
+  noteToggle.setAttribute("aria-expanded", String(!noteBar.hidden));
+  noteToggle.addEventListener("click", () => {
+    const opening = noteBar.hidden;
+    noteBar.hidden = !opening;
+    noteToggle.setAttribute("aria-expanded", String(opening));
+    if (opening) noteInput.focus();
+  });
+
+  const voteButtons = [];
+  const syncVotes = (disabled = false) => {
+    voteButtons.forEach((btn, idx) => {
+      btn.setAttribute("aria-pressed", String((idx === 0 ? 1 : -1) === finding.vote));
+      btn.disabled = disabled;
+    });
+    noteSave.disabled = disabled;
+    syncNoteBtn();
+  };
+
+  async function submitUcFeedback(voteVal) {
+    const submittedNote = noteInput.value;
+    syncVotes(true);
+    try {
+      const saved = await api(`/api/undercurrent/${encodeURIComponent(finding.memory_id)}/feedback`, "POST", {
+        vote: voteVal,
+        note: submittedNote,
+      });
+      finding.vote = saved.vote;
+      finding.note = saved.note || "";
+      if (signedIn()) {
+        notify((finding.note || "").trim()
+          ? "暗流反馈与批注已保存，将校准后续筛选"
+          : (voteVal === 1 ? "已标记多关注此类异动" : "已降低此类异动优先级"));
+      }
+    } catch (error) {
+      status(error.message);
+    } finally {
+      syncVotes(false);
+    }
+  }
+
+  for (const [vote, glyph, label] of [[1, "thumbs-up", "多关注"], [-1, "thumbs-down", "降低频率"]]) {
+    const button = createButton(null, "vote-btn");
+    button.append(icon(glyph));
+    button.setAttribute("aria-label", label);
+    button.title = label;
+    button.setAttribute("aria-pressed", String(vote === finding.vote));
+    button.addEventListener("click", () => submitUcFeedback(vote));
+    voteButtons.push(button);
+  }
+  noteBar.addEventListener("submit", e => {
+    e.preventDefault();
+    if (!noteInput.value.trim() && finding.vote !== 1 && finding.vote !== -1) {
+      status("请输入批注内容，或直接点赞 / 点踩。");
+      noteInput.focus();
+      return;
+    }
+    submitUcFeedback(finding.vote === -1 ? -1 : 1);
+  });
+
+  curate.append(...voteButtons, noteToggle);
+  footer.append(openBtn, curate);
+  card.append(footer, noteBar);
+  return card;
+}
+
+async function loadUndercurrent() {
+  const loadVersion = ++undercurrentLoadVersion;
+  if (!undercurrentList.childElementCount) {
+    undercurrentList.replaceChildren(element("p", "正在读取群聊异动…", "report-note"));
+  }
+  const data = await api("/api/undercurrent?limit=40");
+  if (loadVersion !== undercurrentLoadVersion || currentView !== "undercurrent") return;
+  const items = data.findings || [];
+  updateUndercurrentBadge(data.count || items.length);
+  undercurrentCount.textContent = `近期精选 ${numberFormat.format(items.length)} 条`;
+  undercurrentCount.className = `status-pill ${items.length ? "ok" : "neutral"}`;
+  undercurrentDriftPill.hidden = !data.drift_frozen;
+  if (document.activeElement !== undercurrentGuidanceText) {
+    undercurrentGuidanceText.value = data.guidance_text || "";
+  }
+  if (!items.length) {
+    const empty = element("div", null, "report-overview");
+    empty.append(element("p", "暂无已筛选的群聊异动与暗流条目，将在早晚报汇总时自动更新。", "report-note"));
+    undercurrentList.replaceChildren(empty);
+    return;
+  }
+  undercurrentList.replaceChildren(...items.map(renderUndercurrentCard));
+}
+
+undercurrentGuidanceForm?.addEventListener("submit", async e => {
+  e.preventDefault();
+  undercurrentGuidanceSave.disabled = true;
+  try {
+    await api("/api/undercurrent/guidance", "PUT", {text: undercurrentGuidanceText.value});
+    if (signedIn()) notify("暗流筛选规则已保存，将在下一轮生效");
+  } catch (error) {
+    status(error.message);
+  } finally {
+    undercurrentGuidanceSave.disabled = false;
+  }
+});
+
 /* Navigation, nav bar & scroll edge appearance */
 let currentView = "reports";
-const viewTitles = {"mail-actions": "事务邮件", memory: "记忆", sources: "采集与设置"};
+const viewTitles = {"mail-actions": "事务邮件", undercurrent: "群聊异动", memory: "记忆", sources: "采集与设置"};
 
 function updateNavTitle() {
   let title = viewTitles[currentView] || "日报";
@@ -4072,7 +4672,7 @@ async function show(view, {note} = {}) {
   for (const tab of document.querySelectorAll("[data-view]")) {
     tab.setAttribute("aria-pressed", String(tab.dataset.view === view));
   }
-  for (const panelId of ["reports", "mail-actions", "memory", "sources"]) {
+  for (const panelId of ["reports", "mail-actions", "undercurrent", "memory", "sources"]) {
     $("#" + panelId).hidden = panelId !== view;
   }
   $("#sidebar-reports").hidden = view !== "reports";
@@ -4080,7 +4680,7 @@ async function show(view, {note} = {}) {
   updateNavTitle();
   if (!sameView) window.scrollTo(0, 0);
   updateScrollState();
-  await {reports, "mail-actions": loadEmailActions, memory: () => memory(note), sources: loadSources}[view]();
+  await {reports, "mail-actions": loadEmailActions, undercurrent: loadUndercurrent, memory: () => memory(note), sources: loadSources}[view]();
   updateScrollState();
 }
 
@@ -4092,6 +4692,11 @@ function clearSessionViews() {
   mailActionsCount.textContent = "";
   mailActionsToggle.hidden = true;
   updateEmailActionsBadge(0);
+  undercurrentLoadVersion += 1;
+  undercurrentList.replaceChildren();
+  undercurrentCount.textContent = "";
+  undercurrentDriftPill.hidden = true;
+  updateUndercurrentBadge(0);
   resetTierReview();
 }
 
@@ -4127,6 +4732,7 @@ async function load() {
     status("");
     announceStoredDrafts();
     refreshEmailActionsBadge().catch(() => {});
+    refreshUndercurrentBadge().catch(() => {});
   } catch (error) {
     clearReports();
     stashEditorDraft();
@@ -4148,6 +4754,7 @@ async function load() {
       status(`日报加载失败：${error.message}`, {persist: true, actionLabel: "重试", onAction: retryReports});
     }
     refreshEmailActionsBadge().catch(() => {});
+    refreshUndercurrentBadge().catch(() => {});
   }
 }
 

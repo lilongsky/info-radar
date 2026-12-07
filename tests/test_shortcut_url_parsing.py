@@ -851,3 +851,51 @@ def test_vector_refresh_preserves_new_revision_during_embedding(settings, db, mo
     assert store.index_new_items(db) == 1
     assert store.index_new_items(db) == 0
     assert written == ["第一版", "更新的第二版"]
+
+
+def test_shortcut_render_skips_playwright_and_stays_retryable_when_gpu_lock_busy(settings, db, web, monkeypatch, tmp_path):
+    lock_path = tmp_path / "gpu.lock"
+    cfg = replace(settings, values={**settings.values, "HEAVY_GPU_LOCK_FILE": str(lock_path)})
+    url = "https://example.test/js-app"
+    web.add(url, body=b"<html><body><div id='app'></div></body></html>")
+    item_id = _submit(cfg, db, {"url": url})["ids"][0]
+
+    chrome = tmp_path / "Google Chrome"
+    chrome.write_text("", encoding="utf-8")
+    cfg = replace(cfg, values={
+        **cfg.values,
+        "SHORTCUT_RENDERER": "playwright",
+        "SHORTCUT_CHROME_PATH": str(chrome),
+    })
+    monkeypatch.setattr(shortcut_render, "sync_playwright", lambda: pytest.fail("Playwright must not launch while GPU locked"))
+
+    with lock_path.open("w") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rendered = shortcut_render.render_url(cfg, db, url, deadline=_deadline())
+        assert rendered is not None and rendered.status == "failed" and rendered.reason == "gpu_busy"
+
+        state = shortcut_url.enrich_shortcut_url(cfg, db, item_id)
+        assert state["reason"] == "gpu_busy" and state["status"] == "pending"
+        assert shortcut_url.needs_url_enrichment(_row(db, item_id))
+
+    partial_url = "https://example.test/partial-js"
+    web.add(partial_url, body=b"<html><head><title>Preview</title><meta property='og:description' content='Short summary text.'></head><body></body></html>")
+    partial_id = _submit(cfg, db, {"url": partial_url})["ids"][0]
+    with lock_path.open("w") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for _ in range(4):
+            partial_state = shortcut_url.enrich_shortcut_url(cfg, db, partial_id)
+            assert partial_state["status"] == "partial" and partial_state["reason"] == "gpu_busy"
+            assert partial_state["attempts"] == 0
+            assert shortcut_url.needs_url_enrichment(_row(db, partial_id))
+
+    short_parsed_url = "https://example.test/short-parsed"
+    web.add(short_parsed_url, body=b"<html><title>Short</title><article><p>Brief note text.</p></article></html>")
+    short_id = _submit(cfg, db, {"url": short_parsed_url})["ids"][0]
+    with lock_path.open("w") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        short_state = shortcut_url.enrich_shortcut_url(cfg, db, short_id)
+        assert short_state["status"] == "partial" and short_state["reason"] == "gpu_busy"
+        assert short_state["attempts"] == 0
+        assert shortcut_url.needs_url_enrichment(_row(db, short_id))
+

@@ -842,6 +842,7 @@ def dream_topics(settings: Settings, db: Database, notes: MarkdownStore, *, mome
     if eligible:
         result["status"] = "fallback"
     if eligible and settings.get("MAGPIE_API_KEY").strip():
+        consecutive_transport_failures = 0
         for cluster in eligible:
             try:
                 if analyzer is None:
@@ -849,9 +850,20 @@ def dream_topics(settings: Settings, db: Database, notes: MarkdownStore, *, mome
                 output = analyzer.structured_completion(_DREAM_SYSTEM, _dream_payload(cluster, evidence),
                                                         thinking=False, max_tokens=8192)
             except MAGPIE_ERRORS as error:
-                log.warning("Magpie topic Dreaming unavailable (%s)", type(error).__name__)
-                result["status"] = "fallback"
-                break
+                status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
+                status_detail = f" status={status}" if status is not None else ""
+                log.warning("Magpie topic Dreaming unavailable for %s (%s%s)",
+                            cluster.slug, type(error).__name__, status_detail)
+                if isinstance(error, (httpx.ConnectError, httpx.InvalidURL)) or status in (401, 403):
+                    break
+                if status == 413 or not isinstance(error, (httpx.HTTPError, OSError)):
+                    consecutive_transport_failures = 0
+                    continue
+                consecutive_transport_failures += 1
+                if consecutive_transport_failures >= 3:
+                    break
+                continue
+            consecutive_transport_failures = 0
             with (nullcontext() if dry_run else notes._write_lock()):
                 current = notes.get_entry(cluster.memory_id)
                 if (draft := _compiled_topic(db, notes, cluster, current, output, evidence)) is None:

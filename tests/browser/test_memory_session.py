@@ -70,7 +70,7 @@ def test_report_failure_after_login_keeps_a_recovery_entry(app, radar):
     app.open_constitution()
     app.append("+草稿")
     expire_via_refresh(app)
-    reports = app.hold("/api/reports/latest", "GET")
+    reports = app.hold("/api/reports/latest*", "GET")
     app.page.fill("#token", seed.TOKEN)
     app.page.press("#token", "Enter")
     reports.fail(0, status=503)
@@ -83,7 +83,7 @@ def test_report_failure_after_login_keeps_a_recovery_entry(app, radar):
 
 
 def test_report_failure_offers_retry_without_reload(app):
-    reports = app.hold("/api/reports/latest", "GET")
+    reports = app.hold("/api/reports/latest*", "GET")
     app.page.reload()
     app.page.fill("#token", seed.TOKEN) if app.page.locator("#token").is_visible() else None
     reports.fail(0, status=503)

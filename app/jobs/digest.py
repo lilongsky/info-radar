@@ -39,6 +39,7 @@ from ..pipeline.sanitize import (CHAT_GROUP_SOURCES, SHORTCUT_UNAVAILABLE, STAT_
                                  json_value, merge_ocr_text, normalize_hot_comments, shortcut_share_urls,
                                  source_display_label, strip_source_prefix, video_url)
 from ..pipeline.shortcut_url import enrich_shortcut_url, needs_url_enrichment
+from ..pipeline.undercurrent import run_undercurrent_pipeline
 from ..push.webpush import notify
 from ..schemas import CHANNEL_TIER_SOURCES, OFFLINE_SYNC_CHANNEL_ID, CollectedItem
 from ..search.probe import probe_digest_events
@@ -2487,6 +2488,19 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
     updated_ids, chat_note, email_note = _analyze_pending(
         settings, db, analyzer, reference, moment_utc, reanalyze_recent,
     )
+    undercurrent_summary: dict = {}
+    if not reanalyze_recent and settings.flag("UNDERCURRENT_ENABLED", True):
+        try:
+            undercurrent_summary = run_undercurrent_pipeline(
+                settings, db, analyzer, reference,
+                moment_utc=moment_utc,
+                vision_backfill=lambda rows, req_ids: backfill_pending_vision(
+                    settings, db, rows, required_media_ids=req_ids,
+                ),
+            )
+        except Exception as exc:
+            log.warning("Digest undercurrent pass deferred (%s)", type(exc).__name__)
+            undercurrent_summary = {"error": type(exc).__name__}
 
     cutoff = (moment_utc - timedelta(hours=15)).isoformat(timespec="seconds")
     until, updated_json = now(), json.dumps(updated_ids)
@@ -2606,6 +2620,11 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
         conn.execute("DELETE FROM report_events WHERE report_id=?", (report_id,))
         conn.executemany("INSERT INTO report_events VALUES (?,?,?)",
                          ((report_id, event["memory_id"], stamp) for event in reports))
+    if undercurrent_selected := undercurrent_summary.get("selected_ids"):
+        try:
+            db.record_undercurrent_deliveries(report_id, undercurrent_selected)
+        except Exception as exc:
+            log.warning("Undercurrent deliveries commit deferred (%s)", type(exc).__name__)
     atomic_text(settings.data / "reports" / f"{date}_{edition}.md",
                 _report_markdown(date, headline, overview, grouped_events))
     with db.connect() as conn:
@@ -2684,6 +2703,19 @@ def _digest(settings: Settings, db: Database, moment: datetime, edition: str,
     result = {"report_id": report_id, "events": len(reports)}
     if new_email_actions:
         result["email_actions"] = new_email_actions
+    if undercurrent_summary:
+        if "error" in undercurrent_summary:
+            result["undercurrent"] = {"error": undercurrent_summary["error"]}
+        else:
+            result["undercurrent"] = {
+                "scanned": int(undercurrent_summary.get("scanned", 0)),
+                "prefiltered": int(undercurrent_summary.get("prefiltered", 0)),
+                "blacklisted": int(undercurrent_summary.get("blacklisted", 0)),
+                "findings": int(undercurrent_summary.get("findings", 0)),
+                "selected": len(undercurrent_summary.get("selected_ids") or ()),
+                "budget_skipped": int(undercurrent_summary.get("budget_skipped", 0)),
+                "failed": int(undercurrent_summary.get("failed", 0)),
+            }
     return result
 
 

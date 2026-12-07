@@ -27,7 +27,7 @@ from .shortcut_ingest import infer_shared_app
 
 log = logging.getLogger(__name__)
 _MAX_ATTEMPTS = 3
-_RETRYABLE = {"timeout", "network_error", "dns_error", "upstream_error", "rate_limited", "detail_unavailable"}
+_RETRYABLE = {"timeout", "network_error", "dns_error", "upstream_error", "rate_limited", "detail_unavailable", "gpu_busy"}
 _XHS_PATH = re.compile(r"/(?:discovery/item|explore|user/profile/[a-zA-Z0-9_-]+)/([a-fA-F0-9]{24})/?\Z")
 _BILI_PATH = re.compile(r"/video/(BV[0-9A-Za-z]{10}|av[0-9]{1,18})/?\Z")
 _TWEET_PATH = re.compile(r"/(?:[A-Za-z0-9_]+/status|i/web/status)/([0-9]{1,22})(?:/(?:photo|video)/\d+)?/?\Z")
@@ -479,6 +479,8 @@ def resolve_url(settings: Settings, db: Database, url: str, *, deadline: float,
         result = _failed(canonical, "html", "invalid_content")
     if not enough_text(result) and time.monotonic() < deadline:
         rendered = shortcut_render.render_url(settings, db, result.url or canonical, deadline=deadline, allow_vision=allow_vision)
+        if rendered and rendered.reason == "gpu_busy" and result.status in {"partial", "parsed"}:
+            return replace(result, status="partial", reason="gpu_busy")
         if rendered and (rendered.status == "parsed" and (result.status != "parsed" or len(rendered.body) > len(result.body))
                          or result.status == "failed"):
             return replace(rendered, title=rendered.title or result.title, author=rendered.author or result.author,
@@ -554,8 +556,8 @@ def enrich_shortcut_url(settings: Settings, db: Database, item_id: str, *, deadl
         previous = json_value(extra.get("url_parse"), {})
         original_url = _text(extra.get("original_url")) or row["url"]
         result = resolve_url(settings, db, original_url, deadline=deadline, allow_vision=allow_vision)
-        attempts = previous.get("attempts", 0)
-        attempts = attempts + 1 if type(attempts) is int else 1
+        prev_attempts = previous.get("attempts", 0) if type(previous.get("attempts")) is int else 0
+        attempts = prev_attempts if result.reason == "gpu_busy" else prev_attempts + 1
         status, canonical, title = result.status, result.url, result.title
         if status == "failed" and previous.get("status") == "partial":
             status, canonical, title = "partial", row["url"], _text(previous.get("title"))

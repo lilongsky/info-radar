@@ -16,15 +16,16 @@
   - **内容清洗与脱敏（`sanitize.py`）**：过滤播放器噪声，发送给模型前自动脱敏手机号、邮箱与号码串。
   - **OCR 与多模态读图（`ocr.py`、`image_reader.py`）**：支持 macOS Apple Vision 本地识别与远端视觉模型兜底，带哈希与感知哈希缓存。
   - **群聊 Map-Reduce 提炼与跨源事件合并（`chat_distill.py`、`consolidate.py`）**：对高噪信息流做分箱提纯、去重与跨源交叉印证。
+  - **群聊异动与暗流引擎（`undercurrent.py`）**：默认启用（`UNDERCURRENT_ENABLED=true`），独立于个人兴趣宪法，通过已配置的 Magpie 网关扫描近 48 小时活跃群聊（`qq_group` / `wechat_group` / `tg_group`）正文与关联 OCR，捕捉突发预警、平台规则变更、未公开传闻与群内冲突，并在 PWA「群聊异动」视图提供赞/踩/批注校准与自定义筛选规则闭环。
   - **Magpie 统一网关分析与溯源校验（`analyze.py`、`grounding.py`）**：严格基于原文证据生成结构化标题、摘要、要点与评分。
 - **长期记忆与反馈闭环（`app/memory/`）**
-  - 支持「个人兴趣宪法」编辑、👍/👎 与批注反馈、每周自动反思（`reflect.py`），以及 Markdown + SQLite FTS5 + 可选 Qdrant 向量的混合召回。
+  - 支持「个人兴趣宪法」编辑、👍/👎 与批注反馈、每周自动反思（`reflect.py`）、专题 Wiki 容错编译（`topics.py`），以及 Markdown + SQLite FTS5 + 可选 Qdrant 向量的混合召回。
 - **PWA 前端与运维（`app/web/`、`app/push/`、`scripts/`）**
-  - 响应式早晚报阅读器（含图片灯箱与原文溯源展开）、长期记忆编辑、各通道健康度与 24h 水位监控、本地通道黑名单、VAPID Web Push 推送，以及 `scripts/backup_to_nas.sh` NAS 在线快照冷备。
+  - 响应式早晚报阅读器（含图片灯箱、群聊对话气泡式原文排版、历史期次 `?full_limit=1` 按需懒加载与 GZip / ETag 304 静态缓存）、长期记忆编辑、各通道健康度与 24h 水位监控、本地通道黑名单、VAPID Web Push 推送，以及 `scripts/backup_to_nas.sh` NAS 在线快照冷备。
   - **多源研判与专题 Wiki**。阅读器在「多源研判」「专题时间线」「原始素材」之间切换。日报标记信源分歧与多方视角，研判页展示交叉核验、观点对比和来源快照。时间线串联专题进展，可设为重点追踪，并在记忆页编辑 Wiki 的「手动备注」。
   - **主动深挖**。配套服务端使用 Brave 检索、Tavily 核验，并通过 SQLite FTS5 打捞本地最近 14 天的群聊与存量档案。阅读器展示核实与深挖徽章、补充证据和上次深挖时间，支持重新深挖。
 
-启用这些阅读器功能需要服务端提供增强的事件详情、`GET /api/topics/{id_or_slug}`、`PUT /api/topics/{id}/pin`、记忆手动备注写入和 `POST /api/events/{id}/probe`。
+启用这些阅读器功能需要服务端提供增强的事件详情、`GET /api/topics/{id_or_slug}`、`PUT /api/topics/{id}/pin`、记忆手动备注写入、`POST /api/events/{id}/probe` 与 `/api/undercurrent*` 暗流接口；架构权衡与已确认的校验边界见 [docs/audit-decisions.md](docs/audit-decisions.md)。
 
 ---
 
@@ -104,6 +105,7 @@ scripts/run_browser_tests.sh
 | `url` | 否 | 原文链接（仅接受 `http://` / `https://`） |
 | `images` | 否 | 图片列表（最多 12 张），每项为 `{"ref": "...", "is_sticker": false, "ocr_text": ""}`；`ref` 支持 `data:image/png;base64,...` 内联图片或 `IMAGE_URL_HOSTS` 白名单内的 URL |
 | `batch_meta` | 否 | 可选：`{"is_manual_highlight": false, "expected_interval_hours": 12}` |
+| `chat_meta` | 否 | 可选群聊同步元数据：`{"forward_hashes": [...], "forward_parse": "ok\|recovered\|regex\|failed", "uncached_image_md5s": [...]}`，用于跨群合并转发识别与溯源 |
 
 ### `curl` 批量投喂示例
 

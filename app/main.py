@@ -17,6 +17,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Req
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator
+from starlette.middleware.gzip import GZipMiddleware
 
 from . import media_cache
 from .config import Settings
@@ -88,6 +89,15 @@ class TopicPinInput(BaseModel):
 
 class EmailActionResolveInput(BaseModel):
     resolved: bool = True
+
+
+class UndercurrentFeedbackInput(BaseModel):
+    vote: Literal[-1, 1]
+    note: str = Field(default="", max_length=500)
+
+
+class UndercurrentGuidanceEdit(BaseModel):
+    text: str = Field(default="", max_length=2000)
 
 
 class ChannelBlacklistInput(BaseModel):
@@ -166,6 +176,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="信息雷达", version="0.1.0", lifespan=ready, docs_url=None,
                   redoc_url=None, openapi_url=None)
     tailnet_auth = settings.flag("PWA_TAILSCALE_AUTH")
+
+    app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=5)
 
     @app.middleware("http")
     async def response_headers(request: Request, call_next):
@@ -258,8 +270,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 background_tasks.add_task(_index_shortcut_vectors, settings, db)
         return result
 
-    def format_reports(rows: list[dict], actor: str) -> list[dict]:
-        reports = [{**row, "content": json_value(row["content"], {})} for row in rows]
+    def _format_report_stub(row: dict) -> dict:
+        raw_content = json_value(row["content"], {})
+        raw_events = [
+            event for event in json_value(raw_content.get("events"), [])
+            if isinstance(event, dict) and isinstance(event.get("memory_id"), str)
+        ]
+        llm_enabled = raw_content.get("llm_enabled")
+        headline = raw_content.get("headline")
+        return {
+            **row,
+            "summary_only": True,
+            "event_count": len(raw_events),
+            "content": {
+                "headline": headline if isinstance(headline, str) and headline.strip()
+                else ("早报" if row["edition"] == "am" else "晚报"),
+                "llm_enabled": llm_enabled if isinstance(llm_enabled, bool) else bool(settings.get("MAGPIE_API_KEY")),
+                "overview": {},
+                "events": [],
+            },
+        }
+
+    def format_reports(rows: list[dict], actor: str, *, full_limit: int | None = None) -> list[dict]:
+        full_rows = rows if full_limit is None else rows[:full_limit]
+        stub_rows = [] if full_limit is None else rows[full_limit:]
+        reports = [{**row, "content": json_value(row["content"], {})} for row in full_rows]
         ids = set()
         for report in reports:
             content = report["content"]
@@ -463,11 +498,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ),
                 "events": hydrated,
             }
-        return reports
+        return reports + [_format_report_stub(row) for row in stub_rows]
 
     @app.get("/api/reports/latest")
-    def latest(actor=Depends(user)):
-        return format_reports(db.rows("SELECT * FROM reports ORDER BY created_at DESC LIMIT 8"), actor)
+    def latest(full_limit: int | None = Query(default=None, ge=1, le=8), actor=Depends(user)):
+        return format_reports(
+            db.rows("SELECT * FROM reports ORDER BY created_at DESC LIMIT 8"),
+            actor,
+            full_limit=full_limit,
+        )
 
     @app.get("/api/reports/{report_id}")
     def report(report_id: str, actor=Depends(user)):
@@ -608,6 +647,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 (json.dumps(updated, ensure_ascii=False), event_id),
             )
         return {"ok": True, "event_id": event_id, "resolved": body.resolved}
+
+    @app.get("/api/undercurrent")
+    def undercurrent_list(limit: int = Query(default=40, ge=1, le=100), actor=Depends(user)):
+        all_findings = db.list_undercurrent_findings(actor, limit=100)
+        guidance_text = db.get_undercurrent_guidance()
+        drift_rows = db.rows("SELECT value FROM job_state WHERE name='undercurrent.drift_frozen'")
+        drift_frozen = bool(drift_rows and drift_rows[0]["value"] == "1")
+        return {
+            "findings": all_findings[:limit],
+            "count": len(all_findings),
+            "guidance_text": guidance_text,
+            "drift_frozen": drift_frozen,
+        }
+
+    @app.get("/api/undercurrent/guidance")
+    def read_undercurrent_guidance(_actor=Depends(user)):
+        return {"text": db.get_undercurrent_guidance()}
+
+    @app.put("/api/undercurrent/guidance")
+    def write_undercurrent_guidance(body: UndercurrentGuidanceEdit, _actor=Depends(user)):
+        saved = db.save_undercurrent_guidance(body.text)
+        return {"ok": True, "text": saved}
+
+    @app.get("/api/undercurrent/{finding_id}")
+    def undercurrent_detail(finding_id: str, actor=Depends(user)):
+        detail = db.get_undercurrent_finding_detail(finding_id, actor)
+        if detail is None:
+            raise HTTPException(404, "Undercurrent finding does not exist")
+        return detail
+
+    @app.post("/api/undercurrent/{finding_id}/feedback")
+    def undercurrent_feedback(finding_id: str, body: UndercurrentFeedbackInput, actor=Depends(user)):
+        saved = db.save_undercurrent_feedback(finding_id, actor, body.vote, body.note)
+        if saved is None:
+            raise HTTPException(404, "Undercurrent finding does not exist")
+        return {"ok": True, **saved}
 
     @app.get("/api/events")
     def events(actor=Depends(user)):
@@ -984,16 +1059,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def test_push(actor=Depends(user)):
         return {"delivered": notify(settings, db, "信息雷达", "这是一条测试通知。", actor)}
 
+    def _static_asset_response(request: Request, path: Path, *, no_cache: bool) -> Response:
+        st = path.stat()
+        etag = f'W/"{st.st_size:x}-{st.st_mtime_ns:x}"'
+        headers = {
+            "Cache-Control": "no-cache" if no_cache else "public, max-age=86400",
+            "ETag": etag,
+        }
+        if_none_match = request.headers.get("if-none-match", "")
+        if if_none_match:
+            etag_opaque = etag[2:] if etag.startswith("W/") else etag
+            for raw_tag in if_none_match.split(","):
+                candidate = raw_tag.strip()
+                if not candidate:
+                    continue
+                candidate_opaque = candidate[2:] if candidate.startswith("W/") else candidate
+                if candidate == "*" or candidate_opaque == etag_opaque:
+                    return Response(status_code=304, headers=headers)
+        return FileResponse(path, headers=headers)
+
     @app.get("/")
-    def index():
-        return FileResponse(WEB / "index.html", headers={"Cache-Control": "no-cache"})
+    def index(request: Request):
+        return _static_asset_response(request, WEB / "index.html", no_cache=True)
 
     @app.get("/{name}")
-    def asset(name: str):
+    def asset(name: str, request: Request):
         if name not in {"manifest.json", "sw.js", "app.js", "styles.css", "icon-192.png", "icon-512.png"}:
             raise HTTPException(404, "Resource does not exist")
-        headers = {"Cache-Control": "no-cache"} if name in {"manifest.json", "sw.js", "app.js", "styles.css"} else None
-        return FileResponse(WEB / name, headers=headers)
+        return _static_asset_response(
+            request,
+            WEB / name,
+            no_cache=name in {"manifest.json", "sw.js", "app.js", "styles.css"},
+        )
 
     return app
 

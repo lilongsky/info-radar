@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -1033,3 +1034,194 @@ def test_linking_continues_after_transient_batch_http_error(online, db, notes):
     meta = json.loads(_rows(db, linked_id)[0]["meta_json"])
     assert meta["story_link"]["topic_id"] == harbor.memory_id
     assert meta["story_link"]["delta"] == "海港局更新泊位安排。"
+
+
+def _seed_topics(db, notes, count: int) -> list[tuple[str, str]]:
+    seeded = []
+    for i in range(count):
+        slug = f"topic-{i}"
+        event_id = _event(db, f"dream-err-{i}", days_ago=i)
+        topic = notes.write(stable_id("topic", slug), "topics", f"议题 {i}", "", "旧正文", (event_id,), slug=slug)
+        seeded.append((slug, topic.memory_id))
+    return seeded
+
+
+def test_dream_continues_after_parse_and_transient_errors_and_resets_counter(online, db, notes, caplog):
+    seeded = _seed_topics(db, notes, 7)
+    req = httpx.Request("POST", "https://gateway.test/v1/chat/completions")
+    outcomes = [
+        None,
+        ValueError("Magpie did not finish the structured answer"),
+        httpx.ReadTimeout("timeout", request=req),
+        httpx.HTTPStatusError("bad gateway", request=req, response=httpx.Response(502, request=req)),
+        None,
+        httpx.ReadTimeout("timeout-2", request=req),
+        httpx.HTTPStatusError("unavailable", request=req, response=httpx.Response(503, request=req)),
+    ]
+    calls = []
+
+    def complete(_system, payload, *, thinking, max_tokens):
+        assert (thinking, max_tokens) == (False, 8192)
+        idx = len(calls)
+        calls.append(payload["slug"])
+        outcome = outcomes[idx]
+        if outcome is not None:
+            raise outcome
+        return {"body": WIKI, "source_ids": [event["event_id"] for event in payload["events"]]}
+
+    analyzer = Mock()
+    analyzer.structured_completion.side_effect = complete
+    with caplog.at_level(logging.WARNING):
+        result = dream_topics(online, db, notes, moment=MOMENT, analyzer=analyzer)
+
+    assert calls == [slug for slug, _ in seeded]
+    assert result["status"] == "dreamed"
+    assert [draft["slug"] for draft in result["topic_notes"]] == ["topic-0", "topic-4"]
+    assert notes.get(seeded[0][1]).text == WIKI
+    assert notes.get(seeded[1][1]).text == "旧正文"
+    assert notes.get(seeded[4][1]).text == WIKI
+    warnings = [record.getMessage() for record in caplog.records]
+    assert any("topic-1" in msg and "ValueError" in msg for msg in warnings)
+    assert any("topic-3" in msg and "HTTPStatusError status=502" in msg for msg in warnings)
+
+
+def test_dream_consecutive_parse_errors_do_not_trip_transport_breaker(online, db, notes):
+    seeded = _seed_topics(db, notes, 5)
+    calls = []
+
+    def complete(_system, payload, *, thinking, max_tokens):
+        idx = len(calls)
+        calls.append(payload["slug"])
+        if idx < 3:
+            raise ValueError("Magpie did not finish the structured answer")
+        if idx == 3:
+            raise json.JSONDecodeError("bad json", "{", 1)
+        return {"body": WIKI, "source_ids": [event["event_id"] for event in payload["events"]]}
+
+    analyzer = Mock()
+    analyzer.structured_completion.side_effect = complete
+    result = dream_topics(online, db, notes, moment=MOMENT, analyzer=analyzer)
+
+    assert calls == [slug for slug, _ in seeded]
+    assert result["status"] == "dreamed"
+    assert [draft["slug"] for draft in result["topic_notes"]] == ["topic-4"]
+
+
+@pytest.mark.parametrize("interleaved_error", [
+    lambda _req: ValueError("Magpie did not finish the structured answer"),
+    lambda req: httpx.HTTPStatusError("payload too large", request=req, response=httpx.Response(413, request=req)),
+])
+def test_dream_interleaved_parse_error_and_413_do_not_trip_transport_breaker(online, db, notes, interleaved_error):
+    seeded = _seed_topics(db, notes, 5)
+    req = httpx.Request("POST", "https://gateway.test/v1/chat/completions")
+    outcomes = [
+        httpx.ReadTimeout("timeout-1", request=req),
+        httpx.ReadTimeout("timeout-2", request=req),
+        interleaved_error(req),
+        httpx.ReadTimeout("timeout-3", request=req),
+        None,
+    ]
+    calls = []
+
+    def complete(_system, payload, *, thinking, max_tokens):
+        idx = len(calls)
+        calls.append(payload["slug"])
+        if outcomes[idx] is not None:
+            raise outcomes[idx]
+        return {"body": WIKI, "source_ids": [event["event_id"] for event in payload["events"]]}
+
+    analyzer = Mock()
+    analyzer.structured_completion.side_effect = complete
+    result = dream_topics(online, db, notes, moment=MOMENT, analyzer=analyzer)
+
+    assert calls == [slug for slug, _ in seeded]
+    assert result["status"] == "dreamed"
+    assert [draft["slug"] for draft in result["topic_notes"]] == ["topic-4"]
+
+
+def test_dream_413_payload_too_large_is_per_topic_and_does_not_trip_breaker(online, db, notes):
+    seeded = _seed_topics(db, notes, 4)
+    req = httpx.Request("POST", "https://gateway.test/v1/chat/completions")
+    calls = []
+
+    def complete(_system, payload, *, thinking, max_tokens):
+        idx = len(calls)
+        calls.append(payload["slug"])
+        if idx < 3:
+            raise httpx.HTTPStatusError("payload too large", request=req, response=httpx.Response(413, request=req))
+        return {"body": WIKI, "source_ids": [event["event_id"] for event in payload["events"]]}
+
+    analyzer = Mock()
+    analyzer.structured_completion.side_effect = complete
+    result = dream_topics(online, db, notes, moment=MOMENT, analyzer=analyzer)
+
+    assert calls == [slug for slug, _ in seeded]
+    assert result["status"] == "dreamed"
+    assert [draft["slug"] for draft in result["topic_notes"]] == ["topic-3"]
+
+
+def test_dream_breaks_after_three_consecutive_transport_errors_keeping_dreamed_status(online, db, notes):
+    seeded = _seed_topics(db, notes, 5)
+    req = httpx.Request("POST", "https://gateway.test/v1/chat/completions")
+    outcomes = [
+        None,
+        httpx.ReadTimeout("timeout", request=req),
+        httpx.HTTPStatusError("bad gateway", request=req, response=httpx.Response(502, request=req)),
+        OSError("connection reset"),
+        None,
+    ]
+    calls = []
+
+    def complete(_system, payload, *, thinking, max_tokens):
+        idx = len(calls)
+        calls.append(payload["slug"])
+        if outcomes[idx] is not None:
+            raise outcomes[idx]
+        return {"body": WIKI, "source_ids": [event["event_id"] for event in payload["events"]]}
+
+    analyzer = Mock()
+    analyzer.structured_completion.side_effect = complete
+    result = dream_topics(online, db, notes, moment=MOMENT, analyzer=analyzer)
+
+    assert calls == [slug for slug, _ in seeded[:4]]
+    assert result["status"] == "dreamed"
+    assert [draft["slug"] for draft in result["topic_notes"]] == ["topic-0"]
+
+
+@pytest.mark.parametrize("error_factory", [
+    lambda req: httpx.ConnectError("offline", request=req),
+    lambda _req: httpx.InvalidURL("bad url"),
+    lambda req: httpx.HTTPStatusError("unauthorized", request=req, response=httpx.Response(401, request=req)),
+    lambda req: httpx.HTTPStatusError("forbidden", request=req, response=httpx.Response(403, request=req)),
+])
+@pytest.mark.parametrize("fail_on_second", [False, True])
+def test_dream_fatal_errors_break_immediately_and_preserve_prior_success(online, db, notes, error_factory, fail_on_second):
+    _seed_topics(db, notes, 3)
+    archived = notes.write(
+        stable_id("topic", "stale-fatal"), "topics", "已过期", "", "旧正文",
+        (_event(db, "stale-fatal-ev", 30),), slug="stale-fatal",
+        extra_meta={"last_event_at": _stamp(MOMENT - timedelta(days=30))},
+    )
+    req = httpx.Request("POST", "https://gateway.test/v1/chat/completions")
+    calls = []
+
+    def complete(_system, payload, *, thinking, max_tokens):
+        idx = len(calls)
+        calls.append(payload["slug"])
+        if (idx == 1) if fail_on_second else (idx == 0):
+            raise error_factory(req)
+        return {"body": WIKI, "source_ids": [event["event_id"] for event in payload["events"]]}
+
+    analyzer = Mock()
+    analyzer.structured_completion.side_effect = complete
+    result = dream_topics(online, db, notes, moment=MOMENT, analyzer=analyzer)
+
+    assert result["archived_topic_ids"] == [archived.memory_id]
+    if fail_on_second:
+        assert calls == ["topic-0", "topic-1"]
+        assert result["status"] == "dreamed"
+        assert [draft["slug"] for draft in result["topic_notes"]] == ["topic-0"]
+    else:
+        assert calls == ["topic-0"]
+        assert result["status"] == "fallback"
+        assert result["topic_notes"] == []
