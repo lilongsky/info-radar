@@ -1,0 +1,212 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080" role="img" aria-labelledby="title desc" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">
+<title id="title">Info Radar（信息雷达）系统架构</title><desc id="desc">四层本地优先信息架构。数据先在本地清洗和脱敏，再按需经 Magpie 调用模型。邮件并列分类，订阅提纯与暗流独立研判。SQLite 供 Dreaming 读取事件和反馈，Dreaming 写回 Markdown。三条反馈线从 PWA 反馈模块分别指向 Dreaming、暗流引擎及采集治理。</desc>
+<defs><marker id="main" viewBox="0 0 10 10" markerWidth="8" markerHeight="8" refX="9" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10 Z" fill="#52708F"/></marker><marker id="call" viewBox="0 0 10 10" markerWidth="8" markerHeight="8" refX="9" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10 Z" fill="#8251C2"/></marker><marker id="mem" viewBox="0 0 10 10" markerWidth="8" markerHeight="8" refX="9" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10 Z" fill="#07856E"/></marker><marker id="green" viewBox="0 0 10 10" markerWidth="8" markerHeight="8" refX="9" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10 Z" fill="#16845D"/></marker><marker id="blue" viewBox="0 0 10 10" markerWidth="8" markerHeight="8" refX="9" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10 Z" fill="#216FCF"/></marker><marker id="purple" viewBox="0 0 10 10" markerWidth="8" markerHeight="8" refX="9" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10 Z" fill="#8046C5"/></marker><marker id="amber" viewBox="0 0 10 10" markerWidth="8" markerHeight="8" refX="9" refY="5" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10 Z" fill="#C96A1B"/></marker></defs>
+<rect x="0" y="0" width="1920" height="1080" rx="0" fill="#F8FAFD" stroke="none" stroke-width="1.3"/>
+<circle cx="66" cy="57" r="37" fill="#E6F0FF" stroke="none" stroke-width="1"/>
+<circle cx="66" cy="57" r="27" fill="none" stroke="#2166C2" stroke-width="2.5"/>
+<circle cx="66" cy="57" r="19" fill="none" stroke="#2166C2" stroke-width="2.5"/>
+<circle cx="66" cy="57" r="11" fill="none" stroke="#2166C2" stroke-width="2.5"/>
+<path d="M66 57 L91 32" fill="none" stroke="#07856E" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="66" cy="57" r="4" fill="#07856E" stroke="none" stroke-width="1"/>
+<text x="120" y="60" font-size="42" font-weight="700" fill="#172B47" text-anchor="start">Info Radar（信息雷达）系统架构</text>
+<text x="121" y="96" font-size="22" font-weight="400" fill="#47617D" text-anchor="start">本地优先的个人 AI 信息聚合 · 长期记忆 · 早晚报 · PWA 阅读器</text>
+<rect x="1290" y="26" width="310" height="36" rx="7" fill="#E7F1FF" stroke="none" stroke-width="1.3"/>
+<text x="1445.0" y="50.46" font-size="19" font-weight="700" fill="#1A589F" text-anchor="middle">个人主机 · FastAPI 单进程</text>
+<rect x="1611" y="26" width="267" height="36" rx="7" fill="#E3F5EF" stroke="none" stroke-width="1.3"/>
+<text x="1744.5" y="50.12" font-size="18" font-weight="700" fill="#087665" text-anchor="middle">LOCAL-FIRST</text>
+<text x="1878" y="94" font-size="21" font-weight="700" fill="#47617D" text-anchor="end">只读采集 · 隐私前置 · 证据溯源 · 反馈演化</text>
+<rect x="32" y="122" width="1668" height="157" rx="14" fill="#EFF5FD" stroke="#C0D4EE" stroke-width="1.3"/>
+<rect x="43" y="132" width="207" height="137" rx="11" fill="#245A9E" stroke="none" stroke-width="1.3"/>
+<rect x="58" y="142" width="43" height="26" rx="7" fill="#FFFFFF" stroke="none" stroke-width="1.3"/>
+<text x="79.5" y="161" font-size="17" font-weight="700" fill="#245A9E" text-anchor="middle">01</text>
+<text x="146.5" y="193.0" font-size="23" font-weight="700" fill="white" text-anchor="middle">多源开放协议</text>
+<text x="146.5" y="220.0" font-size="23" font-weight="700" fill="white" text-anchor="middle">只读采集</text>
+<text x="146.5" y="250.5" font-size="15" font-weight="400" fill="#E3F0FF" text-anchor="middle">Ingestion</text>
+<rect x="266" y="133" width="454" height="85" rx="9" fill="#FFFFFF" stroke="#C4D8EF" stroke-width="1.3"/>
+<text x="281" y="160" font-size="22" font-weight="700" fill="#2166C2" text-anchor="start">A. RSS / Atom 订阅</text>
+<text x="281" y="184" font-size="18" font-weight="400" fill="#47617D" text-anchor="start">标准订阅源拉取</text>
+<text x="281" y="205" font-size="18" font-weight="400" fill="#47617D" text-anchor="start">可选 RSSHub 容器</text>
+<rect x="742" y="133" width="454" height="85" rx="9" fill="#FFFFFF" stroke="#C4D8EF" stroke-width="1.3"/>
+<text x="757" y="160" font-size="22" font-weight="700" fill="#2166C2" text-anchor="start">B. 只读邮件同步</text>
+<text x="757" y="184" font-size="18" font-weight="400" fill="#47617D" text-anchor="start">IMAP EXAMINE · Apple Mail 只读解析</text>
+<text x="757" y="205" font-size="18" font-weight="400" fill="#47617D" text-anchor="start">不改变邮件未读状态</text>
+<rect x="1218" y="133" width="470" height="85" rx="9" fill="#FFFFFF" stroke="#C4D8EF" stroke-width="1.3"/>
+<text x="1233" y="160" font-size="22" font-weight="700" fill="#2166C2" text-anchor="start">C. 本地与跨设备投喂</text>
+<text x="1233" y="184" font-size="18" font-weight="400" fill="#47617D" text-anchor="start">Dropzone .jsonl 队列 + 同步心跳</text>
+<text x="1233" y="205" font-size="16.5" font-weight="400" fill="#47617D" text-anchor="start">iOS 快捷指令（正文抽取）· POST /api/ingest</text>
+<path d="M493 218 V234" fill="none" stroke="#52708F" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#main)"/>
+<path d="M969 218 V234" fill="none" stroke="#52708F" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#main)"/>
+<path d="M1453 218 V234" fill="none" stroke="#52708F" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#main)"/>
+<rect x="266" y="235" width="1422" height="32" rx="7" fill="#DCEBFE" stroke="#C0D4EE" stroke-width="1.3"/>
+<text x="977" y="258" font-size="20" font-weight="700" fill="#224D83" text-anchor="middle">统一接入与治理    ·    幂等去重    ·    黑名单拦截</text>
+<rect x="32" y="294" width="1668" height="306" rx="14" fill="#F4F1FC" stroke="#D4C9EC" stroke-width="1.3"/>
+<rect x="43" y="304" width="207" height="286" rx="11" fill="#5743A5" stroke="none" stroke-width="1.3"/>
+<rect x="58" y="314" width="43" height="26" rx="7" fill="#FFFFFF" stroke="none" stroke-width="1.3"/>
+<text x="79.5" y="333" font-size="17" font-weight="700" fill="#5743A5" text-anchor="middle">02</text>
+<text x="146.5" y="428.5" font-size="23" font-weight="700" fill="white" text-anchor="middle">智能处理与</text>
+<text x="146.5" y="455.5" font-size="23" font-weight="700" fill="white" text-anchor="middle">研判流水线</text>
+<text x="146.5" y="486.0" font-size="15" font-weight="400" fill="#E3F0FF" text-anchor="middle">AI Pipeline</text>
+<rect x="266" y="306" width="1422" height="43" rx="9" fill="#FFFFFF" stroke="#CFC2EC" stroke-width="1.3"/>
+<text x="283" y="334" font-size="22" font-weight="700" fill="#5944A5" text-anchor="start">本地预处理</text>
+<text x="467" y="334" font-size="21" font-weight="400" fill="#172B47" text-anchor="start">噪声清洗   ·   图片文字提取（Apple Vision 本地 OCR）   ·   PII 隐私脱敏</text>
+<path d="M977 267 V305" fill="none" stroke="#52708F" stroke-width="3.1" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#main)"/>
+<rect x="1127" y="357" width="561" height="36" rx="8" fill="#EEE8FB" stroke="#CCBCEB" stroke-width="1.3"/>
+<text x="1407.5" y="381" font-size="18" font-weight="700" fill="#6042AA" text-anchor="middle">Magpie · OpenAI 兼容网关（LLM / 远端视觉按需兜底）</text>
+<path d="M977 349 V397" fill="none" stroke="#52708F" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M977 375 H1126" fill="none" stroke="#8251C2" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#call)" stroke-dasharray="7 6"/>
+<text x="1050" y="367" font-size="15" font-weight="700" fill="#7048B0" text-anchor="middle">按需调用</text>
+<path d="M493 397 H1447" fill="none" stroke="#52708F" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M493 397 V408" fill="none" stroke="#52708F" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#main)"/>
+<path d="M963 397 V408" fill="none" stroke="#52708F" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#main)"/>
+<path d="M1447 397 V408" fill="none" stroke="#52708F" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#main)"/>
+<rect x="266" y="409" width="454" height="93" rx="9" fill="#FFFFFF" stroke="#D4C9EC" stroke-width="1.3"/>
+<circle cx="285" cy="428" r="13" fill="#6650B4" stroke="none" stroke-width="1"/>
+<text x="285" y="433" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">1</text>
+<text x="307" y="436" font-size="22" font-weight="700" fill="#172B47" text-anchor="start">邮件两阶段分流</text>
+<rect x="280" y="445" width="134" height="27" rx="7" fill="#E4F5ED" stroke="none" stroke-width="1.3"/>
+<text x="347.0" y="464.28" font-size="17" font-weight="700" fill="#126B4A" text-anchor="middle">A 事务行动</text>
+<rect x="421" y="445" width="134" height="27" rx="7" fill="#E7F0FE" stroke="none" stroke-width="1.3"/>
+<text x="488.0" y="464.28" font-size="17" font-weight="700" fill="#1C60AC" text-anchor="middle">B 订阅资讯</text>
+<rect x="562" y="445" width="144" height="27" rx="7" fill="#FBECEF" stroke="none" stroke-width="1.3"/>
+<text x="634.0" y="464.28" font-size="17" font-weight="700" fill="#A7444B" text-anchor="middle">C 噪音营销</text>
+<text x="281" y="492" font-size="17" font-weight="400" fill="#47617D" text-anchor="start">LLM 初筛 · C 类复核防漏 · A 类独立待办</text>
+<rect x="736" y="409" width="454" height="93" rx="9" fill="#FFFFFF" stroke="#D4C9EC" stroke-width="1.3"/>
+<circle cx="755" cy="428" r="13" fill="#6650B4" stroke="none" stroke-width="1"/>
+<text x="755" y="433" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">2</text>
+<text x="777" y="436" font-size="22" font-weight="700" fill="#172B47" text-anchor="start">订阅 / 高噪群聊提纯</text>
+<text x="751" y="462" font-size="18" font-weight="400" fill="#47617D" text-anchor="start">按来源启用 · 按字符容量动态分箱</text>
+<text x="751" y="486" font-size="18" font-weight="400" fill="#47617D" text-anchor="start">Map-Reduce 提炼 · 来源分级 · 跨源去重</text>
+<rect x="1206" y="409" width="482" height="93" rx="9" fill="#FFFBF3" stroke="#E6A962" stroke-width="1.6"/>
+<circle cx="1225" cy="428" r="13" fill="#C96A1B" stroke="none" stroke-width="1"/>
+<text x="1225" y="433" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">3</text>
+<text x="1247" y="436" font-size="21" font-weight="700" fill="#8C3F0E" text-anchor="start">暗流异动引擎（Undercurrent）</text>
+<text x="1221" y="462" font-size="18" font-weight="400" fill="#47617D" text-anchor="start">分析近 48 小时活跃消息及图片提取的文本</text>
+<text x="1221" y="486" font-size="18" font-weight="400" fill="#47617D" text-anchor="start">独立于个人兴趣偏好 · 识别异常信号</text>
+<path d="M347 502 V526" fill="none" stroke="#52708F" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#main)"/>
+<path d="M488 502 V514 H575 V526" fill="none" stroke="#52708F" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#main)"/>
+<path d="M963 502 V526" fill="none" stroke="#52708F" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#main)"/>
+<path d="M1447 502 V526" fill="none" stroke="#C96A1B" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#amber)"/>
+<rect x="266" y="527" width="220" height="52" rx="8" fill="#E8F6EF" stroke="#ABD5C2" stroke-width="1.3"/>
+<text x="376" y="549" font-size="20" font-weight="700" fill="#166D50" text-anchor="middle">事务待办</text>
+<text x="376" y="570" font-size="16" font-weight="400" fill="#316B57" text-anchor="middle">A 类独立输出</text>
+<rect x="502" y="527" width="688" height="52" rx="8" fill="#ECE8FA" stroke="#CFC2EC" stroke-width="1.3"/>
+<text x="846" y="548" font-size="19" font-weight="700" fill="#5944A5" text-anchor="middle">兴趣宪法筛选 · 跨源事件归并 · 共识 / 分歧 · 原文证据校验</text>
+<text x="846" y="570" font-size="17" font-weight="400" fill="#47617D" text-anchor="middle">重点事件主动补查：Brave / Tavily + 本地 14 天全文检索</text>
+<rect x="1206" y="527" width="482" height="52" rx="8" fill="#FFF4E3" stroke="#E6A962" stroke-width="1.5"/>
+<text x="1447" y="549" font-size="20" font-weight="700" fill="#9A4B0F" text-anchor="middle">异常信号发现</text>
+<text x="1447" y="570" font-size="17" font-weight="400" fill="#7C5332" text-anchor="middle">突发预警 · 规则变更 · 反常信号</text>
+<path d="M376 579 V590" fill="none" stroke="#52708F" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M846 579 V590" fill="none" stroke="#52708F" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1447 579 V590" fill="none" stroke="#52708F" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M376 590 H1447" fill="none" stroke="#52708F" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M478 590 V600" fill="none" stroke="#52708F" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="32" y="615" width="1668" height="195" rx="14" fill="#EAF7F6" stroke="#ADD8D6" stroke-width="1.3"/>
+<rect x="43" y="625" width="207" height="175" rx="11" fill="#087D83" stroke="none" stroke-width="1.3"/>
+<rect x="58" y="635" width="43" height="26" rx="7" fill="#FFFFFF" stroke="none" stroke-width="1.3"/>
+<text x="79.5" y="654" font-size="17" font-weight="700" fill="#087D83" text-anchor="middle">03</text>
+<text x="146.5" y="694.0" font-size="23" font-weight="700" fill="white" text-anchor="middle">本地信息库与</text>
+<text x="146.5" y="721.0" font-size="23" font-weight="700" fill="white" text-anchor="middle">长期记忆</text>
+<text x="146.5" y="751.5" font-size="15" font-weight="400" fill="#E3F0FF" text-anchor="middle">Repository &amp;</text>
+<text x="146.5" y="771.5" font-size="15" font-weight="400" fill="#E3F0FF" text-anchor="middle">Memory</text>
+<path d="M478 600 V639" fill="none" stroke="#52708F" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#main)"/>
+<rect x="266" y="640" width="424" height="88" rx="9" fill="#FFFFFF" stroke="#B8DCD8" stroke-width="1.3"/>
+<text x="281" y="667" font-size="22" font-weight="700" fill="#087D83" text-anchor="start">SQLite + FTS5 信息库</text>
+<text x="281" y="691" font-size="17" font-weight="400" fill="#47617D" text-anchor="start">原始素材 · 结构化事件 · 早晚报 · 事务邮件</text>
+<text x="281" y="712" font-size="17" font-weight="400" fill="#47617D" text-anchor="start">暗流发现 · 用户反馈 · 采集水位</text>
+<rect x="768" y="640" width="422" height="88" rx="9" fill="#FFFFFF" stroke="#B8DCD8" stroke-width="1.3"/>
+<text x="783" y="667" font-size="21" font-weight="700" fill="#087D83" text-anchor="start">Markdown 知识库 + 专题 Wiki</text>
+<text x="783" y="691" font-size="18" font-weight="400" fill="#47617D" text-anchor="start">个人兴趣宪法 · 专题时间线</text>
+<text x="783" y="712" font-size="18" font-weight="400" fill="#47617D" text-anchor="start">持续演进 · 手动备注</text>
+<rect x="1268" y="640" width="420" height="88" rx="9" fill="#FFFFFF" stroke="#B8DCD8" stroke-width="1.3"/>
+<text x="1283" y="667" font-size="22" font-weight="700" fill="#087D83" text-anchor="start">夜间 Dreaming 自动编译</text>
+<text x="1283" y="691" font-size="18" font-weight="400" fill="#47617D" text-anchor="start">结合近期事件与用户反馈</text>
+<text x="1283" y="712" font-size="18" font-weight="400" fill="#47617D" text-anchor="start">演化兴趣宪法 · 编译专题 Wiki</text>
+<path d="M691 690 H767" fill="none" stroke="#07856E" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-start="url(#mem)" marker-end="url(#mem)"/>
+<text x="729" y="681" font-size="15" font-weight="700" fill="#07856E" text-anchor="middle">索引同步</text>
+<path d="M1268 690 H1191" fill="none" stroke="#07856E" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#mem)"/>
+<text x="1229" y="681" font-size="16" font-weight="700" fill="#07856E" text-anchor="middle">写回</text>
+<path d="M612 728 V752 H1478 V729" fill="none" stroke="#07856E" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#mem)"/>
+<rect x="908" y="740" width="276" height="23" rx="4" fill="#EAF7F6" stroke="none" stroke-width="1.3"/>
+<text x="1046" y="757" font-size="17" font-weight="700" fill="#07856E" text-anchor="middle">读取近期事件与用户反馈</text>
+<rect x="740" y="770" width="948" height="30" rx="7" fill="#FFFFFF" stroke="#89C9C4" stroke-width="1.4" stroke-dasharray="6 4"/>
+<text x="1214" y="791" font-size="18" font-weight="700" fill="#146D72" text-anchor="middle">可选检索增强：Qdrant 向量库 + 本地 Ollama（bge-m3） · 全文 + 语义三路混合召回</text>
+<rect x="32" y="825" width="1668" height="193" rx="14" fill="#EFF5FD" stroke="#C0D4EE" stroke-width="1.3"/>
+<rect x="43" y="835" width="207" height="173" rx="11" fill="#245A9E" stroke="none" stroke-width="1.3"/>
+<rect x="58" y="845" width="43" height="26" rx="7" fill="#FFFFFF" stroke="none" stroke-width="1.3"/>
+<text x="79.5" y="864" font-size="17" font-weight="700" fill="#245A9E" text-anchor="middle">04</text>
+<text x="146.5" y="896.0" font-size="23" font-weight="700" fill="white" text-anchor="middle">PWA 阅读器、</text>
+<text x="146.5" y="923.0" font-size="23" font-weight="700" fill="white" text-anchor="middle">闭环反馈与</text>
+<text x="146.5" y="950.0" font-size="23" font-weight="700" fill="white" text-anchor="middle">自动化运维</text>
+<text x="146.5" y="980.5" font-size="15" font-weight="400" fill="#E3F0FF" text-anchor="middle">Delivery &amp; Ops</text>
+<path d="M430 728 V837" fill="none" stroke="#52708F" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#main)"/>
+<rect x="445" y="776" width="244" height="25" rx="5" fill="#EAF7F6" stroke="none" stroke-width="1.3"/>
+<text x="454" y="795" font-size="17" font-weight="700" fill="#52708F" text-anchor="start">本地数据 / 内容交付</text>
+<rect x="266" y="838" width="548" height="167" rx="9" fill="#FFFFFF" stroke="#C4D8EF" stroke-width="1.3"/>
+<text x="282" y="865" font-size="22" font-weight="700" fill="#2166C2" text-anchor="start">A. 零构建响应式 PWA（5 大视图）</text>
+<rect x="282" y="875" width="516" height="28" rx="7" fill="#E9F2FE" stroke="none" stroke-width="1.3"/>
+<text x="540.0" y="894.78" font-size="17" font-weight="700" fill="#215A9C" text-anchor="middle">日报：多源研判 / 专题时间线 / 原始素材</text>
+<rect x="282" y="910" width="252" height="28" rx="7" fill="#E9F2FE" stroke="none" stroke-width="1.3"/>
+<text x="408.0" y="930.12" font-size="18" font-weight="700" fill="#215A9C" text-anchor="middle">事务邮件</text>
+<rect x="546" y="910" width="252" height="28" rx="7" fill="#E9F2FE" stroke="none" stroke-width="1.3"/>
+<text x="672.0" y="930.12" font-size="18" font-weight="700" fill="#215A9C" text-anchor="middle">群聊异动</text>
+<rect x="282" y="945" width="252" height="28" rx="7" fill="#E9F2FE" stroke="none" stroke-width="1.3"/>
+<text x="408.0" y="965.12" font-size="18" font-weight="700" fill="#215A9C" text-anchor="middle">记忆管理</text>
+<rect x="546" y="945" width="252" height="28" rx="7" fill="#E9F2FE" stroke="none" stroke-width="1.3"/>
+<text x="672.0" y="964.78" font-size="17" font-weight="700" fill="#215A9C" text-anchor="middle">采集水位与治理设置</text>
+<text x="540" y="994" font-size="18" font-weight="700" fill="#47617D" text-anchor="middle">VAPID Web Push · Tailscale 零信任访问</text>
+<rect x="830" y="838" width="386" height="167" rx="9" fill="#FFFFFF" stroke="#C4D8EF" stroke-width="1.3"/>
+<text x="846" y="865" font-size="21" font-weight="700" fill="#2166C2" text-anchor="start">B. 后台定时运维（launchd）</text>
+<rect x="846" y="875" width="171" height="28" rx="7" fill="#EDF3FA" stroke="none" stroke-width="1.3"/>
+<text x="931.5" y="894.44" font-size="16" font-weight="700" fill="#315779" text-anchor="middle">常驻 Web 服务</text>
+<rect x="1028" y="875" width="172" height="28" rx="7" fill="#EDF3FA" stroke="none" stroke-width="1.3"/>
+<text x="1114.0" y="894.44" font-size="16" font-weight="700" fill="#315779" text-anchor="middle">定时采集</text>
+<rect x="846" y="910" width="171" height="28" rx="7" fill="#EDF3FA" stroke="none" stroke-width="1.3"/>
+<text x="931.5" y="929.44" font-size="16" font-weight="700" fill="#315779" text-anchor="middle">早晚出报</text>
+<rect x="1028" y="910" width="172" height="28" rx="7" fill="#EDF3FA" stroke="none" stroke-width="1.3"/>
+<text x="1114.0" y="929.44" font-size="16" font-weight="700" fill="#315779" text-anchor="middle">夜间 Dreaming</text>
+<rect x="846" y="945" width="171" height="28" rx="7" fill="#EDF3FA" stroke="none" stroke-width="1.3"/>
+<text x="931.5" y="964.44" font-size="16" font-weight="700" fill="#315779" text-anchor="middle">Housekeeping</text>
+<rect x="1028" y="945" width="172" height="28" rx="7" fill="#EDF3FA" stroke="none" stroke-width="1.3"/>
+<text x="1114.0" y="964.44" font-size="16" font-weight="700" fill="#315779" text-anchor="middle">NAS 快照冷备</text>
+<text x="1023" y="994" font-size="16" font-weight="400" fill="#47617D" text-anchor="middle">冷热数据清理 · 在线一致性快照</text>
+<rect x="1232" y="838" width="456" height="167" rx="9" fill="#FFFFFF" stroke="#C4D8EF" stroke-width="1.3"/>
+<text x="1248" y="865" font-size="22" font-weight="700" fill="#2166C2" text-anchor="start">C. 三条核心闭环</text>
+<rect x="1245" y="873" width="430" height="37" rx="6" fill="#E9F6EF" stroke="none" stroke-width="1.3"/>
+<circle cx="1264" cy="891.5" r="13" fill="#16845D" stroke="none" stroke-width="1"/>
+<text x="1264" y="896.5" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">1</text>
+<text x="1285" y="888" font-size="16" font-weight="700" fill="#16845D" text-anchor="start">日报赞/踩、批注与 Wiki 备注</text>
+<text x="1285" y="905" font-size="15" font-weight="400" fill="#47617D" text-anchor="start">驱动夜间 Dreaming 演化记忆</text>
+<rect x="1245" y="914" width="430" height="37" rx="6" fill="#EAF2FF" stroke="none" stroke-width="1.3"/>
+<circle cx="1264" cy="932.5" r="13" fill="#216FCF" stroke="none" stroke-width="1"/>
+<text x="1264" y="937.5" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">2</text>
+<text x="1285" y="929" font-size="16" font-weight="700" fill="#216FCF" text-anchor="start">异动赞/踩与自定义规则</text>
+<text x="1285" y="946" font-size="15" font-weight="400" fill="#47617D" text-anchor="start">校准暗流引擎判别口径</text>
+<rect x="1245" y="955" width="430" height="37" rx="6" fill="#F3ECFC" stroke="none" stroke-width="1.3"/>
+<circle cx="1264" cy="973.5" r="13" fill="#8046C5" stroke="none" stroke-width="1"/>
+<text x="1264" y="978.5" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">3</text>
+<text x="1285" y="970" font-size="16" font-weight="700" fill="#8046C5" text-anchor="start">来源分级与黑名单</text>
+<text x="1285" y="987" font-size="15" font-weight="400" fill="#47617D" text-anchor="start">前向过滤后续采集与事件合并</text>
+<path d="M1675 891.5 H1724 V684 H1689" fill="none" stroke="#16845D" stroke-width="3.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#green)"/>
+<path d="M1675 932.5 H1784 V455 H1689" fill="none" stroke="#216FCF" stroke-width="3.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#blue)"/>
+<path d="M1675 973.5 H1844 V251 H1689" fill="none" stroke="#8046C5" stroke-width="3.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#purple)"/>
+<circle cx="1724" cy="684" r="14" fill="#16845D" stroke="#F8FAFD" stroke-width="2"/>
+<text x="1724" y="689" font-size="15" font-weight="700" fill="white" text-anchor="middle">1</text>
+<circle cx="1784" cy="455" r="14" fill="#216FCF" stroke="#F8FAFD" stroke-width="2"/>
+<text x="1784" y="460" font-size="15" font-weight="700" fill="white" text-anchor="middle">2</text>
+<circle cx="1844" cy="251" r="14" fill="#8046C5" stroke="#F8FAFD" stroke-width="2"/>
+<text x="1844" y="256" font-size="15" font-weight="700" fill="white" text-anchor="middle">3</text>
+<path d="M43 1039 H82" fill="none" stroke="#52708F" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#main)"/>
+<text x="94" y="1045" font-size="17" font-weight="400" fill="#47617D" text-anchor="start">主数据流</text>
+<path d="M205 1039 H244" fill="none" stroke="#8251C2" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#call)" stroke-dasharray="7 6"/>
+<text x="256" y="1045" font-size="17" font-weight="400" fill="#47617D" text-anchor="start">按需模型调用</text>
+<path d="M410 1039 H449" fill="none" stroke="#07856E" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#mem)"/>
+<text x="461" y="1045" font-size="17" font-weight="400" fill="#47617D" text-anchor="start">记忆读写</text>
+<circle cx="595" cy="1039" r="13" fill="#16845D" stroke="none" stroke-width="1"/>
+<text x="595" y="1044" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">1</text>
+<circle cx="629" cy="1039" r="13" fill="#216FCF" stroke="none" stroke-width="1"/>
+<text x="629" y="1044" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">2</text>
+<circle cx="663" cy="1039" r="13" fill="#8046C5" stroke="none" stroke-width="1"/>
+<text x="663" y="1044" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">3</text>
+<text x="684" y="1045" font-size="17" font-weight="400" fill="#47617D" text-anchor="start">三条反馈回路</text>
+<text x="1878" y="1045" font-size="20" font-weight="700" fill="#172B47" text-anchor="end">双线情报筛选：兴趣宪法筛选 + 异常信号发现</text>
+</svg>
