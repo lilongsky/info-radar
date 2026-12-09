@@ -7,13 +7,13 @@ from datetime import datetime
 from email.utils import parseaddr
 from zoneinfo import ZoneInfo
 
-CHAT_GROUP_SOURCES = frozenset({"qq_group", "wechat_group"})
+CHAT_GROUP_SOURCES = frozenset({"qq_group"})
 CHAT_SPEAKER = r"\[\d{1,2}:\d{2}[ \t]+[^\]\r\n]+\]"
 CHAT_SPEAKER_PREFIX = re.compile(rf"^[ \t]*{CHAT_SPEAKER}(?:[ \t]*\([^\r\n]*?\))?[ \t]*[:：][ \t]*", re.MULTILINE)
 LABELS = {
-    "tg_group": "TG", "qq_group": "QQ", "wechat_group": "微信",
+    "qq_group": "QQ",
     "bilibili": "B站", "xiaoheihe": "小黑盒", "coolapk": "酷安",
-    "wechat_mp": "公众号", "email": "邮件", "xiaohongshu": "小红书", "manual": "我的投喂",
+    "email": "邮件", "xiaohongshu": "小红书", "manual": "我的投喂",
 }
 PHONE = re.compile(r"(?<!\d)(?:\+?86[ -]?)?1[3-9]\d(?:[ -]?\d){8}(?!\d)")
 QQ = re.compile(
@@ -39,7 +39,7 @@ _SHORTCUT_PROMO = re.compile(
     r"|(?:打开|使用)[【\[「]?(?:小红书|抖音|哔哩哔哩|B站)[】\]」]?\s*(?:App\s*)?"
     r"(?:查看(?:精彩)?内容|观看(?:精彩)?视频)[。！!]?"
     r"|^(?:[\d.]+\s+)?复制打开抖音[，,]\s*看看(?:【[^】\n]{1,100}的作品】)?\s*"
-    r"|[-—]\s*哔哩哔哩(?=】\s*(?:https?://|$))|^\s*(?:微信扫一扫[，,]阅读原文|查看 X 上的帖子)[。！!]?\s*$"
+    r"|[-—]\s*哔哩哔哩(?=】\s*(?:https?://|$))|^\s*查看 X 上的帖子[。！!]?\s*$"
     r"|(?:[，。, \t]|^)复制后打开[。！!]?\s*$"
     r"|(?:[，。, \t]|^)(?:长按|点击)?复制(?:此|该)?(?:分享)?口令[。！!]?\s*$",
     re.I | re.M,
@@ -102,19 +102,7 @@ def clean_shortcut_share_text(value: str, *, urls: set[str] | None = None) -> st
 
 
 def is_chat_group(row: dict) -> bool:
-    source = row.get("source")
-    if source in CHAT_GROUP_SOURCES:
-        return True
-    if source != "tg_group":
-        return False
-    kind = json_value(row.get("extra_json", row.get("extra")), {}).get("tg_kind")
-    if kind == "channel" or kind == "group":
-        return kind == "group"
-    return bool(CHAT_SPEAKER_PREFIX.search(strip_source_prefix(row.get("content") or "")))
-
-
-def is_tg_broadcast_item(row: dict) -> bool:
-    return row.get("source") == "tg_group" and not is_chat_group(row)
+    return row.get("source") in CHAT_GROUP_SOURCES
 
 _MEDIA_PLAYER_STRONG_CONTROLS = {
     "已关注", "重播", "退出全屏", "切换到竖屏全屏", "切换到横屏全屏", "倍速",
@@ -124,7 +112,7 @@ _MEDIA_PLAYER_CONTROLS = _MEDIA_PLAYER_STRONG_CONTROLS | {
     "关注", "分享", "赞", "关闭", "更多", "切换到横屏", "全屏", "超清", "高清", "流畅", "继续观看",
 }
 _MEDIA_PLAYER_CONTROL_TOKENS = _MEDIA_PLAYER_CONTROLS | {
-    "分享视频", "切换到横屏模式", "继续播放", "播放", "倍速播放中", "点赞", "推荐", "在看",
+    "分享视频", "切换到横屏模式", "继续播放", "播放", "倍速播放中", "点赞", "推荐",
 }
 _MEDIA_PLAYER_MARKER = re.compile(r"重播 ?分享 ?赞|观看更多|您的浏览器不支持 ?video ?标签[。.]?", re.I)
 _MEDIA_PLAYER_CLOCK = r"(?:\d{1,2}:)?\d{1,2}:[0-5]\d"
@@ -135,7 +123,6 @@ _MEDIA_PLAYER_CARD_PROGRESS = re.compile(r"进度条[，,] ?百分之\d+|0 ?[/�
 _MEDIA_PLAYER_SOURCE = re.compile(r"以下(?:视频|音频)来源于[ :：]*")
 _MEDIA_PLAYER_ACCOUNT = re.compile(r"[^。！？!?，,；;…]+[，,]?")
 _MEDIA_PLAYER_CARD_OPENING = {"切换到竖屏全屏", "切换到横屏全屏"}
-_MEDIA_PLAYER_CARD_COMMENT = "已同步到看一看 写下你的评论"
 _MEDIA_PLAYER_CARD_DETAILS = "视频详情"
 _MEDIA_PLAYER_CARD_ECHOES = {"转载", ",", "，"}
 
@@ -200,15 +187,11 @@ def _media_player_card_end(nonblank: list[tuple[int, str]], start: int) -> int |
                 return None
             repeated_title = True
             continue
-        if label in (_MEDIA_PLAYER_CARD_COMMENT, _MEDIA_PLAYER_CARD_DETAILS):
-            end = index + 1
-            if (label == _MEDIA_PLAYER_CARD_COMMENT and end < len(nonblank)
-                    and nonblank[end][1] == _MEDIA_PLAYER_CARD_DETAILS):
-                end += 1
-            return end
+        if label == _MEDIA_PLAYER_CARD_DETAILS:
+            return index + 1
         if _is_media_player_card_control(label):
             continue
-        # WeChat echoes the title twice with optional reprint labels between the copies.
+        # Some embedded player cards echo the title twice with optional reprint labels between the copies.
         if title is not None or len(label) > 80:
             return None
         title = label
@@ -297,17 +280,6 @@ def json_value[T: (dict, list)](value: object, default: T) -> T:
         except ValueError:
             return default
     return value if isinstance(value, type(default)) else default
-
-
-def telegram_deferred_ids(row: dict) -> tuple[int, ...]:
-    if row.get("source") != "tg_group":
-        return ()
-    extra = json_value(row.get("extra_json", row.get("extra")), {})
-    return tuple(dict.fromkeys(
-        message_id for pointer in json_value(extra.get("tg_deferred_media"), [])
-        if isinstance(pointer, dict) and type(message_id := pointer.get("message_id")) is int
-        and 0 < message_id < 2**31
-    ))
 
 
 def merge_ocr_text(*blocks: object) -> str:

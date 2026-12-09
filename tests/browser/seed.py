@@ -58,13 +58,13 @@ def build(root: Path) -> None:
     local = timezone(timedelta(hours=8))
     now = datetime.now(local)
     articles = [
-        ("wechat_mp", "mp-ai", "机器之心", "苹果发布 Apple Intelligence 中文版时间表",
+        ("bilibili", "bili-ai", "极客湾", "苹果发布 Apple Intelligence 中文版时间表",
          "苹果宣布 Apple Intelligence 将于明年春季在中国大陆上线，首批支持 iPhone 16 系列与 M 系列 Mac。"),
-        ("wechat_mp", "mp-36kr", "36氪", "本地推理引擎 2.0 发布：内存占用下降 30%",
+        ("xiaoheihe", "hey-36kr", "数字尾巴", "本地推理引擎 2.0 发布：内存占用下降 30%",
          "开源本地推理引擎发布 2.0 版本，针对 Apple Silicon 做了深度优化，新增 MLX 后端支持。"),
         ("coolapk", "hot", "数码热榜", "iOS 18.2 正式版推送，新增相机控制自定义",
          "相机控制按钮支持自定义 App，新增 Genmoji 与图乐园，修复部分机型待机耗电问题。"),
-        ("tg_group", "tg-news", "科技快讯", "新一代推理模型面向开发者开放",
+        ("qq_group", "qq-2", "开发者交流群", "新一代推理模型面向开发者开放",
          "新一代推理模型面向开发者开放，价格较上一代下调一半，上下文窗口扩展至百万 tokens。"),
         ("qq_group", "qq-1", "Mac 玩家俱乐部", "macOS 窗口平铺能否替代第三方工具",
          "群友讨论 macOS 的窗口平铺功能，多数人认为基础功能足够，但快捷键自定义仍不如第三方工具。"),

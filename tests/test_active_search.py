@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from app.config import Settings
-from app.db import stable_id
+from app.db import _bilibili_bvid, stable_id
 from app.jobs.digest import _report_analysis_fields, _report_markdown
 from app.memory.entities import update_entities
 from app.memory.markdown_store import MarkdownStore
@@ -197,7 +197,7 @@ def test_search_text_scrubs_credentials_and_preserves_prose(text, expected):
     assert clean_search_text(text) == expected
 
 
-@pytest.mark.parametrize("block_source", ["qq_group", "wechat_group"])
+@pytest.mark.parametrize("block_source", ["qq_group"])
 def test_local_salvages_reviewed_blocks_with_tier_ranking_and_filters(db, clock, block_source):
     at = clock.at - timedelta(hours=1)
     older = raw(db, at - timedelta(minutes=20), block_source, "high", "older", "[08:40 张三]: 上个分块")
@@ -209,12 +209,12 @@ def test_local_salvages_reviewed_blocks_with_tier_ranking_and_filters(db, clock,
     inactive = raw(db, at - timedelta(minutes=1), block_source, "high", "inactive", "不活动分块")
     db.execute("UPDATE raw_items SET status='deleted' WHERE memory_id=?", (inactive["memory_id"],))
     normal = raw(db, at + timedelta(minutes=30), "qq_group", "normal", "normal", "折叠屏电池今日更新")
-    archive = raw(db, at, "wechat_mp", "news", "archive", "产品说明", ocr="折叠屏电池参数")
+    archive = raw(db, at, "coolapk", "news", "archive", "产品说明", ocr="折叠屏电池参数")
     reported = raw(db, at, "coolapk", "forum", "reported", "折叠屏电池已经报道")
     reported_event = entry(db, "reported", items=[reported])
     db.execute("INSERT INTO report_events VALUES (?,?,?)", ("report", reported_event, at.isoformat()))
     raw(db, at, "qq_group", "blocked", "blocked", "折叠屏电池泄露")
-    raw(db, at - timedelta(days=15), "wechat_mp", "old", "old", "折叠屏电池过期")
+    raw(db, at - timedelta(days=15), "coolapk", "old", "old", "折叠屏电池过期")
     db.blacklist_channel("qq_group", "blocked")
     db.set_channel_tier(block_source, "high", "high")
     db.set_channel_tier("qq_group", "blocked", "high")
@@ -231,24 +231,6 @@ def test_local_salvages_reviewed_blocks_with_tier_ranking_and_filters(db, clock,
     assert salvage_local_evidence(db, ["折叠屏电池"], limit=1)[0].item_id == match["memory_id"]
 
 
-def test_telegram_context_uses_nearest_six_messages_on_each_side_with_ten_minute_bound(db, clock):
-    at = clock.at - timedelta(minutes=30)
-    anchor = raw(db, at, "tg_group", "panel", "match", "Aurora 发货日期公布", author="林")
-    for minutes in (-10, -7, -6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 10, 11):
-        raw(db, at + timedelta(minutes=minutes), "tg_group", "panel", f"msg{minutes}", f"消息({minutes})")
-    raw(db, at, "tg_group", "unrelated", "other", "另一频道")
-
-    [hit] = salvage_local_evidence(db, ["Aurora"])
-    assert hit.item_id == anchor["memory_id"]
-    lines = hit.snippet.splitlines()
-    assert len(lines) == 13
-    assert [line.split("] ")[-1] for line in lines] == [
-        *[f"消息({minutes})" for minutes in range(-6, 0)],
-        anchor["content"], *[f"消息({minutes})" for minutes in (1, 2, 3, 4, 5, 10)],
-    ]
-    assert lines[6] == "[09:30 林] Aurora 发货日期公布"
-
-
 def test_short_local_query_uses_like_fallback_and_excludes_linked_item(db, clock):
     linked = raw(db, clock.at, "xiaoheihe", "tech", "one", "露营准备")
     archive = raw(db, clock.at, "xiaoheihe", "tech", "two", "露营地点")
@@ -258,9 +240,9 @@ def test_short_local_query_uses_like_fallback_and_excludes_linked_item(db, clock
 
 @pytest.mark.parametrize("term", ["AI", "3D", "5G", "M4"])
 def test_local_salvage_matches_short_ascii_subjects_with_or_without_cjk(db, clock, term):
-    chip = raw(db, clock.at, "wechat_mp", "tech", "match", f"{term.lower()} 芯片已经交付。")
-    product = raw(db, clock.at, "wechat_mp", "tech", "product", f"{term} 新品已经发布。")
-    raw(db, clock.at, "wechat_mp", "tech", "unrelated-chip", "通用芯片已公布。")
+    chip = raw(db, clock.at, "coolapk", "tech", "match", f"{term.lower()} 芯片已经交付。")
+    product = raw(db, clock.at, "coolapk", "tech", "product", f"{term} 新品已经发布。")
+    raw(db, clock.at, "coolapk", "tech", "unrelated-chip", "通用芯片已公布。")
 
     expected = {chip["memory_id"], product["memory_id"]}
     assert {row["memory_id"] for row in db.search(term)} == expected
@@ -272,12 +254,12 @@ def test_local_salvage_matches_short_ascii_subjects_with_or_without_cjk(db, cloc
 @pytest.mark.parametrize("query", ["AI", "AI 芯片"])
 def test_local_salvage_requires_ascii_subject_boundaries(db, clock, query):
     matches = [
-        raw(db, clock.at, "wechat_mp", "tech", "standalone", "AI 芯片已经交付。"),
-        raw(db, clock.at, "wechat_mp", "tech", "adjacent-cjk", "新款AI芯片已经交付。"),
-        raw(db, clock.at, "wechat_mp", "tech", "hyphenated", "chair " + "context " * 140 + "AI-powered 芯片"),
+        raw(db, clock.at, "coolapk", "tech", "standalone", "AI 芯片已经交付。"),
+        raw(db, clock.at, "coolapk", "tech", "adjacent-cjk", "新款AI芯片已经交付。"),
+        raw(db, clock.at, "coolapk", "tech", "hyphenated", "chair " + "context " * 140 + "AI-powered 芯片"),
     ]
     for word in ("chair", "stairs", "fair", "2AI", "AI2"):
-        raw(db, clock.at, "wechat_mp", "tech", word, f"{word} 芯片")
+        raw(db, clock.at, "coolapk", "tech", word, f"{word} 芯片")
 
     hits = {item.item_id: item for item in salvage_local_evidence(db, [query])}
 
@@ -288,8 +270,8 @@ def test_local_salvage_requires_ascii_subject_boundaries(db, clock, query):
 def test_local_salvage_searches_past_url_only_matches_with_empty_excerpts(db, clock):
     for i in range(8):
         url = f"https://docs.example.test/aurora/{i}/" + "x" * 1000
-        raw(db, clock.at, "tg_group", "links", str(i), url, url=url)
-    article = raw(db, clock.at, "wechat_mp", "tech", "readable", "Aurora 电池已经通过认证。")
+        raw(db, clock.at, "qq_group", "links", str(i), url, url=url)
+    article = raw(db, clock.at, "coolapk", "tech", "readable", "Aurora 电池已经通过认证。")
 
     [hit] = salvage_local_evidence(db, ["Aurora"], limit=8)
 
@@ -301,15 +283,15 @@ def test_local_excerpt_keeps_whole_words_around_redacted_urls(db, clock):
     left_url = "https://left.example.test/O'Brien/" + "x" * 70 + "?token=R2STARTVALUE"
     right_url = "https://right.example.test/O'Brien/" + "y" * 280 + "?token=R2ENDVALUE"
     fact = "Aurora 电池通过认证。"
-    text = f"{'before ' * 20}{left_url}\n{fact}\n{right_url}\n{'next ' * 60}"
-    raw(db, clock.at, "tg_group", "panel", "long-excerpt", text)
+    text = f"{'before ' * 60}{left_url}\n{fact}\n{right_url}\n{'next ' * 180}"
+    raw(db, clock.at, "qq_group", "panel", "long-excerpt", text)
 
     [hit] = salvage_local_evidence(db, ["Aurora 电池"])
 
-    assert hit.snippet.startswith("[10:00] …before ")
+    assert hit.snippet.startswith("…before ")
     assert hit.snippet.endswith(" next…")
     assert fact in hit.snippet
-    assert set(hit.snippet.removeprefix("[10:00] …").removesuffix("…").split()) == {
+    assert set(hit.snippet.removeprefix("…").removesuffix("…").split()) == {
         "before", "Aurora", "电池通过认证。", "next",
     }
 
@@ -317,7 +299,7 @@ def test_local_excerpt_keeps_whole_words_around_redacted_urls(db, clock):
 def test_local_evidence_redacts_urls_from_title_and_snippet(db, clock):
     url = "https://long.example.test/" + "x" * 280 + "?token=R2TITLE"
     fact = "Aurora 电池已经通过认证。"
-    raw(db, clock.at, "wechat_mp", "tech", "long-title", f"{fact} {url}")
+    raw(db, clock.at, "coolapk", "tech", "long-title", f"{fact} {url}")
 
     [hit] = salvage_local_evidence(db, ["Aurora 电池"])
 
@@ -330,7 +312,7 @@ def test_local_excerpt_redacts_a_credential_before_its_key_is_clipped(db, clock,
     value = '"DEMO_CLIP"'
     # The unredacted excerpt would start at the opening quote, after the key.
     text = f"{'前文 ' * 80}api_key{assignment}{value} " + "中" * (249 - len(value)) + fact + "后" * 1000
-    raw(db, clock.at, "wechat_mp", "tech", "credential-at-excerpt-start", text)
+    raw(db, clock.at, "coolapk", "tech", "credential-at-excerpt-start", text)
 
     [hit] = salvage_local_evidence(db, ["Aurora 电池"])
 
@@ -346,12 +328,31 @@ def test_local_excerpt_redacts_a_credential_before_its_key_is_clipped(db, clock,
 def test_local_salvage_honors_case_insensitive_xhs_blacklist(db, clock, blacklist_id, stored_id):
     raw(db, clock.at, "xiaohongshu", stored_id, "blocked", "Aurora 电池认证")
     allowed = raw(db, clock.at, "xiaohongshu", "search:reviews", "allowed", "Aurora 电池拆解")
-    other_source = raw(db, clock.at, "wechat_mp", stored_id, "other", "Aurora 电池送检")
+    other_source = raw(db, clock.at, "coolapk", stored_id, "other", "Aurora 电池送检")
     db.blacklist_channel("xiaohongshu", blacklist_id)
 
     hits = salvage_local_evidence(db, ["Aurora 电池"])
 
     assert {hit.item_id for hit in hits} == {allowed["memory_id"], other_source["memory_id"]}
+
+
+def test_bilibili_bvid_requires_real_bilibili_host():
+    assert _bilibili_bvid("https://news.example.com/a?ref=https://www.bilibili.com/video/BV1AbCdEfGh1") == ""
+    assert _bilibili_bvid("https://www.bilibili.com/video/BV1AbCdEfGh1?spm_id_from=333.1") == "BV1AbCdEfGh1"
+
+
+def test_local_salvage_excludes_urlless_legacy_qq_by_timestamp_and_source(db, clock):
+    blocked_row = raw(db, clock.at, "qq_group", "qq18-blk", "r18-4", "harbor18 港口夜间停泊公告。",
+                      channel_name="OtherQQ", url="")
+    event_id = db.add_event("港口停泊", "公告。", 0.80, [blocked_row])
+    db.execute("UPDATE raw_items SET channel_id='' WHERE memory_id=?", (blocked_row["memory_id"],))
+    db.execute("UPDATE events SET sources=? WHERE memory_id=?", (json.dumps([
+        {"source": "qq_group", "channel_id": "qq18-blk", "channel_name": "OldQQ",
+         "url": "", "timestamp": blocked_row["timestamp"]},
+    ]), event_id))
+    db.blacklist_channel("qq_group", "qq18-blk", "RealBlkQQ")
+
+    assert salvage_local_evidence(db, ["harbor18 港口夜间停泊公告"]) == []
 
 
 def test_overdue_alert_excludes_unicode_casefolded_xhs_channel(settings, db, monkeypatch):
@@ -371,19 +372,19 @@ def test_overdue_alert_excludes_unicode_casefolded_xhs_channel(settings, db, mon
 def test_local_salvage_excludes_all_email(db, clock, query):
     for message in ("invoice", "verification", "transaction", "newsletter"):
         raw(db, clock.at, "email", "inbox", message, f"{query} {message}")
-    archive = raw(db, clock.at, "wechat_mp", "news", "archive", f"{query} 已公布。")
+    archive = raw(db, clock.at, "coolapk", "news", "archive", f"{query} 已公布。")
 
     [hit] = salvage_local_evidence(db, [query])
     assert hit.item_id == archive["memory_id"]
 
 
 def test_local_salvage_requires_two_distinct_subject_terms_when_available(db, clock):
-    match = raw(db, clock.at, "wechat_mp", "news", "match", "Aurora 已公布发货名单。")
-    entity_only = raw(db, clock.at, "tg_group", "aurora", "entity", "Aurora 最新进展")
-    raw(db, clock.at, "tg_group", "unrelated", "filler", "其他项目的最新进展")
-    raw(db, clock.at, "tg_group", "panel", "single", "好几个品牌的面板型号")
+    match = raw(db, clock.at, "coolapk", "news", "match", "Aurora 已公布发货名单。")
+    entity_only = raw(db, clock.at, "qq_group", "aurora", "entity", "Aurora 最新进展")
+    raw(db, clock.at, "qq_group", "unrelated", "filler", "其他项目的最新进展")
+    raw(db, clock.at, "qq_group", "panel", "single", "好几个品牌的面板型号")
     for channel in ("aurora", "unrelated", "panel"):
-        db.set_channel_tier("tg_group", channel, "high")
+        db.set_channel_tier("qq_group", channel, "high")
 
     assert [item.item_id for item in salvage_local_evidence(
         db, ["Aurora aurora 发货名单 面板型号 最新进展"], limit=1,
@@ -395,12 +396,12 @@ def test_local_salvage_requires_two_distinct_subject_terms_when_available(db, cl
 
 
 def test_local_salvage_keeps_two_character_subjects_and_discards_cjk_boilerplate(db, clock):
-    chip = raw(db, clock.at, "wechat_mp", "tech", "chip", "芯片已经交付。")
-    battery = raw(db, clock.at, "wechat_mp", "tech", "battery", "Aurora 测评", ocr="电池已经通过认证。")
-    raw(db, clock.at, "tg_group", "high", "rail", "铁路最新进展。")
-    raw(db, clock.at, "tg_group", "high", "merch", "Aurora 发布了新款外套。", channel_name="Aurora 电池")
-    raw(db, clock.at, "tg_group", "high", "other-battery", "其他品牌的电池已交付。")
-    db.set_channel_tier("tg_group", "high", "high")
+    chip = raw(db, clock.at, "coolapk", "tech", "chip", "芯片已经交付。")
+    battery = raw(db, clock.at, "coolapk", "tech", "battery", "Aurora 测评", ocr="电池已经通过认证。")
+    raw(db, clock.at, "qq_group", "high", "rail", "铁路最新进展。")
+    raw(db, clock.at, "qq_group", "high", "merch", "Aurora 发布了新款外套。", channel_name="Aurora 电池")
+    raw(db, clock.at, "qq_group", "high", "other-battery", "其他品牌的电池已交付。")
+    db.set_channel_tier("qq_group", "high", "high")
 
     assert [item.item_id for item in salvage_local_evidence(db, ["芯片最新进展"], limit=1)] == [chip["memory_id"]]
     assert [item.item_id for item in salvage_local_evidence(db, ["Aurora 电池"], limit=1)] == [battery["memory_id"]]
@@ -408,9 +409,9 @@ def test_local_salvage_keeps_two_character_subjects_and_discards_cjk_boilerplate
 
 
 def test_local_salvage_requires_non_overlapping_subject_occurrences(db, clock):
-    match = raw(db, clock.at, "wechat_mp", "tech", "both", "电池壳正在测试，另一组电池已经交付。")
-    raw(db, clock.at, "tg_group", "high", "overlap", "只订购了电池壳。")
-    db.set_channel_tier("tg_group", "high", "high")
+    match = raw(db, clock.at, "coolapk", "tech", "both", "电池壳正在测试，另一组电池已经交付。")
+    raw(db, clock.at, "qq_group", "high", "overlap", "只订购了电池壳。")
+    db.set_channel_tier("qq_group", "high", "high")
 
     [hit] = salvage_local_evidence(db, ["电池 电池壳"], limit=1)
 
@@ -528,7 +529,7 @@ def test_probe_persists_grounded_findings_and_keeps_concurrent_metadata_updates(
                            BRAVE_API_KEY="brave-token", TAVILY_API_KEY="tavily-token")
     topic_id = stable_id("topic", "release")
     notes.write(topic_id, "topics", "Aurora 时间线", "等待发布日期", "新机发布会。", slug="release")
-    linked = raw(db, clock.at, "wechat_mp", "announcements", "known", "Aurora 已有线索",
+    linked = raw(db, clock.at, "coolapk", "announcements", "known", "Aurora 已有线索",
                  url="https://docs.example.test/announcement")
     blocked = raw(db, clock.at, "qq_group", "Hidden group", "secret", "Aurora 黑名单文字 OnlyInBlockedItem")
     blocked_xhs = raw(db, clock.at, "xiaohongshu", "search:café", "private", "Aurora OnlyInBlockedXhs")
@@ -556,7 +557,7 @@ def test_probe_persists_grounded_findings_and_keeps_concurrent_metadata_updates(
         if body["max_tokens"] == 1536:
             assert payload["topic"]["title"] == "Aurora 时间线"
             assert payload["entities"] == ["Aurora"]
-            assert payload["sources"] == [{"source": "wechat_mp", "channel_name": "announcements"}]
+            assert payload["sources"] == [{"source": "coolapk", "channel_name": "announcements"}]
             answer = {"queries": ["Aurora 时间", "aurora 时间", "Aurora 发布", "Aurora 体验"]}
         else:
             assert "13800138000" not in json.dumps(payload)
@@ -638,7 +639,7 @@ def test_gateway_gets_evidence_references_without_private_url_parts(settings, db
         "//192.0.2.1/private-mirror?key=R2IPV4；保留实测。\n"
         "//mirror.example.test/brief?key=R2RELATIVE，保留资料。\n"
         "xhslink.com/a/share-demo（保留注解。）github.com/project/demo-only\n"
-        "t.me/+R2TELEGRAM）保留结论。telegram.me/R2LEGACY”保留引文。\n"
+        "short.example.test/+R2SHORT）保留结论。legacy.example.test/R2LEGACY”保留引文。\n"
         '"https://quoted.example.test/notice"保留引号后的原文。\n'
         '截取 …?token=R2TEST &signature=R2AMP (?sig="R2QUERY") '
         "&encoded=&#x201c;R2ENCODED&#x201d;\n"
@@ -658,7 +659,7 @@ def test_gateway_gets_evidence_references_without_private_url_parts(settings, db
                         "13800138000", "desk%40example.test", "private-web", "web-fragment", "email=",
                         "项目", "board-only", "#draft", "news.example.test", "mirror.example.test", "quoted.example.test",
                         "192.0.2.1", "private-mirror", "R2IPV4", "xhslink.com", "share-demo", "github.com", "demo-only",
-                        "t.me/", "telegram.me/", "?token=", "R2RELATIVE", "R2TELEGRAM", "R2LEGACY", "R2TEST", "R2AMP",
+                        "short.example.test/", "legacy.example.test/", "?token=", "R2RELATIVE", "R2SHORT", "R2LEGACY", "R2TEST", "R2AMP",
                         "(v2)", "private-board", "#team", "rc1", "nested-board", "#draft-team", "R2BARE",
                         "R2QUOTED", "with spaces", "R2SINGLE", "R2QUERY", "R2ENCODED", "api_key", "DEMO",
                         "R2SPACE", "保密地址", "R2ENTITY"):
@@ -850,7 +851,7 @@ def test_probe_scrubs_credentials_before_saving_and_sending(settings, db, http, 
 def test_gateway_scrubs_local_evidence(settings, db, http, clock, private_text, private_fragments):
     settings.values.update(MAGPIE_API_KEY="gateway-token", MAGPIE_BASE_URL="https://gateway.test/v1")
     fact = "Aurora 电池通过认证。"
-    raw(db, clock.at, "wechat_mp", "tech", "private-evidence", f"{fact}\n{private_text}")
+    raw(db, clock.at, "coolapk", "tech", "private-evidence", f"{fact}\n{private_text}")
     event_id = entry(db, "local-evidence")
     requests = []
 
@@ -880,7 +881,7 @@ def test_gateway_snippet_drops_unicode_url_at_excerpt_boundary(settings, db, htt
     fact = "Aurora 电池通过认证。"
     # Before redaction, the 1,000-character window would start inside the URL path.
     text = f"{'前文 ' * 80}{prefix}{private_path} " + "中" * (249 - len(private_path)) + fact + "后" * 1000
-    raw(db, clock.at, "wechat_mp", "tech", "unicode-link", text)
+    raw(db, clock.at, "coolapk", "tech", "unicode-link", text)
 
     def send(body):
         if body["max_tokens"] == 1536:
@@ -991,8 +992,8 @@ def test_probe_returns_deterministic_evidence_without_a_working_gateway(settings
         settings.values.update(MAGPIE_API_KEY="gateway-token", MAGPIE_BASE_URL="https://gateway.test/v1")
     eid = entry(db, "fallback")
     update_entities(db, ("Aurora",), "发布会", event_id=eid)
-    raw(db, clock.at, "wechat_mp", "产品动态", "only", "Aurora 发布安排公布。")
-    raw(db, clock.at, "tg_group", "unrelated", "filler", "周末团购的最新进展。")
+    raw(db, clock.at, "coolapk", "产品动态", "only", "Aurora 发布安排公布。")
+    raw(db, clock.at, "qq_group", "unrelated", "filler", "周末团购的最新进展。")
     attempts = []
 
     def fail(body):
@@ -1003,7 +1004,7 @@ def test_probe_returns_deterministic_evidence_without_a_working_gateway(settings
     assert attempts == ([1536, 6144] if gateway_configured else [])
     assert result["queries"] == ["Aurora 发布安排", "Aurora"]
     assert result["counts"] == {"local_chat": 0, "local_archive": 1, "web": 0}
-    assert result["findings"] == [{"claim": "Aurora 发布安排公布。", "source": "wechat_mp", "kind": "local_archive", "url": ""}]
+    assert result["findings"] == [{"claim": "Aurora 发布安排公布。", "source": "coolapk", "kind": "local_archive", "url": ""}]
     assert "本地存档 1 条" in result["summary"]
     assert result["chat_highlights"] == result["web_sources"] == []
 
@@ -1015,7 +1016,7 @@ def test_probe_caps_fallback_findings_at_eight(settings, db, http, clock, gatewa
         settings.values.update(MAGPIE_API_KEY="gateway-token", MAGPIE_BASE_URL="https://gateway.test/v1")
     eid = entry(db, "fallback-cap")
     for index in range(8):
-        raw(db, clock.at, "wechat_mp", "news", str(index), f"Aurora 发布安排记录 {index}")
+        raw(db, clock.at, "coolapk", "news", str(index), f"Aurora 发布安排记录 {index}")
     http.routes.update({
         httpx.URL(BRAVE_URL).path: {"web": {"results": [web_result("https://news.example.test/aurora")]}},
         httpx.URL(TAVILY_URL).path: {"results": [web_result("https://tavily.example.test/aurora")]},

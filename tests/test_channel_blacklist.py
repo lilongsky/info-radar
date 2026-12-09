@@ -56,14 +56,14 @@ def test_channel_blacklist_crud_validation_and_tailnet_csrf(settings, db):
 
         # Second entry for ordering check (backdate first row to avoid same-second ties).
         db.execute("UPDATE channel_blacklist SET created_at='2026-01-01T00:00:00+00:00' WHERE source='qq_group' AND channel_id='10086'")
-        wx = client.post("/api/channels/blacklist", headers=headers, json={
-            "source": "wechat_group", "channel_id": "wx@chatroom", "channel_name": "微信水群",
+        second = client.post("/api/channels/blacklist", headers=headers, json={
+            "source": "qq_group", "channel_id": "20086", "channel_name": "测试水群",
         })
-        assert wx.status_code == 200
+        assert second.status_code == 200
 
         listed = client.get("/api/channels/blacklist", headers=headers).json()["items"]
         assert [(row["source"], row["channel_id"], row["source_label"]) for row in listed] == [
-            ("wechat_group", "wx@chatroom", "微信"),
+            ("qq_group", "20086", "QQ"),
             ("qq_group", "10086", "QQ"),
         ]
 
@@ -152,7 +152,7 @@ def test_dropzone_skips_blacklisted_and_cleans_orphaned_media(settings, db, item
     blocked_img = _picture(media / "blocked-drop.png", seed=21)
     good_img = _picture(media / "good-drop.png", seed=22)
 
-    db.blacklist_channel("wechat_group", "wx-blocked@chatroom", "摸鱼水群")
+    db.blacklist_channel("qq_group", "qq-blocked", "摸鱼水群")
     seen_ocr = []
 
     def recognize(picture):
@@ -161,12 +161,12 @@ def test_dropzone_skips_blacklisted_and_cleans_orphaned_media(settings, db, item
 
     monkeypatch.setattr(ocr, "apple_vision", recognize)
     blocked_payload = {
-        **item, "source": "wechat_group", "channel_id": "wx-blocked@chatroom", "channel_name": "摸鱼水群",
-        "message_id": "wx-1", "content": "水群内容", "images": [{"ref": str(blocked_img)}],
+        **item, "source": "qq_group", "channel_id": "qq-blocked", "channel_name": "摸鱼水群",
+        "message_id": "qq-1", "content": "水群内容", "images": [{"ref": str(blocked_img)}],
     }
     good_payload = {
-        **item, "source": "wechat_group", "channel_id": "wx-good@chatroom", "channel_name": "AI 研究群",
-        "message_id": "wx-2", "content": "重要技术总结", "images": [{"ref": str(good_img)}],
+        **item, "source": "qq_group", "channel_id": "qq-good", "channel_name": "AI 研究群",
+        "message_id": "qq-2", "content": "重要技术总结", "images": [{"ref": str(good_img)}],
     }
     raw = json.dumps(blocked_payload).encode() + b"\n" + json.dumps(good_payload).encode() + b"\n"
     (root / "pending/batch.jsonl").write_bytes(raw)
@@ -176,7 +176,7 @@ def test_dropzone_skips_blacklisted_and_cleans_orphaned_media(settings, db, item
     assert len(seen_ocr) == 1
     assert not blocked_img.exists() and not good_img.exists()
     assert (root / "processed/batch.jsonl").is_file()
-    assert db.rows("SELECT channel_id FROM raw_items") == [{"channel_id": "wx-good@chatroom"}]
+    assert db.rows("SELECT channel_id FROM raw_items") == [{"channel_id": "qq-good"}]
 
 
 def test_watermarks_alerts_and_digest_exclude_and_restore_blacklisted_channels(settings, db, item, monkeypatch):

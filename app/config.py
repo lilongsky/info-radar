@@ -28,12 +28,6 @@ class Settings:
         except FileNotFoundError:
             return cls(root, dict(os.environ))
         values = dotenv_values(stream=StringIO(content))
-        if "${" in content:
-            # Telegram credentials entered in the Web settings are opaque, including proxy userinfo.
-            literal = dotenv_values(stream=StringIO(content), interpolate=False)
-            for key in ("TG_API_HASH", "TG_PROXY_URL"):
-                if key in literal:
-                    values[key] = literal[key]
         return cls(root, {**values, **os.environ})
 
     def get(self, name: str, default: str = "") -> str:

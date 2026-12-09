@@ -74,7 +74,7 @@ def _before_dream_write_lock(monkeypatch, notes, action):
 
 
 def _vote(db, key, at, *, title=None, note="", vote=-1, status="active", sources=None):
-    sources = [{"source": "wechat_mp", "channel_name": "日报频道"}] if sources is None else sources
+    sources = [{"source": "coolapk", "channel_name": "日报频道"}] if sources is None else sources
     event_id = stable_id("event", key)
     feedback_id = stable_id("feedback", key)
     db.execute("INSERT INTO events(memory_id,title,summary,score,sources,created_at) VALUES (?,?,?,?,?,?)",
@@ -113,7 +113,7 @@ def _output(*source_ids, summary="- 优先原创实测和有明确证据的技�
              "body": "降低焦虑型健康标题党的排序，保留有出处的临床指南。", "source_ids": list(source_ids)},
             {"slug": "core-taste", "title": "技术实测", "description": "原创技术工具复盘",
              "body": "提升包含具体方法与数据的实践文章。", "source_ids": []},
-            {"slug": "source-calibration", "title": "频道信号", "description": "公众号与小黑盒来源校准",
+            {"slug": "source-calibration", "title": "频道信号", "description": "酷安与小黑盒来源校准",
              "body": "优先保留可独立核验的原创内容。", "source_ids": []},
         ],
         "constitution_summary": summary,
@@ -397,8 +397,8 @@ def test_dream_updates_preferences_and_preserves_handwritten_constitution(online
 
 
 def test_dream_sends_redacted_feedback_windows_highlights_and_source_totals(online, db, notes):
-    sources = [{"source": "wechat_mp", "channel_name": "user@example.test"},
-               {"source": "wechat_mp", "channel_name": "另一公众号"}, {"source": "xiaoheihe"}]
+    sources = [{"source": "coolapk", "channel_name": "user@example.test"},
+               {"source": "coolapk", "channel_name": "另一频道"}, {"source": "xiaoheihe"}]
     with db.transaction():
         recent = [_vote(db, f"recent-{index}", MONDAY - timedelta(hours=index + 1),
                         sources=sources if index == 0 else None)[0] for index in range(82)]
@@ -423,11 +423,11 @@ def test_dream_sends_redacted_feedback_windows_highlights_and_source_totals(onli
     assert "[邮箱]" in request and "[手机号]" in request and "请保留特例" in request
     payload = json.loads(request)
     assert {row["memory_id"] for row in payload["feedbacks"]} == {*recent[:80], older_note, overflow_note}
-    assert payload["feedbacks"][0]["score"] == 0.67 and payload["feedbacks"][0]["sources"][0]["source"] == "wechat_mp"
+    assert payload["feedbacks"][0]["score"] == 0.67 and payload["feedbacks"][0]["sources"][0]["source"] == "coolapk"
     assert [row["memory_id"] for row in payload["highlights"]] == highlights[:20]
     assert all(len(row["content_excerpt"]) <= 500 for row in payload["highlights"])
     assert payload["source_votes"] == [
-        {"source": "wechat_mp", "upvotes": 0, "downvotes": 84},
+        {"source": "coolapk", "upvotes": 0, "downvotes": 84},
         {"source": "xiaoheihe", "upvotes": 1, "downvotes": 1},
     ]
     assert result["preference_notes"][0]["source_ids"] == [older_note, highlights[0]]

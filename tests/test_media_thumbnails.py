@@ -24,10 +24,10 @@ def encode(image, format, **kwargs):
     return data.getvalue()
 
 
-@pytest.mark.parametrize("host", ["res.wx.qq.com", "wx.qlogo.cn", "mmbiz.qlogo.cn"])
-def test_wechat_cdn_hosts_allowed(client, db, monkeypatch, host):
-    url = f"https://{host}/t/wx_fed/we-emoji/res/assets/Expression/Expression_80@2x.png"
-    media_id = db.register_media(url, "wechat_mp")
+@pytest.mark.parametrize("host", ["hdslb.com", "coolapk.com", "qpic.cn"])
+def test_cdn_hosts_allowed(client, db, monkeypatch, host):
+    url = f"https://{host}/assets/Expression/Expression_80@2x.png"
+    media_id = db.register_media(url, "coolapk")
     data = encode(Image.new("RGBA", (40, 40), (255, 0, 0, 128)), "PNG")
     monkeypatch.setattr(media_cache.security, "public_addresses", lambda _: ("8.8.8.8",))
 
@@ -43,10 +43,12 @@ def test_wechat_cdn_hosts_allowed(client, db, monkeypatch, host):
     assert response.content == data
 
 
-def test_rss_filters_inline_wechat_emoji():
-    assert image_url("//res.wx.qq.com/t/wx_fed/we-emoji/res/assets/Expression/smile.png?x=2") == ""
-    assert image_url("https://res.wx.qq.com/photos/a.png?tag=/we-emoji/#fragment") == (
-        "https://res.wx.qq.com/photos/a.png?tag=/we-emoji/"
+def test_rss_filters_tracking_pixels():
+    assert image_url("//example.test/assets/1x1.png?x=2") == ""
+    assert image_url("https://example.test/beacon/tracking-pixel.gif") == ""
+    assert image_url("https://example.test/pixel.jpg?width=1&height=1") == ""
+    assert image_url("https://example.test/photos/a.png?tag=pixel#fragment") == (
+        "https://example.test/photos/a.png?tag=pixel"
     )
 
 

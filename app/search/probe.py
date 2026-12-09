@@ -16,7 +16,7 @@ from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 from ..config import Settings
-from ..db import (Database, _blacklist_key, _norm_tier_id, _tg_url_channel_id, blocked_channel_matcher,
+from ..db import (Database, _blacklist_key, _norm_tier_id, blocked_channel_matcher,
                   blocked_raw_probe_urls_for_conn, canonical_probe_url, collect_attribution_item_ids, deep_merge_meta,
                   event_corroboration, event_sources, filter_blocked_attribution, has_attributable_survival, now,
                   parse_utc, source_channels)
@@ -25,7 +25,7 @@ from ..memory.reflect import CONSTITUTION_PROMPT_LIMIT
 from ..pipeline.analyze import MAGPIE_ERRORS, Analyzer
 from ..pipeline.consolidate import extract_consolidation_blocks, prune_blocked_consolidation
 from ..pipeline.grounding import SENTENCE_BREAK, check_grounding, grounded_entities
-from ..pipeline.sanitize import is_chat_group, json_value, redact, source_display_label, strip_url_trailing
+from ..pipeline.sanitize import json_value, redact, source_display_label, strip_url_trailing
 from .local import (
     _BARE_URL,
     _IS_HIGH_TIER_SQL,
@@ -361,37 +361,6 @@ def _has_high_tier(
     return allow_snapshot_tier and (event.get("channel_tier") == "high" or meta.get("channel_tier") == "high")
 
 
-def _is_tg_broadcast_only(
-    event: dict,
-    meta: dict,
-    live_items: list[dict],
-    sources: list[dict],
-    perspectives: list[dict],
-    chat_channels: list[dict],
-    channels: dict[str, set[str]],
-    *,
-    high_channels: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
-    channel_tiers: Mapping[tuple[str, str], str] | None = None,
-    has_channel_records: bool = False,
-    has_raw_chat_channels: bool = False,
-) -> bool:
-    if len(channels) > 1:
-        return False
-    if any(src != "tg_group" for src in channels) or any(item["source"] != "tg_group" for item in live_items):
-        return False
-    if _has_high_tier(
-        event, meta, sources, live_items, perspectives, chat_channels, set(high_channels),
-        allow_snapshot_tier=not has_channel_records and not has_raw_chat_channels,
-        channel_tiers=channel_tiers,
-    ):
-        return False
-    if any(item["source"] == "tg_group" and is_chat_group(item) for item in live_items):
-        return False
-    if not has_channel_records and event.get("tg_broadcast_only") is False:
-        return False
-    return bool(set(channels) == {"tg_group"} or (not has_channel_records and event.get("source") == "tg_group"))
-
-
 def _meets_gate(
     event: dict,
     meta: dict,
@@ -447,11 +416,7 @@ def _meets_gate(
         )
     if sources_count >= 2:
         return True
-    return channel_count >= 3 and not _is_tg_broadcast_only(
-        event, meta, live_items, sources, perspectives, chat_channels, channels,
-        high_channels=high_channels, channel_tiers=channel_tiers,
-        has_channel_records=has_channel_records, has_raw_chat_channels=has_raw_chat,
-    )
+    return channel_count >= 3
 
 
 def _in_cooldown(meta: dict, cutoff: datetime) -> bool:
@@ -536,7 +501,7 @@ def select_probe_candidates(settings: Settings, db: Database, notes: MarkdownSto
             return src
         return ""
 
-    eligible: list[tuple[dict, tuple[str, str] | None, str, bool, bool]] = []
+    eligible: list[tuple[dict, tuple[str, str] | None, str, bool]] = []
     for event_id, event in ordered.items():
         saved = current.get(event_id, {})
         if event_id in recent or saved.get("status", event.get("status", "active")) != "active":
@@ -563,7 +528,7 @@ def select_probe_candidates(settings: Settings, db: Database, notes: MarkdownSto
             report_meta_clean.pop("story_link", None)
         if saved and (saved_has_attr or event_id in db_items_events):
             for key in (
-                "sources", "chat_channels", "channel_tier", "tg_broadcast_only",
+                "sources", "chat_channels", "channel_tier",
                 "source_summary", "distinct_sources", "distinct_channels",
             ):
                 event_snapshot.pop(key, None)
@@ -586,18 +551,12 @@ def select_probe_candidates(settings: Settings, db: Database, notes: MarkdownSto
             pinned=pinned, high_channels=high_channels, channel_tiers=channel_tiers, blocked=blocked,
             extra_blocked_items=extra_blocked, has_db_items=has_db_items,
         ):
-            sources, live_items, perspectives, chat_channels, has_channel_records, has_raw_chat, _ = _eligible_event_parts(
+            sources, live_items, perspectives, chat_channels, has_channel_records, _, _ = _eligible_event_parts(
                 merged_event, merged_meta, event_items, blocked, extra_blocked, has_db_items=has_db_items,
             )
             item_highlighted = any(item["highlighted"] for item in live_items)
             highlighted = item_highlighted if has_db_items else bool(
                 merged_event.get("highlighted") or merged_event.get("is_highlighted") or item_highlighted
-            )
-            channels = source_channels(chain(sources, live_items, perspectives, chat_channels))
-            tg_broadcast_only = _is_tg_broadcast_only(
-                merged_event, merged_meta, live_items, sources, perspectives, chat_channels, channels,
-                high_channels=high_channels, channel_tiers=channel_tiers,
-                has_channel_records=has_channel_records, has_raw_chat_channels=has_raw_chat,
             )
             eligible.append((
                 event, topic_key,
@@ -605,45 +564,36 @@ def select_probe_candidates(settings: Settings, db: Database, notes: MarkdownSto
                     event, sources, live_items, perspectives, chat_channels,
                     has_channel_records=has_channel_records,
                 ),
-                highlighted or pinned, tg_broadcast_only,
+                highlighted or pinned,
             ))
 
     candidates = []
     chosen_ids: set[str] = set()
     source_counts: dict[str, int] = defaultdict(int)
-    tg_broadcast_probes = 0
-    deferred: list[tuple[dict, tuple[str, str] | None, str, bool]] = []
+    deferred: list[tuple[dict, tuple[str, str] | None, str]] = []
 
-    for event, topic_key, primary_src, priority_override, tg_broadcast_only in eligible:
+    for event, topic_key, primary_src, priority_override in eligible:
         if topic_key in cooled_topics:
             continue
         if not priority_override and primary_src and source_counts[primary_src] >= 1:
-            deferred.append((event, topic_key, primary_src, tg_broadcast_only))
-            continue
-        if not priority_override and tg_broadcast_only and tg_broadcast_probes >= 1:
+            deferred.append((event, topic_key, primary_src))
             continue
         candidates.append(event)
         chosen_ids.add(_event_id(event))
         if primary_src:
             source_counts[primary_src] += 1
-        if not priority_override and tg_broadcast_only:
-            tg_broadcast_probes += 1
         if topic_key:
             cooled_topics.add(topic_key)
         if len(candidates) == cap:
             return candidates
 
-    for event, topic_key, _, tg_broadcast_only in deferred:
+    for event, topic_key, _ in deferred:
         if len(candidates) == cap:
             break
         if _event_id(event) in chosen_ids or topic_key in cooled_topics:
             continue
-        if tg_broadcast_only and tg_broadcast_probes >= 1:
-            continue
         candidates.append(event)
         chosen_ids.add(_event_id(event))
-        if tg_broadcast_only:
-            tg_broadcast_probes += 1
         if topic_key:
             cooled_topics.add(topic_key)
     return candidates
@@ -979,7 +929,6 @@ def probe_event(settings: Settings, db: Database, notes: MarkdownStore | None, a
             and (
                 u in raw_blocked_urls
                 or canonical_probe_url(u) in raw_blocked_urls
-                or ((tg_cid := _tg_url_channel_id(u)) and blocked({"source": "tg_group", "channel_id": tg_cid}))
             )
         )
     ]
@@ -1097,7 +1046,6 @@ def probe_event(settings: Settings, db: Database, notes: MarkdownStore | None, a
                 item.url and (
                     item.url in commit_blocked_urls
                     or canonical_probe_url(item.url) in commit_blocked_urls
-                    or ((tg_cid := _tg_url_channel_id(item.url)) and latest_blocked({"source": "tg_group", "channel_id": tg_cid}))
                 )
             )
             and all(

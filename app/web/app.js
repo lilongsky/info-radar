@@ -139,15 +139,14 @@ function icon(name, className = "icon") {
 
 const sourceLabels = new Map([
   ["bilibili", "B站"], ["coolapk", "酷安"], ["xiaoheihe", "小黑盒"],
-  ["wechat_mp", "公众号"], ["wechat_group", "微信"], ["qq_group", "QQ"],
-  ["tg_group", "TG"], ["xiaohongshu", "小红书"], ["email", "邮件"], ["manual", "我的投喂"],
+  ["qq_group", "QQ"], ["xiaohongshu", "小红书"], ["email", "邮件"], ["manual", "我的投喂"],
 ]);
 const sourceGlyphs = new Map([
-  ["bilibili", "B"], ["coolapk", "酷"], ["xiaoheihe", "盒"], ["wechat_mp", "公"], ["wechat_group", "微"],
-  ["qq_group", "Q"], ["tg_group", "T"], ["xiaohongshu", "红"], ["email", "@"], ["manual", "投"],
+  ["bilibili", "B"], ["coolapk", "酷"], ["xiaoheihe", "盒"],
+  ["qq_group", "Q"], ["xiaohongshu", "红"], ["email", "@"], ["manual", "投"],
 ]);
 const chatChannelLabels = new Map([
-  ["wechat_group", "微信群"], ["qq_group", "QQ 群"], ["tg_group", "TG 群／频道"],
+  ["qq_group", "QQ 群"],
 ]);
 const memoryTypeLabels = new Map([
   ["preferences", "偏好规则"], ["entities", "实体记忆"], ["topics", "主题笔记"], ["feedbacks", "反馈偏好"],
@@ -675,12 +674,10 @@ function renderProse(text, skipTitle) {
   return box;
 }
 
-const chatGroupSources = new Set(["qq_group", "wechat_group"]);
+const chatGroupSources = new Set(["qq_group"]);
 
 function isChatItem(item) {
-  if (!item?.source) return false;
-  if (chatGroupSources.has(item.source)) return true;
-  return item.source === "tg_group" && item.extra?.tg_kind !== "channel";
+  return Boolean(item?.source && chatGroupSources.has(item.source));
 }
 
 function speakerTone(author) {
@@ -3525,21 +3522,15 @@ collectRefresh.addEventListener("click", async () => {
 
 /* Watermarks Health, Collapsible Groups & Local Blacklist */
 const watermarkGroupsStorageKey = "radar-watermark-groups-open";
-const collapsibleWatermarkSources = new Set(["wechat_group", "qq_group", "wechat_mp", "tg_group", "email"]);
+const collapsibleWatermarkSources = new Set(["qq_group", "email"]);
 const blacklistableSources = new Set(chatChannelLabels.keys());
-const watermarkGroupOrder = ["wechat_group", "qq_group", "wechat_mp", "tg_group", "email"];
+const watermarkGroupOrder = ["qq_group", "email"];
 const watermarkGroupTitles = new Map([
-  ["wechat_group", "微信群"],
   ["qq_group", "QQ 群"],
-  ["wechat_mp", "微信公众号"],
-  ["tg_group", "Telegram 群/频道"],
   ["email", "邮箱账户"],
 ]);
 const watermarkGroupUnits = new Map([
-  ["wechat_group", "个群"],
   ["qq_group", "个群"],
-  ["wechat_mp", "个公众号"],
-  ["tg_group", "个群/频道"],
   ["email", "个邮箱"],
 ]);
 const watermarkGroupQueries = new Map();
@@ -3944,7 +3935,6 @@ function buildWatermarkCard(row) {
   const timeNode = element("span", prefix + lastSuccess);
   if (exact) timeNode.title = exact;
   meta.append(timeNode);
-  if (row.is_active_feed) meta.append(element("span", "we-mp-rss 主动拉取"));
   if (!row.is_sync_heartbeat && Number.isFinite(row.recent_24h_count)) {
     meta.append(element("span", `24h 入库 ${numberFormat.format(row.recent_24h_count)} 条`));
   }
@@ -4029,7 +4019,6 @@ watermarkToggleAllBtn.addEventListener("click", () => {
 
 function watermarkPriority(row) {
   if (row.is_sync_heartbeat) return 0;
-  if (row.is_active_feed) return 1;
   return row.error || row.overdue ? 2 : 3;
 }
 

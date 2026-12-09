@@ -241,7 +241,6 @@ def test_backup_recovery_and_batch_collision(backup, vector):
     doc = verify_files(BATCH, radar, vectors)
     assert doc["qdrant_status"] == ("healthy" if vector else "disabled") and doc["qdrant_reason"] is None
     assert bool(doc["qdrant_collections"]) == vector
-    assert not doc["wewe_rss_dbs"]
     # A same-second run must leave the original published contents intact.
     (repo / ".env").write_text("MEMORY_VECTOR_ENABLED=false\nNEW=1\n")
     assert run().returncode != 0
@@ -254,6 +253,14 @@ def test_backup_recovery_and_batch_collision(backup, vector):
     (radar / "env.backup").write_text("damaged")
     with pytest.raises(ValueError, match="SHA-256"):
         verify_files(BATCH, radar, vectors)
+    if vector:
+        col_name, snap_info = next(iter(doc["qdrant_collections"].items()))
+        snapshot = vectors / "collections" / col_name / snap_info["file"]
+        snap_bytes = snapshot.read_bytes()
+        snapshot.write_bytes(b"damaged qdrant snapshot")
+        with pytest.raises(ValueError, match="SHA-256"):
+            verify_files(BATCH, radar, vectors)
+        snapshot.write_bytes(snap_bytes)
 
 
 @pytest.mark.parametrize("curl_exit", [22, 52], ids=["http-503", "empty-reply"])
@@ -275,134 +282,6 @@ def test_backup_starts_unavailable_engine_with_gui_running(backup):
     result = run("engine_down")
     assert result.returncode == 0, result.stderr
     assert (nas / "orb-started").is_file() and ptr.read_text().strip() == BATCH
-
-
-def test_backup_snapshots_each_telegram_session_and_excludes_account_locks(backup):
-    repo, nas, ptr, run = backup
-    sessions = repo / "data/sessions"
-    sessions.mkdir()
-    markers = {"tg_radar.session": 42, "tg_acc_0123abcd.session": 99}
-    with ExitStack() as stack:
-        writers = {}
-        for name, marker in markers.items():
-            writer = stack.enter_context(closing(sqlite3.connect(sessions / name)))
-            writers[name] = writer
-            writer.execute("PRAGMA journal_mode=WAL")
-            writer.execute("PRAGMA wal_autocheckpoint=0")
-            writer.execute("CREATE TABLE marker(value)")
-            writer.execute("INSERT INTO marker VALUES (?)", (marker,))
-            writer.commit()
-            assert (sessions / f"{name}-wal").stat().st_size > 0
-        for name in (".collect.lock", ".digest.lock"):
-            (repo / "data" / name).touch()
-        for name in (".tg-session.lock", ".tg-session-acc_0123abcd.lock"):
-            lock = stack.enter_context((repo / "data" / name).open("ab"))
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        result = run()
-        assert result.returncode == 0, result.stderr
-        assert ptr.read_text().strip() == BATCH
-        mirror = nas / "info-radar/runs" / BATCH / "data_mirror"
-        assert not list(mirror.glob(".*.lock"))
-        restored = mirror / "sessions"
-        assert {p.name for p in restored.iterdir()} == set(markers)
-        for name, marker in markers.items():
-            with closing(sqlite3.connect((restored / name).as_uri() + "?immutable=1", uri=True)) as db:
-                assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-                assert db.execute("SELECT value FROM marker").fetchall() == [(marker,)]
-            assert writers[name].execute("SELECT value FROM marker").fetchall() == [(marker,)]
-
-
-def test_backup_snapshots_we_mp_rss_databases_and_state(backup):
-    repo, nas, ptr, run = backup
-    data = repo / "data/we-mp-rss"
-    (data / "archive").mkdir(parents=True)
-    for directory in ("cache", "weread-chrome-profile", "logs"):
-        cache = data / directory
-        cache.mkdir()
-        (cache / "scratch.db").write_bytes(b"transient data")
-    state_files = {"wx.lic": b"token_data: {}\n", "key.lic": b"encrypted cookie fixture"}
-    for name, content in state_files.items():
-        (data / name).write_bytes(content)
-
-    with closing(sqlite3.connect(data / "db.db")) as writer:
-        writer.execute("PRAGMA journal_mode=WAL")
-        writer.execute("PRAGMA wal_autocheckpoint=0")
-        writer.execute("CREATE TABLE marker(value)")
-        writer.execute("INSERT INTO marker VALUES (42)")
-        writer.commit()
-        assert (data / "db.db-wal").stat().st_size > 0
-        with closing(sqlite3.connect(data / "archive/db.db")) as archive:
-            archive.execute("CREATE TABLE marker(value)")
-            archive.execute("INSERT INTO marker VALUES (17)")
-            archive.commit()
-
-        result = run()
-        assert result.returncode == 0, result.stderr
-        assert ptr.read_text().strip() == BATCH
-        assert writer.execute("SELECT value FROM marker").fetchall() == [(42,)]
-
-    radar, vectors = (nas / side / "runs" / BATCH for side in ("info-radar", "infra-qdrant"))
-    doc = verify_files(BATCH, radar, vectors)
-    assert set(doc["we_mp_rss_dbs"]) == {"db.db", "archive/db.db"}
-    assert doc["we_mp_rss_state_files"] == {
-        name: hashlib.sha256(content).hexdigest() for name, content in state_files.items()
-    }
-    assert not (radar / "data_mirror/we-mp-rss").exists()
-    snapshots = radar / "we_mp_rss_db"
-    assert {p.relative_to(snapshots).as_posix() for p in snapshots.rglob("*") if p.is_file()} == set(doc["we_mp_rss_dbs"])
-    for name, value in (("db.db", 42), ("archive/db.db", 17)):
-        with closing(sqlite3.connect((snapshots / name).as_uri() + "?immutable=1", uri=True)) as db:
-            assert db.execute("SELECT value FROM marker").fetchall() == [(value,)]
-    for name, content in state_files.items():
-        path = radar / "we_mp_rss_state" / name
-        assert path.read_bytes() == content
-        assert path.stat().st_mode & 0o777 == 0o600
-
-    for path in (snapshots / "archive/db.db", radar / "we_mp_rss_state/wx.lic"):
-        content = path.read_bytes()
-        path.write_bytes(b"damaged snapshot")
-        with pytest.raises(ValueError, match="SHA-256"):
-            verify_files(BATCH, radar, vectors)
-        path.write_bytes(content)
-
-
-def test_backup_verifies_legacy_manifest_and_wewe_db(backup):
-    repo, nas, _, run = backup
-    source = repo / "data/wewe-rss/wewe-rss.db"
-    source.parent.mkdir()
-    with closing(sqlite3.connect(source)) as writer:
-        writer.execute("CREATE TABLE marker(value)")
-        writer.commit()
-    result = run()
-    assert result.returncode == 0, result.stderr
-
-    radar, vectors = (nas / side / "runs" / BATCH for side in ("info-radar", "infra-qdrant"))
-    manifest = json.loads((radar / "manifest.json").read_text())
-    for new_key in ("we_mp_rss_dbs", "we_mp_rss_state_files", "qdrant_status", "qdrant_reason"):
-        manifest.pop(new_key)
-    for side in (radar, vectors):
-        (side / "manifest.json").write_text(json.dumps(manifest))
-    assert set(verify_files(BATCH, radar, vectors)["wewe_rss_dbs"]) == {source.name}
-    snapshot = vectors / "collections/info_radar_events" / manifest["qdrant_collections"]["info_radar_events"]["file"]
-    contents = snapshot.read_bytes()
-    snapshot.write_bytes(b"damaged legacy Qdrant snapshot")
-    with pytest.raises(ValueError, match="SHA-256"):
-        verify_files(BATCH, radar, vectors)
-    snapshot.write_bytes(contents)
-    (radar / "wewe_rss_db" / source.name).write_bytes(b"damaged legacy snapshot")
-    with pytest.raises(ValueError, match="SHA-256"):
-        verify_files(BATCH, radar, vectors)
-
-
-@pytest.mark.parametrize("name", ["sessions/telegram.session", "we-mp-rss/archive/db.db"])
-def test_invalid_source_database_blocks_publication(backup, name):
-    repo, nas, ptr, run = backup
-    source = repo / "data" / name
-    source.parent.mkdir(parents=True)
-    source.write_bytes(b"not a database")
-    result = run()
-    assert result.returncode != 0 and ptr.read_text().strip() == PREVIOUS
-    assert not (nas / "info-radar/runs" / BATCH).exists()
 
 
 def test_incremental_backup_detects_same_size_same_mtime_changes(backup):
@@ -477,12 +356,6 @@ def test_backup_publishes_truth_when_qdrant_degrades(backup, failure, reason, de
 
 def test_degraded_backup_verifies_each_truth_file(backup):
     repo, nas, _, run = backup
-    for name in ("wewe-rss/source.db", "we-mp-rss/archive/source.db"):
-        path = repo / "data" / name
-        path.parent.mkdir(parents=True)
-        with closing(sqlite3.connect(path)) as writer:
-            writer.execute("CREATE TABLE marker(value)")
-    (repo / "data/we-mp-rss/wx.lic").write_text("license fixture")
     note = repo / "data/memory/topics/example.md"
     note.parent.mkdir(parents=True)
     note.write_text("Memory fixture")
@@ -493,8 +366,7 @@ def test_degraded_backup_verifies_each_truth_file(backup):
     doc = verify_files(BATCH, radar, vectors)
     assert doc["qdrant_status"] == "degraded"
     assert set(doc["memory_files"]) == {"data_mirror/memory/topics/example.md"}
-    for name in ("radar.db", "env.backup", "wewe_rss_db/source.db", "we_mp_rss_db/archive/source.db",
-                 "we_mp_rss_state/wx.lic", "config_mirror/test.yaml", *doc["memory_files"]):
+    for name in ("radar.db", "env.backup", "config_mirror/test.yaml", *doc["memory_files"]):
         path = radar / name
         contents = path.read_bytes()
         path.write_bytes(b"damaged truth file")

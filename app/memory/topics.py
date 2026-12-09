@@ -14,12 +14,12 @@ from itertools import islice
 import httpx
 
 from ..config import Settings
-from ..db import (Database, _norm_tier_id, blocked_channel_matcher, deep_merge_meta, event_sources,
+from ..db import (Database, blocked_channel_matcher, deep_merge_meta, event_sources,
                   filter_blocked_attribution, has_attributable_survival, parse_utc, stable_id)
 from ..pipeline.analyze import MAGPIE_ERRORS, Analyzer, _clip, _line
 from ..pipeline.consolidate import _tokenize
 from ..pipeline.grounding import check_grounding
-from ..pipeline.sanitize import is_chat_group, is_tg_broadcast_item, json_value, redact
+from ..pipeline.sanitize import json_value, redact
 from .markdown_store import (MarkdownStore, MemoryNote, bounded_topic_sources, close_open_fences, split_topic_manual,
                              topic_manual_markdown, topic_timeline_entries)
 from .reflect import CONSTITUTION_PROMPT_LIMIT, LOCAL_ZONE
@@ -28,7 +28,6 @@ from .retriever import MemoryRetriever
 log = logging.getLogger(__name__)
 _LINK_BATCH_SIZE = 5
 _DREAM_TOPIC_LIMIT = 15
-_DREAM_TG_BROADCAST_LIMIT = 4
 _VECTOR_EVENT_LIMIT = 5
 _STATUS_HEADING = re.compile(r"^## 现状与定性[ \t]*$", re.M)
 _TIMELINE_LINE = re.compile(r"- \d{4}-\d{2}-\d{2}：[ \t]*\S")
@@ -79,7 +78,6 @@ class _Event:
     entities: dict[str, str]
     terms: set[str]
     platforms: frozenset[str] = frozenset()
-    tg_broadcast_only: bool = False
     eligible_item_ids: frozenset[str] = frozenset()
 
     @property
@@ -149,7 +147,6 @@ def _load_events(db: Database, rows: Sequence[dict]) -> dict[str, _Event]:
         WHERE r.status='active' AND ei.event_id IN (SELECT value FROM json_each(?))
         """, (event_ids_json,)):
         linked_items[row["event_id"]].append(row)
-    tg_tiers = db.channel_tier_map(["tg_group"])
     is_blocked = blocked_channel_matcher(db.list_blacklisted_channels())
     events = {}
     for row in rows:
@@ -180,39 +177,10 @@ def _load_events(db: Database, rows: Sequence[dict]) -> dict[str, _Event]:
                 source for entry in (*sources, *items, *perspectives, *chat_channels)
                 if isinstance(source := entry.get("source"), str) and source
             )
-            has_non_tg = any(platform != "tg_group" for platform in platforms)
-            saved_tg_cids = {
-                iid: scid.strip()
-                for entry in saved_sources
-                if isinstance(entry, dict)
-                and entry.get("source") == "tg_group"
-                and isinstance(iid := entry.get("item_id") or entry.get("memory_id"), str) and iid
-                and isinstance(scid := entry.get("channel_id"), str) and scid.strip()
-            }
-            has_high_tg = any(
-                entry.get("source") == "tg_group" and (
-                    tg_tiers[("tg_group", cid)] == "high"
-                    if ("tg_group", cid := _norm_tier_id(
-                        "tg_group",
-                        str(entry.get("channel_id") or "").strip()
-                        or saved_tg_cids.get(entry.get("item_id") or entry.get("memory_id"), ""),
-                    )) in tg_tiers
-                    else entry.get("tier") == "high"
-                )
-                for entry in (*sources, *items, *perspectives, *chat_channels)
-            )
-            has_tg_group = any(item.get("source") == "tg_group" and is_chat_group(item) for item in items)
-            tg_broadcast_only = (
-                platforms == frozenset({"tg_group"})
-                and not has_non_tg
-                and not has_high_tg
-                and not has_tg_group
-                and (not items or all(is_tg_broadcast_item(item) for item in items))
-            )
             events[event_id] = _Event(
                 event_id, title, summary, created_at, key_points,
                 meta, entities[event_id],
-                set(_tokenize(f"{title}\n{summary}")), platforms, tg_broadcast_only,
+                set(_tokenize(f"{title}\n{summary}")), platforms,
                 frozenset(item["memory_id"] for item in items if isinstance(item.get("memory_id"), str)),
             )
     return events
@@ -385,8 +353,6 @@ def _apply_link(db: Database, notes: MarkdownStore, event: _Event, decision: dic
                 story_topics = {key: _story_topic_id(json_value(value, {})) for key, value in rows.items()}
                 entry = _topic_for_create(entries, event.memory_id, base, live_related, story_topics)
                 if entry is None:
-                    if all(item.tg_broadcast_only for item in live_linked) and len({item.day for item in live_linked}) < 2:
-                        return None
                     title = _clip(_line(decision.get("topic_title")), 250)
                     description = _clip(_line(decision.get("topic_description")), 500)
                     if not base or not live_related or len(live_related) != len(related_ids) or not title or not description:
@@ -695,13 +661,11 @@ def _cluster_rank(cluster: _Cluster, evidence: dict[str, _Event], positive: set[
     events = [evidence[event_id] for event_id in cluster.event_ids]
     days = {event.day for event in events}
     platforms = {platform for event in events for platform in event.platforms}
-    tg_broadcast_only = bool(events) and all(event.tg_broadcast_only for event in events)
     return (
         bool(cluster.entry and cluster.entry[1]["pinned"]),
         len((set(cluster.source_ids) | cluster.event_ids) & positive),
         len(days) > 1,
         len(platforms) >= 2,
-        not tg_broadcast_only,
         len(platforms),
         len(days),
         min(len(cluster.event_ids), 6),
@@ -717,17 +681,9 @@ def _select_dream_clusters(clusters: Iterable[_Cluster], evidence: dict[str, _Ev
         reverse=True,
     )
     selected: list[_Cluster] = []
-    tg_broadcast_count = 0
     for cluster in ranked:
         if len(selected) >= _DREAM_TOPIC_LIMIT:
             break
-        pinned = bool(cluster.entry and cluster.entry[1]["pinned"])
-        has_positive = bool((set(cluster.source_ids) | cluster.event_ids) & positive)
-        tg_broadcast_only = all(evidence[event_id].tg_broadcast_only for event_id in cluster.event_ids)
-        if tg_broadcast_only and not pinned and not has_positive:
-            if tg_broadcast_count >= _DREAM_TG_BROADCAST_LIMIT:
-                continue
-            tg_broadcast_count += 1
         selected.append(cluster)
     return selected
 

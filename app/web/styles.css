@@ -619,10 +619,7 @@ body.keyboard-open .tabbar { transform: translateY(110%); }
 [data-source="bilibili"] { --src: var(--pink); }
 [data-source="coolapk"] { --src: var(--green); }
 [data-source="xiaoheihe"] { --src: var(--indigo); }
-[data-source="wechat_mp"] { --src: #07c160; }
-[data-source="wechat_group"] { --src: var(--mint); }
 [data-source="qq_group"] { --src: var(--blue); }
-[data-source="tg_group"] { --src: var(--cyan); }
 [data-source="xiaohongshu"] { --src: var(--red); }
 [data-source="email"] { --src: var(--purple); }
 [data-source="manual"] { --src: var(--orange); }

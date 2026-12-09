@@ -52,7 +52,7 @@ def _consolidate(settings, db, *, send=None, embedder=None, events=None):
 def make_event(db):
     indices = count(1)
 
-    def make(source="tg_group", channel=None, *, channel_name=None, title=TITLE, summary=SUMMARY, score=0.80,
+    def make(source="qq_group", channel=None, *, channel_name=None, title=TITLE, summary=SUMMARY, score=0.80,
              points=POINTS, highlighted=False, meta=None, prior_items=()):
         index = next(indices)
         channel = channel or f"channel-{index}"
@@ -69,7 +69,7 @@ def make_event(db):
     return make
 
 
-def test_digest_consolidates_eight_tg_channels_before_ranking_and_fills_slots(settings, db, make_event):
+def test_digest_consolidates_eight_qq_channels_before_ranking_and_fills_slots(settings, db, make_event):
     copies = [make_event(score=0.90 - index * 0.01)[0] for index in range(8)]
     unique = [
         make_event(title=f"城市交通调度项目第 {index} 次评审", summary=f"本次评审记录了第 {index} 次运行状态。",
@@ -78,30 +78,30 @@ def test_digest_consolidates_eight_tg_channels_before_ranking_and_fills_slots(se
     ]
     moment = datetime.now(timezone.utc)
     before = digest._digest(_config(settings, CONSOLIDATE_ENABLED="false"), db, moment, "am")
-    assert before["events"] == 5
+    assert before["events"] == 18
     [saved] = db.rows("SELECT content FROM reports")
-    assert [row["memory_id"] for row in json.loads(saved["content"])["events"]] == copies[:5]
+    assert [row["memory_id"] for row in json.loads(saved["content"])["events"]] == [*copies, *unique[:10]]
 
     after = digest._digest(settings, db, moment, "am")
 
     assert after == before
     [saved] = db.rows("SELECT content FROM reports")
     events = json.loads(saved["content"])["events"]
-    assert [row["memory_id"] for row in events] == [copies[0], *unique[:4]]
+    assert [row["memory_id"] for row in events] == [copies[0], *unique[:17]]
     assert events[0]["source_summary"] == {
-        "channel_count": 8, "platform_count": 1, "platforms": ["tg_group"], "merged_count": 7,
-        "corroboration_bonus": 0.0, "spectrum": None,
+        "channel_count": 8, "platform_count": 1, "platforms": ["qq_group"], "merged_count": 7,
+        "corroboration_bonus": 0.01, "spectrum": None,
     }
     assert [row["memory_id"] for row in db.rows(
         "SELECT memory_id FROM events WHERE status='merged' AND merged_into=? ORDER BY memory_id", (copies[0],)
     )] == sorted(copies[1:])
     md = (settings.data / "reports" / f"{moment.date()}_am.md").read_text()
-    assert "> 同源多频道折叠：TG（8 个频道）" in md
+    assert "> 同源多频道折叠：QQ（8 个频道）" in md
 
 
 def test_cross_platform_merge_keeps_primary_order_and_absorbed_snapshot(settings, db, make_event):
-    absorbed, secondary = make_event(channel="TG 维护频道", score=0.82)
-    canonical, primary = make_event("coolapk", "酷安编辑", title="Hysteria v2.6.1 修复断流", score=0.75)
+    absorbed, secondary = make_event(channel="QQ 维护群", score=0.75)
+    canonical, primary = make_event("coolapk", "酷安编辑", title="Hysteria v2.6.1 修复断流", score=0.82)
     original = _event(db, absorbed)
     stale = db.rows("SELECT * FROM events")
 
@@ -115,7 +115,7 @@ def test_cross_platform_merge_keeps_primary_order_and_absorbed_snapshot(settings
     hydrated = digest.hydrate_report_event(merged, db.event_items([canonical])[canonical])
     assert hydrated["source"] == "coolapk" and hydrated["primary_url"] == primary["url"]
     assert hydrated["source_summary"] == {
-        "channel_count": 2, "platform_count": 2, "platforms": ["coolapk", "tg_group"], "merged_count": 1,
+        "channel_count": 2, "platform_count": 2, "platforms": ["coolapk", "qq_group"], "merged_count": 1,
         "corroboration_bonus": 0.03, "spectrum": None,
     }
     assert _consolidate(settings, db, events=stale)["absorbed_events"] == 0
@@ -127,7 +127,7 @@ def test_fallback_merge_excludes_blacklisted_channels_after_reanalysis(settings,
     absorbed, blocked = make_event(channel="rail-muted", channel_name="Transit Desk")
     assert db.merge_events(canonical, [absorbed], title=TITLE, summary=SUMMARY, score=0.92,
                            meta_patch={"consolidation": {"base_score": 0.9}})
-    db.blacklist_channel("tg_group", "rail-muted", "Transit Desk")
+    db.blacklist_channel("qq_group", "rail-muted", "Transit Desk")
     [(evidence, members, event_id)] = digest._recent_analysis_groups(db, [primary])
     assert [row["memory_id"] for row in evidence] == [primary["memory_id"]]
     analyzer = Mock()
@@ -136,7 +136,7 @@ def test_fallback_merge_excludes_blacklisted_channels_after_reanalysis(settings,
     analyzer.analyze_batch.assert_called_once_with([evidence], "")
 
     duplicate, secondary = make_event(channel="rail-42", channel_name="Transit Desk")
-    legacy_snapshot = {"source": "tg_group", "channel_name": " Transit  Desk ", "url": "https://example.test/old"}
+    legacy_snapshot = {"source": "qq_group", "channel_name": " Transit  Desk ", "url": "https://example.test/old"}
     db.execute("UPDATE events SET sources=json_insert(sources,'$[#]',json(?)) WHERE memory_id=?",
                (json.dumps(legacy_snapshot), duplicate))
     expected_ids = {primary["memory_id"], secondary["memory_id"]}
@@ -242,25 +242,6 @@ def test_specific_entities_reach_verifier_without_vectors_and_generic_entities_d
     assert all(_event(db, event_id)["status"] == "active" for event_id in event_ids[3:])
 
 
-def test_conflicting_wechat_mp_or_shared_items_stay_separate(settings, db, make_event):
-    short = "https://mp.weixin.qq.com/s/shared"
-    long = "https://mp.weixin.qq.com/s?__biz=publisher&mid=1234&idx="
-    first_mp, raw_a = make_event("wechat_mp", "公众号A", title=TITLE, summary=SUMMARY, points=())
-    second_mp, raw_b = make_event("wechat_mp", "公众号B", title=TITLE, summary=SUMMARY, points=())
-    for event_id, raw, suffix in [(first_mp, raw_a, "1"), (second_mp, raw_b, "2")]:
-        sources = json.dumps([
-            {"source": "wechat_mp", "channel_id": raw["channel_id"], "url": short},
-            {"source": "wechat_mp", "channel_id": raw["channel_id"], "url": long + suffix, "item_id": raw["memory_id"]},
-        ])
-        db.execute("UPDATE raw_items SET url=? WHERE memory_id=?", (long + suffix, raw["memory_id"]))
-        db.execute("UPDATE events SET sources=? WHERE memory_id=?", (sources, event_id))
-
-    embedder = Mock(embed=Mock(return_value=[[1, 1], [1, 1]]))
-    send = Mock()
-    assert _consolidate(_config(settings, MAGPIE_API_KEY="test"), db, send=send, embedder=embedder)["absorbed_events"] == 0
-    send.assert_not_called()
-
-
 def test_consolidation_keeps_topics_with_partial_item_overlap(settings, db, make_event):
     summary = "星洲网关固件更新支持离线部署，开放下载包与加密模块升级说明。"
     first, shared = make_event(title="星洲网关固件正式版开放下载", summary=summary, points=())
@@ -274,7 +255,7 @@ def test_grounded_consolidation_keeps_rumor_rebuttal_and_attribution(settings, d
     first = "内测群传闻星洲网关固件 X9 将回滚加密模块。复测记录同步到项目公告栏。"
     second = "维护者澄清星洲网关固件 X9 未回滚加密模块。复测记录同步到项目公告栏。维护者开放离线校验包下载。"
     canonical, rumour = make_event(channel="内测群", title=title, summary=first, score=0.9, points=())
-    db.set_channel_tier("tg_group", "内测群", "high")
+    db.set_channel_tier("qq_group", "内测群", "high")
     _, rebuttal = make_event("coolapk", "维护者", title=title, summary=second, points=())
     combined = first.split("。")[0] + "。" + second.split("。")[0] + "。"
     config = _config(settings, MAGPIE_API_KEY="test")
@@ -292,7 +273,7 @@ def test_grounded_consolidation_keeps_rumor_rebuttal_and_attribution(settings, d
             {"label": "维护者回应", "summary": "维护者澄清星洲网关固件 X9 未回滚加密模块", "sources": ["维护者"]},
         ],
         "platform_diffs": [
-            {"platform": "Telegram", "focus": "内测群传闻星洲网关固件 X9 将回滚加密模块", "tone": "转述"},
+            {"platform": "QQ 群", "focus": "内测群传闻星洲网关固件 X9 将回滚加密模块", "tone": "转述"},
             {"platform": "酷安", "focus": "维护者开放离线校验包下载", "tone": "实务说明"},
         ],
     }
@@ -304,7 +285,7 @@ def test_grounded_consolidation_keeps_rumor_rebuttal_and_attribution(settings, d
         events = json.loads(user)["events"]
         assert {event["channel_name"] for event in events} == {"内测群", "维护者"}
         assert {(ref["source"], ref["channel_name"]) for event in events for ref in event["sources"]} == {
-            ("tg_group", "内测群"), ("coolapk", "维护者"),
+            ("qq_group", "内测群"), ("coolapk", "维护者"),
         }
         return _answer(groups=[{
             "event_ids": [event["id"] for event in events], "title": title, "summary": combined,
@@ -330,7 +311,7 @@ def test_grounded_consolidation_keeps_rumor_rebuttal_and_attribution(settings, d
 
 
 @pytest.mark.parametrize(("second_source", "second_channel", "second_label"), [
-    ("coolapk", "维护频道", "酷安"), ("tg_group", "测评频道", "测评频道"),
+    ("coolapk", "维护频道", "酷安"), ("qq_group", "测评频道", "测评频道"),
 ], ids=["different-source", "different-channel"])
 def test_numeric_conflict_retains_supported_positions(settings, db, make_event,
                                                      second_source, second_channel, second_label):
@@ -338,7 +319,7 @@ def test_numeric_conflict_retains_supported_positions(settings, db, make_event,
     first = "星洲网关固件 X9 的订阅价格为 20 元"
     second = "星洲网关固件 X9 的订阅价格为 30 元"
     canonical, _ = make_event(channel="维护频道", title=title, summary=first, points=(), score=0.9)
-    db.set_channel_tier("tg_group", "维护频道", "high")
+    db.set_channel_tier("qq_group", "维护频道", "high")
     make_event(second_source, second_channel, title=title, summary=second, points=())
     positions = [{"source": "维护频道", "stance": first}, {"source": second_label, "stance": second}]
 
@@ -406,7 +387,7 @@ def test_numbered_series_from_one_channel_stays_separate(settings, db, make_even
 @pytest.mark.parametrize("mode", ["offline", "verifier-timeout", "verifier-declined"])
 def test_only_verifier_approval_can_merge_numeric_disagreements(settings, db, make_event, mode):
     title = "星洲网关固件 X9 订阅价格"
-    for source, price in [("tg_group", 20), ("coolapk", 30)]:
+    for source, price in [("qq_group", 20), ("coolapk", 30)]:
         make_event(source, title=title, summary=f"星洲网关固件 X9 的订阅价格为 {price} 元", points=())
     config = _config(settings, MAGPIE_API_KEY="test") if mode != "offline" else settings
     send = Mock(return_value=_answer(groups=[]))
@@ -425,7 +406,7 @@ def test_analysis_whitelists_participating_sources_and_keeps_paraphrases(setting
     paraphrase = "The scheduler will retry"
     canonical, _ = make_event(channel="Firmware Desk", title=title, score=0.9, points=(),
                               summary=f"{first_price}. The scheduler resubmits failed jobs.")
-    db.set_channel_tier("tg_group", "Firmware Desk", "high")
+    db.set_channel_tier("qq_group", "Firmware Desk", "high")
     make_event("coolapk", "测评频道", title=title, points=(),
                summary=f"{second_price}. The dispatcher can retry unsuccessful tasks.")
     model_label = " ＦＩＲＭＷＡＲＥ   desk "
@@ -475,10 +456,10 @@ def test_channel_aliases_share_one_identity_in_analysis(settings, db, make_event
             "single_source": [{"claim": second, "source": "rail-42"}],
             "conflicts": [{"point": "Weekend service", "positions": [
                 {"source": "Rail Desk", "stance": first}, {"source": alias, "stance": second},
-            ]} for alias in ("rail-42", "TG", "Telegram")],
+            ]} for alias in ("rail-42", "QQ 群", "QQ群")],
         },
         "comparison": {"stances": [
-            {"label": "Weekend service", "summary": second, "sources": ["Rail Desk", "rail-42", "TG", "Telegram"]},
+            {"label": "Weekend service", "summary": second, "sources": ["Rail Desk", "rail-42", "QQ 群", "QQ群"]},
         ]},
     }]))
 
@@ -495,10 +476,9 @@ def test_channel_aliases_share_one_identity_in_analysis(settings, db, make_event
 
 
 @pytest.mark.parametrize(("source", "supported_names", "unsupported_names"), [
-    ("tg_group", ("TG", "Telegram 频道/群", "tg_group", "来自 Telegram 的讨论"), ("Reddit", "RedditGroup")),
-    ("wechat_group", ("微信", "微信群", "微信群聊", "wechat_group", "来自微信群的讨论"),
-     ("微信公众号", "wechat_mp", "来自微信公众号的文章")),
-    ("wechat_mp", ("公众号", "微信公众号", "wechat_mp"), ("微信群", "微信群聊", "wechat_group")),
+    ("qq_group", ("QQ 群", "QQ群", "qq_group", "来自 QQ群 的讨论"), ("Reddit", "RedditGroup")),
+    ("coolapk", ("酷安", "coolapk", "来自酷安的讨论"), ("B站", "bilibili", "小黑盒")),
+    ("bilibili", ("B站", "bilibili"), ("酷安", "coolapk")),
 ])
 def test_platform_diffs_require_a_participating_platform(settings, db, make_event,
                                                        source, supported_names, unsupported_names):
@@ -522,7 +502,7 @@ def test_platform_diffs_require_a_participating_platform(settings, db, make_even
 
 def test_unsupported_analysis_items_do_not_block_grounded_merge(settings, db, make_event):
     canonical, _ = make_event(channel="维护频道", score=0.9)
-    db.set_channel_tier("tg_group", "维护频道", "high")
+    db.set_channel_tier("qq_group", "维护频道", "high")
     focus = "酷安实测关注弱网重连"
     absorbed, _ = make_event("coolapk", "酷安测评", summary=SUMMARY + focus + "。")
     single = {"claim": focus, "source": "酷安测评"}
@@ -564,7 +544,7 @@ def test_unsupported_analysis_items_do_not_block_grounded_merge(settings, db, ma
 
 def test_remerge_clears_stale_analysis_blocks(settings, db, make_event):
     canonical, _ = make_event(channel="维护频道", score=0.9, meta={"consolidation": {"extension": "retained"}})
-    db.set_channel_tier("tg_group", "维护频道", "high")
+    db.set_channel_tier("qq_group", "维护频道", "high")
     first_absorbed, _ = make_event("coolapk")
     config = _config(settings, MAGPIE_API_KEY="test")
     group = {"event_ids": ["E1", "E2"], "title": TITLE, "summary": SUMMARY, "key_points": POINTS}
@@ -578,7 +558,7 @@ def test_remerge_clears_stale_analysis_blocks(settings, db, make_event):
     old = json.loads(_event(db, canonical)["meta_json"])["consolidation"]
     assert old["verification"] and old["comparison"]
 
-    second_absorbed, _ = make_event("tg_group")
+    second_absorbed, _ = make_event("qq_group")
     assert _consolidate(config, db, send=send)["merged_groups"] == 1
 
     current = json.loads(_event(db, canonical)["meta_json"])["consolidation"]
@@ -594,10 +574,10 @@ def test_corroboration_uses_original_score_and_caps_bonus_on_later_merges(settin
     absorbed = {same_channel}
     for channel_count, source_count, bonus, source, channel in [
         (1, 1, 0.0, None, None),
-        (2, 1, 0.0, "tg_group", "tg-extra"),
+        (2, 1, 0.01, "qq_group", "qq-extra"),
         (3, 2, 0.03, "coolapk", "shared"),
-        (4, 3, 0.06, "wechat_mp", "fourth"),
-        (5, 4, 0.06, "qq_group", "fifth"),
+        (4, 3, 0.06, "bilibili", "fourth"),
+        (5, 4, 0.06, "xiaoheihe", "fifth"),
     ]:
         if source:
             absorbed.add(make_event(source, channel, score=base)[0])
@@ -620,7 +600,7 @@ def test_corroboration_tracks_new_links_and_explicit_score_updates(settings, db,
     make_event("coolapk", score=0.75)
     assert _consolidate(settings, db)["absorbed_events"] == 1
 
-    _, third = make_event("tg_group")
+    _, third = make_event("qq_group")
     db.link_event_items(canonical, [third["memory_id"]])
     linked = _event(db, canonical)
     linked_meta = json.loads(linked["meta_json"])["consolidation"]
@@ -630,7 +610,7 @@ def test_corroboration_tracks_new_links_and_explicit_score_updates(settings, db,
     db.link_event_items(canonical, [third["memory_id"]])
     assert _event(db, canonical) == linked
 
-    _, fourth = make_event("wechat_mp")
+    _, fourth = make_event("bilibili")
     db.update_event(canonical, TITLE, SUMMARY, 0.90, [fourth], key_points=POINTS,
                     meta={"consolidation": {"review_model": "v2"}})
     updated = _event(db, canonical)
@@ -640,7 +620,7 @@ def test_corroboration_tracks_new_links_and_explicit_score_updates(settings, db,
     assert (updated_meta["distinct_channels"], updated_meta["distinct_sources"]) == (4, 3)
     assert updated_meta["review_model"] == "v2" and updated_meta["perspectives"] == linked_meta["perspectives"]
 
-    fifth, _ = make_event("tg_group", score=0.81)
+    fifth, _ = make_event("qq_group", score=0.81)
     assert _consolidate(settings, db, events=[updated, _event(db, fifth)])["absorbed_events"] == 1
     assert _event(db, canonical)["score"] == 0.96
 
@@ -692,8 +672,8 @@ def test_highlights_are_split_before_verification_and_feedback_and_entities_move
 
 @pytest.mark.parametrize("mode", ["offline", "transport", "ungrounded"])
 def test_only_unavailable_verifier_uses_conservative_fallback(settings, db, make_event, mode):
-    canonical, _ = make_event(channel="high-tg", score=0.87)
-    db.set_channel_tier("tg_group", "high-tg", "high")
+    canonical, _ = make_event(channel="high-qq", score=0.87)
+    db.set_channel_tier("qq_group", "high-qq", "high")
     duplicate, _ = make_event("coolapk")
     unrelated, _ = make_event("coolapk", title="Hysteria v2.6.1 网关测速记录",
                               summary="Hysteria v2.6.1 的安卓网关测速，记录不同设备的丢包表现。", points=())
@@ -767,14 +747,14 @@ def test_existing_database_migrates_columns_foreign_key_and_source_profiles(tmp_
     with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
         database.execute("UPDATE events SET merged_into='missing' WHERE memory_id='legacy'")
     database.execute("INSERT INTO source_profiles(source,channel_id,channel_name,updated_at) VALUES (?,?,?,?)",
-                     ("tg_group", "001", "频道", now()))
+                     ("qq_group", "001", "频道", now()))
     [profile] = database.rows("SELECT * FROM source_profiles")
     assert profile["tags_json"] == "[]" and profile["spectrum_json"] == "{}" and profile["source_kind"] == "auto"
     assert database.rows("PRAGMA foreign_key_check") == []
 
 
 def test_merge_preserves_legacy_source_snapshots_without_item_links(db):
-    primary = {"source": "tg_group", "channel_name": "旧频道", "url": "https://example.test/legacy"}
+    primary = {"source": "qq_group", "channel_name": "旧频道", "url": "https://example.test/legacy"}
     secondary = {"source": "coolapk", "channel_name": "归档频道", "url": "https://example.test/archive"}
     for event_id, sources in [("canonical", [primary]), ("absorbed", [secondary, primary])]:
         db.execute("INSERT INTO events(memory_id,title,summary,score,sources,created_at) VALUES (?,?,?,?,?,?)",
@@ -788,7 +768,7 @@ def test_merge_preserves_legacy_source_snapshots_without_item_links(db):
 
 @pytest.mark.parametrize("has_matching_raw", [False, True])
 def test_event_sources_preserves_distinct_channel_ids_for_matching_snapshot_fields(has_matching_raw):
-    saved = {"source": "tg_group", "channel_id": "rail-old", "channel_name": "Rail Desk", "author": None,
+    saved = {"source": "qq_group", "channel_id": "rail-old", "channel_name": "Rail Desk", "author": None,
              "timestamp": "2026-11-30T08:00:00+00:00", "url": "https://example.test/rail"}
     items = [{**saved, "memory_id": "new-item", "channel_id": "rail-new"}]
     if has_matching_raw:
@@ -813,8 +793,8 @@ def test_metadata_extensions_survive_merging_digest_snapshots_and_detail(setting
         "spectrum": {"axes": {"language": "zh"}},
         "vendor_extension": {"flags": {"secondary": True}},
     }
-    canonical, primary = make_event(channel="high-tg", score=0.84, meta=canonical_meta)
-    db.set_channel_tier("tg_group", "high-tg", "high")
+    canonical, primary = make_event(channel="high-qq", score=0.84, meta=canonical_meta)
+    db.set_channel_tier("qq_group", "high-qq", "high")
     absorbed, _ = make_event("coolapk", meta=absorbed_meta)
     patch = {"spectrum": {"axes": {"editorial": {"confidence": 0.7}}}}
     expected = {
@@ -836,7 +816,7 @@ def test_metadata_extensions_survive_merging_digest_snapshots_and_detail(setting
     snapshot_overlay = {"vendor_extension": {"snapshot": {"future": ["kept"]}}}
     snapshot = {**hydrated, "meta": snapshot_overlay, "source_summary": {**hydrated["source_summary"], "extra_axis": 5}}
     legacy = {"memory_id": "old-snapshot", "title": "旧条目", "summary": "历史快照。",
-              "sources": [{"source": "tg_group", "channel_name": name} for name in ("旧频道 A", "旧频道 B")]}
+              "sources": [{"source": "qq_group", "channel_name": name} for name in ("旧频道 A", "旧频道 B")]}
     snapshot_only = {
         "memory_id": "future-snapshot", "classification": ["future-format"], "meta": {"snapshot_only": True},
         "source_summary": {"channel_count": 3, "platform_count": 2, "platforms": ["manual", "coolapk"],
@@ -853,7 +833,7 @@ def test_metadata_extensions_survive_merging_digest_snapshots_and_detail(setting
         assert updated["meta"] == deep_merge_meta(meta, snapshot_overlay)
         assert updated["classification"] == expected["classification"]
         assert updated["source_summary"] == snapshot["source_summary"]
-        assert old["source_summary"] == {"channel_count": 2, "platform_count": 1, "platforms": ["tg_group"],
+        assert old["source_summary"] == {"channel_count": 2, "platform_count": 1, "platforms": ["qq_group"],
                                          "merged_count": 0, "corroboration_bonus": 0.0, "spectrum": None}
         assert old["meta"] == {} and old["classification"] is None
         assert future["classification"] == snapshot_only["classification"] and future["meta"] == snapshot_only["meta"]
@@ -865,8 +845,8 @@ def test_metadata_extensions_survive_merging_digest_snapshots_and_detail(setting
 
 
 def test_merge_rolls_back_and_reanalysis_cannot_rewrite_absorbed_rows(settings, db, make_event):
-    canonical, prim = make_event(channel="high-tg", score=0.9)
-    db.set_channel_tier("tg_group", "high-tg", "high")
+    canonical, prim = make_event(channel="high-qq", score=0.9)
+    db.set_channel_tier("qq_group", "high-qq", "high")
     absorbed, secondary = make_event("coolapk")
     original = _event(db, absorbed)
     before = db.rows("SELECT * FROM event_items")
@@ -989,7 +969,7 @@ def test_reanalyze_recent_reserves_model_input_for_a_37_hour_old_correction(sett
 
 
 def _topic(channel, item_id, title=TITLE, summary=SUMMARY, score=0.7):
-    return ChatTopic("tg_group", channel, channel, Analysis(title, summary, score), (item_id,))
+    return ChatTopic("qq_group", channel, channel, Analysis(title, summary, score), (item_id,))
 
 
 @pytest.mark.parametrize(("override", "effort"), [(None, "low"), ("true", "high")])
@@ -1019,12 +999,12 @@ def test_reduce_packs_clusters_into_parallel_batches_with_explicit_thinking(sett
         return _answer(events=list(by_title.values()))
 
     analyzer = Analyzer(config, Mock(retrieve=Mock(return_value=[])), send)
-    events, note = reduce_chat_topics(analyzer, topics, "", scanned_channels=5, telegram_channels=5)
+    events, note = reduce_chat_topics(analyzer, topics, "", scanned_channels=5)
 
     assert sorted(map(len, requests)) == [1, 2, 2]
     assert any({row["channel_id"] for row in request} == {"one", "two"} for request in requests)
     assert [row.item_ids for row in events] == [("other-a",), ("other-c",), ("a", "b"), ("other-b",)]
-    assert note == "已扫描 5 个 Telegram 来源、提炼 4 项高价值话题"
+    assert note == "已扫描 5 个群聊、提炼 4 项高价值话题"
 
 
 def test_map_fallback_deduplicates_distinct_items_and_protects_shared_item_topics():
@@ -1066,7 +1046,7 @@ def test_reduce_preserves_missed_and_rejected_high_scores_without_reviving_drops
         ("low_score", "环保小组举办回收活动", 0.44),
     ]
     item_ids = db.ingest([(IngestItem.model_validate({
-        "source": "tg_group", "channel_id": channel, "channel_name": channel, "message_id": channel,
+        "source": "qq_group", "channel_id": channel, "channel_name": channel, "message_id": channel,
         "timestamp": moment - timedelta(minutes=1), "content": title,
     }), "") for channel, title, _ in rows])
     topics = [_topic(channel, item_id, title, f"今早{title}。", score)
@@ -1124,9 +1104,9 @@ def test_reduce_batches_cluster_8000_topics_without_dense_allocations(settings, 
 def test_analysis_material_keeps_full_article_when_short_reposts_fit():
     long_article = "导语：" + ("事实细节记录。" * 1100) + "末尾关键更正。"
     rows = [
-        {"source": "wechat_mp", "channel_name": "长文号", "timestamp": "2026-11-28T08:00:00", "content": long_article},
+        {"source": "email", "channel_name": "长文号", "timestamp": "2026-11-28T08:00:00", "content": long_article},
         *[
-            {"source": "tg_group", "channel_name": f"频道{i}", "timestamp": "2026-11-28T08:01:00",
+            {"source": "qq_group", "channel_name": f"频道{i}", "timestamp": "2026-11-28T08:01:00",
              "content": f"短转载确认情况第 {i} 条。"}
             for i in range(8)
         ],
@@ -1138,7 +1118,7 @@ def test_analysis_material_keeps_full_article_when_short_reposts_fit():
 def test_remerge_clears_conflict_after_excluding_a_blacklisted_channel(settings, db, make_event):
     allowed_summary = "允许频道原文。"
     blocked_summary = "已拉黑频道敏感正文。"
-    canonical, allowed = make_event("tg_group", "allowed-ch", summary=allowed_summary, score=0.85, points=())
+    canonical, allowed = make_event("qq_group", "allowed-ch", summary=allowed_summary, score=0.85, points=())
     absorbed, blocked = make_event("coolapk", "blocked-ch", summary=blocked_summary, points=())
     meta = {
         "story_link": {"topic_title": "旧专题"},
@@ -1164,7 +1144,7 @@ def test_remerge_clears_conflict_after_excluding_a_blacklisted_channel(settings,
     analyzer = Mock()
     analyzer.analyze_batch.return_value = [Analysis(TITLE, allowed_summary, 0.85)]
     assert digest._reanalyze_groups(db, analyzer, "", [(evidence, members, group_id)]) == [canonical]
-    duplicate, repeated = make_event("tg_group", "allowed-ch", summary=allowed_summary, points=())
+    duplicate, repeated = make_event("qq_group", "allowed-ch", summary=allowed_summary, points=())
 
     assert _consolidate(settings, db)["absorbed_events"] == 1
 
@@ -1177,50 +1157,6 @@ def test_remerge_clears_conflict_after_excluding_a_blacklisted_channel(settings,
     assert {item["memory_id"] for item in detail["items"]} == {allowed["memory_id"], repeated["memory_id"]}
 
 
-def test_mp_upgrade_keeps_cross_source_evidence_and_disambiguates_shared_shortlinks(settings, db, make_event):
-    short = "https://mp.weixin.qq.com/s/shared"
-    long_base = "https://mp.weixin.qq.com/s?__biz=pub1&mid=900&idx="
-    moment = datetime.now(timezone.utc)
-
-    def mp_raw(msg_id, content, url, offset_hours=1):
-        row = IngestItem.model_validate({
-            "source": "wechat_mp", "channel_id": "mp-1", "channel_name": "测试号", "message_id": msg_id,
-            "timestamp": moment - timedelta(hours=offset_hours), "content": content, "url": url,
-        })
-        [mid] = db.ingest([(row, "")])
-        return db.rows("SELECT * FROM raw_items WHERE memory_id=?", (mid,))[0]
-
-    # Part A: MP full-text upgrade preserves already-merged non-blacklisted TG evidence
-    short_a1 = mp_raw("s1a", "星洲网关新规快讯\n短报摘要。", short, 3)
-    short_a2 = mp_raw("s1b", "星洲网关新规快讯\n短报摘要。", long_base + "1", 3)
-    mp_event = db.add_event("星洲网关新规快讯", "短报摘要。", 0.8, [short_a1, short_a2])
-    tg_event, tg_raw = make_event("tg_group", "tg-corr", title="星洲网关新规快讯", summary="TG 更正：延迟执行。", points=())
-    blocked_event, blocked_raw = make_event("coolapk", "bad-ch", title="星洲网关新规快讯", summary="黑名单内容。", points=())
-    db.blacklist_channel("coolapk", "bad-ch")
-    assert db.merge_events(mp_event, [tg_event, blocked_event], title="星洲网关新规快讯", summary="短报+更正。", score=0.82)
-
-    # Part B: Second historical article sharing the same shortlink with a distinct idx & title
-    short_b1 = mp_raw("s2a", "第二篇独立硬件评测\n" + ("正文" * 200), short, 2)
-    short_b2 = mp_raw("s2b", "第二篇独立硬件评测\n原文", long_base + "2", 2)
-    second_event = db.add_event("第二篇独立硬件评测", "第二篇摘要。", 0.75, [short_b1, short_b2])
-
-    since = (moment - timedelta(days=1)).isoformat()
-    full_1 = mp_raw("full-1", "星洲网关新规快讯\n" + ("详细条款解析。" * 160), long_base + "1", 0)
-    match_2 = mp_raw("match-2", "第二篇独立硬件评测\n短转载补充。", short, 0)
-    new_groups, upgrades = digest._prepare_wechat_mp(db, [full_1, match_2], since)
-    assert new_groups == [] and len(upgrades) == 1 and upgrades[0].event_id == mp_event
-    evidence_ids = {row["memory_id"] for row in upgrades[0].evidence}
-    assert {full_1["memory_id"], short_a1["memory_id"], tg_raw["memory_id"]}.issubset(evidence_ids)
-    assert blocked_raw["memory_id"] not in evidence_ids
-    assert match_2["memory_id"] in {row["memory_id"] for row in db.event_items([second_event])[second_event]}
-
-    # Ambiguous shortlink with no matching historical title stays as a new group instead of mis-attaching
-    ambig = mp_raw("ambig", "完全不同的第三篇文章\n仅带共享短链。", short, 0)
-    ambig_groups, ambig_upgrades = digest._prepare_wechat_mp(db, [ambig], since)
-    assert ambig_upgrades == []
-    assert [row["memory_id"] for group in ambig_groups for row in group] == [ambig["memory_id"]]
-
-
 def test_chat_fallback_perspectives_preserve_channel_claims_across_consolidation(settings, db, monkeypatch, make_event):
     moment = datetime.now(timezone.utc)
     rows = [
@@ -1228,8 +1164,8 @@ def test_chat_fallback_perspectives_preserve_channel_claims_across_consolidation
         ("ch-b", "星洲网关新版本发布计划", "频道 B 称星洲网关新版本没有暂停上线，按期推送。", 0.72),
     ]
     item_ids = db.ingest([(IngestItem.model_validate({
-        "source": "tg_group", "channel_id": ch, "channel_name": ch, "message_id": ch,
-        "timestamp": moment - timedelta(minutes=2), "content": body, "url": f"https://t.me/{ch}/1",
+        "source": "qq_group", "channel_id": ch, "channel_name": ch, "message_id": ch,
+        "timestamp": moment - timedelta(minutes=2), "content": body, "url": f"https://example.test/{ch}/1",
     }), "") for ch, _, body, _ in rows])
     topics = [_topic(ch, mid, title, body, score) for (ch, title, body, score), mid in zip(rows, item_ids, strict=True)]
     mapped = MapResult(topics, set(item_ids), {(t.source, t.channel_id) for t in topics})
@@ -1243,7 +1179,7 @@ def test_chat_fallback_perspectives_preserve_channel_claims_across_consolidation
     [chat_event] = db.rows("SELECT * FROM events WHERE status='active'")
 
     extra, _ = make_event("coolapk", "cool-ch", title="星洲网关新版本发布计划",
-                          summary="酷安讨论星洲网关新版本已经暂停上线。", points=(), score=0.6)
+                          summary="酷安讨论星洲网关新版本已经暂停上线。", points=(), score=0.9)
     assert _consolidate(settings, db)["absorbed_events"] == 1
     perspectives = {entry["channel_name"]: entry["summary"] for entry in db.get_event_detail(extra, OWNER)["perspectives"]}
     assert perspectives == {
@@ -1251,17 +1187,6 @@ def test_chat_fallback_perspectives_preserve_channel_claims_across_consolidation
         "ch-b": "频道 B 称星洲网关新版本没有暂停上线，按期推送。",
         "cool-ch": "酷安讨论星洲网关新版本已经暂停上线。",
     }
-
-
-def test_consolidate_allows_distinct_mp_publishers_but_blocks_same_push_indexes(settings, db, make_event):
-    long_a = "https://mp.weixin.qq.com/s?__biz=pubA&mid=100&idx=1"
-    long_b = "https://mp.weixin.qq.com/s?__biz=pubB&mid=200&idx=1"
-    ev_a, raw_a = make_event("wechat_mp", "公众号A", score=0.85)
-    ev_b, raw_b = make_event("wechat_mp", "公众号B", score=0.80)
-    db.execute("UPDATE raw_items SET url=? WHERE memory_id=?", (long_a, raw_a["memory_id"]))
-    db.execute("UPDATE raw_items SET url=? WHERE memory_id=?", (long_b, raw_b["memory_id"]))
-    assert _consolidate(settings, db)["absorbed_events"] == 1
-    assert _event(db, ev_b)["merged_into"] == ev_a
 
 
 def test_sparse_mode_computes_full_cosine_and_highlight_pair_sims(monkeypatch):
@@ -1292,14 +1217,14 @@ def test_sparse_mode_finds_entity_matches_without_indexed_lexical_terms(monkeypa
 
 
 def test_legacy_sources_without_channel_id_consistent_counts_and_perspectives(settings, db):
-    primary = {"source": "tg_group", "channel_id": "", "channel_name": "旧频道A", "url": "https://example.test/a"}
-    secondary = {"source": "tg_group", "channel_id": "", "channel_name": "旧频道B", "url": "https://example.test/b"}
+    primary = {"source": "qq_group", "channel_id": "", "channel_name": "旧频道A", "url": "https://example.test/a"}
+    secondary = {"source": "qq_group", "channel_id": "", "channel_name": "旧频道B", "url": "https://example.test/b"}
     for eid, src in [("canon", primary), ("abs", secondary)]:
         db.execute("INSERT INTO events(memory_id,title,summary,score,sources,created_at) VALUES (?,?,?,?,?,?)",
                    (eid, TITLE, SUMMARY, 0.8, json.dumps([src]), now()))
     assert _consolidate(settings, db)["absorbed_events"] == 1
     detail = db.get_event_detail("canon", OWNER)
-    assert detail["score"] == 0.8
+    assert detail["score"] == 0.81
     assert detail["meta"]["consolidation"]["distinct_channels"] == 2
     assert {(p["channel_name"], p["url"]) for p in detail["perspectives"]} == {
         ("旧频道A", "https://example.test/a"), ("旧频道B", "https://example.test/b"),

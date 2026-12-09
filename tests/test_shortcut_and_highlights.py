@@ -200,14 +200,14 @@ def test_digest_isolates_highlights_in_top_bucket_without_quota_eviction(setting
     ]
     db.ingest([(it, "") for it in normal_items])
 
-    # 3 highlighted items via shortcut API (including one with wechat_mp-like url & note)
+    # 3 highlighted items via shortcut API (including bilibili url & note)
     with TestClient(create_app(configured), base_url="https://radar.test") as client:
         for idx in range(3):
             res = client.post(
                 "/api/ingest/shortcut",
                 headers=_ingest_headers(configured),
                 data={
-                    "text": f"手动投喂重要情报 {idx} 号 https://mp.weixin.qq.com/s/test_{idx}",
+                    "text": f"手动投喂重要情报 {idx} 号 https://www.bilibili.com/video/BV1xx411c7mD?p={idx}",
                     "note": f"重点跟进 {idx}",
                 },
             )
@@ -235,7 +235,7 @@ def test_digest_isolates_highlights_in_top_bucket_without_quota_eviction(setting
         assert len(hl_events) == 3
         assert len(reg_events) == 2
         assert all(ev["user_note"].startswith("重点跟进") for ev in hl_events)
-        assert all(ev["shared_app"] == "微信" for ev in hl_events)
+        assert all(ev["shared_app"] == "B站" for ev in hl_events)
         assert latest_report["content"]["overview"]["by_source"][0]["source"] == "manual"
 
 

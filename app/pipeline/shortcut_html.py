@@ -21,24 +21,20 @@ _BLOCKS = {"article", "br", "div", "li", "main", "p", "section", "tr", "figure",
     f"h{index}" for index in range(1, 7)
 }
 _REGIONS = {"title", "h1", "body", "main", "article", "p", "pre", "blockquote"}
-_CONTENT_REGIONS = {"article", "main", "wechat_body", "xhs_body", "bilibili_body", "tg_body", "tg_description"}
+_CONTENT_REGIONS = {"article", "main", "xhs_body", "bilibili_body"}
 _SIGNIFICANT_IDS = {
-    "js_content": "wechat_body", "activity-name": "wechat_title", "js_name": "wechat_author",
     "article-content": "bilibili_body", "read-article-holder": "bilibili_body", "opus-module-content": "bilibili_body",
     "note-text": "xhs_body", "detail-desc": "xhs_body", "detail-title": "xhs_title",
-    "tgme_widget_message_text": "tg_body", "tgme_widget_message_owner_name": "tg_author",
-    "tgme_page_title": "tg_title", "tgme_page_description": "tg_description",
 }
 _INITIAL_STATE = re.compile(r"(?:window\s*\.\s*)?__INITIAL_STATE__\s*=\s*")
 _JS_VALUE = re.compile(r'"(?:\\.|[^"\\])*"|\bundefined\b')
-_PHOTO_URL = re.compile(r"url\(\s*['\"]?([^'\")]+)")
 _SELF_LINK = re.compile(r"\[(https?://[^\]\s]+)\]\(\1\)")
 _WALL_TITLE = re.compile(
-    r"(?:小红书(?:\s*-\s*你的生活兴趣社区)?|小红书网页端|微信公众平台|安全验证|访问受限|登录|请先登录"
+    r"(?:小红书(?:\s*-\s*你的生活兴趣社区)?|小红书网页端|安全验证|访问受限|登录|请先登录"
     r"|图文分享\s*-\s*酷安|小黑盒|just a moment[.…]*|(?:please )?sign in|log in|access denied|enable javascript|x|twitter)"
     r"[!！。\s]*\Z", re.I,
 )
-_SHELL = re.compile(r"<script\b|telegram-widget\.js|\b(?:enable|turn on) javascript\b|\bjust a moment\.{1,3}|"
+_SHELL = re.compile(r"<script\b|\b(?:enable|turn on) javascript\b|\bjust a moment\.{1,3}|"
                     r"checking your browser before accessing|you need to enable javascript", re.I)
 _APP_WALL = re.compile(r"请用酷安手机APP\s*扫码查看详情|^(?:返回\s+)?立即下载小黑盒APP\s+3亿steam玩家必备应用"
                        r"|^App 内打开\s+小黑盒\s+高能玩家聚集地\s+打开看看\s*$", re.I)
@@ -165,9 +161,6 @@ class ShortcutHTML(HTMLParser):
             if tag == "img" and any(region.kind in _CONTENT_REGIONS for region in self._regions):
                 if image := attrs.get("data-src") or attrs.get("src"):
                     self.images.append(image)
-            elif "tgme_widget_message_photo_wrap" in classes:
-                if photo := _PHOTO_URL.search(attrs.get("style") or ""):
-                    self.images.append(photo[1])
             if tag not in _VOID and len(self._regions) < 200:
                 selectors = [attrs.get("id", ""), *classes]
                 kind = next((_SIGNIFICANT_IDS[name] for name in selectors if name in _SIGNIFICANT_IDS), "")

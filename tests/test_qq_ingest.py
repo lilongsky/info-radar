@@ -53,18 +53,15 @@ def _write_heartbeat(inbox, prefix, payload):
 
 
 def test_dropzone_accepts_zero_item_heartbeat(settings, db, inbox, heartbeat):
-    status = heartbeat["sources"]["qq_group"]
-    heartbeat["sources"].update(wechat_group=status, wechat_mp={**status, "enabled": False})
     path = _write_heartbeat(inbox, "empty", heartbeat)
 
     assert dropzone.collect(settings, db) == {"accepted": 0, "processed": 1, "failed": 0, "heartbeats": 1}
     assert not path.exists() and json.loads((inbox / "processed" / path.name).read_bytes()) == heartbeat
     assert db.rows("SELECT * FROM raw_items") == []
     assert db.rows("SELECT * FROM channel_watermarks ORDER BY source") == [
-        {"source": source, "channel_id": "__offline_sync__", "channel_name": label,
+        {"source": "qq_group", "channel_id": "__offline_sync__", "channel_name": "QQ 群离线同步（MacBook）",
          "last_success": "2026-11-27T04:00:00.123456+00:00", "expected_interval_hours": 26.0,
          "error": None, "cursor": None, "alert_at": None}
-        for source, label in (("qq_group", "QQ 群离线同步（MacBook）"), ("wechat_group", "微信群离线同步（MacBook）"))
     ]
 
 
@@ -150,21 +147,17 @@ def test_dropzone_failed_heartbeat_preserves_success_and_alert_until_recovery(se
     failed_status = {**heartbeat["sources"]["qq_group"], "ok": False}
     _write_heartbeat(inbox, "failure", {
         **heartbeat, "scanned_at": "2026-11-27T06:00:00Z", "expected_interval_hours": 30,
-        "sources": {"qq_group": {**failed_status, "error": "  联系 13800138000 或 owner@example.com  "},
-                    "wechat_mp": {**failed_status, "error": "   "}},
+        "sources": {"qq_group": {**failed_status, "error": "  联系 13800138000 或 owner@example.com  "}},
     })
     assert dropzone.collect(settings, db)["heartbeats"] == 1
     query = "SELECT * FROM channel_watermarks ORDER BY source"
-    [qq, mp] = db.rows(query)
+    [qq] = db.rows(query)
     assert qq == {**saved, "expected_interval_hours": 30, "error": "联系 [手机号] 或 [邮箱]"}
-    assert mp == {"source": "wechat_mp", "channel_id": "__offline_sync__", "channel_name": "公众号离线同步（MacBook）",
-                  "last_success": None, "expected_interval_hours": 30, "error": "MacBook 离线同步失败",
-                  "cursor": None, "alert_at": None}
 
     _write_heartbeat(inbox, "recovered", {**heartbeat, "scanned_at": "2026-11-27T07:00:00Z"})
     assert dropzone.collect(settings, db)["heartbeats"] == 1
     assert db.rows(query) == [
-        {**saved, "last_success": "2026-11-27T07:00:00+00:00", "error": None, "alert_at": None}, mp,
+        {**saved, "last_success": "2026-11-27T07:00:00+00:00", "error": None, "alert_at": None},
     ]
 
 
@@ -206,7 +199,7 @@ def _dashboard_headers(settings):
     return {"Tailscale-User-Login": "owner@example.test", "X-Radar-Token": settings.get("PWA_ACCESS_TOKEN")}
 
 
-@pytest.mark.parametrize(("source", "kind"), [("qq_group", "PNG"), ("wechat_group", "JPEG"), ("wechat_mp", "WEBP")])
+@pytest.mark.parametrize(("source", "kind"), [("qq_group", "PNG"), ("coolapk", "JPEG"), ("manual", "WEBP")])
 def test_dropzone_caches_image_and_preserves_other_pending_references(settings, db, item, inbox, monkeypatch,
                                                              caplog, source, kind):
     media = inbox / "media"
@@ -285,10 +278,10 @@ def test_dropzone_separates_bad_lines_and_skips_only_bad_images(settings, db, it
     bad_image = {"ref": "data:image/png;base64,invalid!"}
     good_image = {"ref": str(image), "ocr_text": "供应方识别文字"}
     mixed = {**item, "source": "qq_group", "content": "保留群聊讨论正文", "images": [bad_image, good_image]}
-    mp_post = {**item, "source": "wechat_mp", "message_id": "article", "content": "保留公众号正文"}
+    article_post = {**item, "source": "coolapk", "message_id": "article", "content": "保留文章正文"}
     bad_json = b"{\r\n"
-    bad_schema = b'{"source":"wechat_group"}\r\n'
-    submitted = _jsonl(mixed) + bad_json + _jsonl(mp_post) + bad_schema
+    bad_schema = b'{"source":"qq_group"}\r\n'
+    submitted = _jsonl(mixed) + bad_json + _jsonl(article_post) + bad_schema
     (inbox / "pending/mixed.jsonl").write_bytes(submitted)
 
     with TestClient(create_app(settings)) as client:
@@ -305,7 +298,7 @@ def test_dropzone_separates_bad_lines_and_skips_only_bad_images(settings, db, it
     [asset] = db.rows("SELECT media_id,local_path FROM media_assets")
     assert Path(asset["local_path"]).is_file() and not image.exists()
     [article, chat] = db.rows("SELECT content,media_json,ocr_text FROM raw_items ORDER BY message_id")
-    assert article["content"] == mp_post["content"] and article["media_json"] == "[]"
+    assert article["content"] == article_post["content"] and article["media_json"] == "[]"
     assert chat["content"] == mixed["content"] and chat["ocr_text"] == "供应方识别文字"
     assert [ref["media_id"] for ref in json.loads(chat["media_json"])] == [asset["media_id"]]
     assert "Skipping rejected ingest image 1 from qq_group" in caplog.text
@@ -357,7 +350,7 @@ def test_dropzone_moves_oversize_files_whole(settings, db, item, inbox, monkeypa
 def test_reingest_merges_media_without_overwriting_existing_item(settings, db, item, inbox):
     first = _picture(inbox / "media/first.png", seed=5, size=(260, 230))
     second = _picture(inbox / "media/second.png", seed=6, size=(250, 220))
-    source = "wechat_group"
+    source = "qq_group"
     legacy = CollectedItem(**{**item, "source": source}, ocr_text="早期索引文字", extra={"tag": "保留"})
     [memory_id] = db.ingest([(legacy, "")])
     for image, text in ((first, "首张截图文字"), (second, "第二张截图文字"), (first, "首张截图文字")):
@@ -376,7 +369,7 @@ def test_reingest_merges_media_without_overwriting_existing_item(settings, db, i
     assert len(db.rows("SELECT * FROM media_assets")) == 2
 
 
-@pytest.mark.parametrize(("source", "label"), [("qq_group", "QQ"), ("wechat_group", "微信")])
+@pytest.mark.parametrize(("source", "label"), [("qq_group", "QQ")])
 def test_chat_analysis_uses_group_context_and_backfills_long_slice(settings, db, item, inbox, monkeypatch, source, label):
     cfg = replace(settings, values={**settings.values, "MAGPIE_BASE_URL": "https://magpie.example.test/v1",
                                     "MAGPIE_API_KEY": "test-key"})
@@ -438,13 +431,13 @@ def test_chat_analysis_uses_group_context_and_backfills_long_slice(settings, db,
     memory = MemoryRetriever(cfg, db, MarkdownStore(cfg.memory, db))
     analyzer = Analyzer(cfg, memory, send=respond)
     assert analyzer.analyze(pending).title == "推理引擎动态批处理压测"
-    analyzer.analyze([row, {**row, "source": "wechat_mp"}])
+    analyzer.analyze([row, {**row, "source": "coolapk"}])
     analyzer.analyze([{**row, "channel_id": "discovery"}])
     assert prompts == [CHAT_GROUP_SYSTEM, SYSTEM, SERENDIPITY_SYSTEM]
 
 
 def test_digest_considers_up_to_90_candidates(settings, db, item):
-    sources = ("email", "coolapk", "xiaoheihe", "tg_group", "qq_group", "wechat_group", "wechat_mp")
+    sources = ("email", "coolapk", "xiaoheihe", "qq_group", "bilibili", "xiaohongshu", "manual")
     timestamp = datetime.now(timezone.utc) - timedelta(minutes=2)
     rows = [IngestItem.model_validate({
         **item, "source": source, "message_id": str(index), "timestamp": timestamp - timedelta(seconds=index),

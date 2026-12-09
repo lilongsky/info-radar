@@ -16,21 +16,20 @@ from itertools import chain, groupby
 import numpy as np
 
 from ..config import Settings
-from ..db import Database, _blacklist_key, _norm_tier_id, blocked_channel_matcher, collect_attribution_item_ids, deep_merge_meta, event_corroboration, event_sources, filter_blocked_attribution, has_attributable_survival
-from ..memory.dedup import wechat_mp_article_key
+from ..db import Database, _blacklist_key, blocked_channel_matcher, collect_attribution_item_ids, deep_merge_meta, event_corroboration, event_sources, filter_blocked_attribution, has_attributable_survival
 from ..memory.entities import update_entities
 from ..memory.reflect import CONSTITUTION_PROMPT_LIMIT, split_constitution_feedback
 from ..memory.source_profiles import default_ecosystem_profile
 from .analyze import MAGPIE_ERRORS, PREFERENCE_FACTS, Analyzer, _clean, _clip, _distinct, _line
 from .embed import Embedder
 from .grounding import check_grounding, grounded_entities, has_content_overlap
-from .sanitize import is_chat_group, is_tg_broadcast_item, json_value, redact, source_display_label
+from .sanitize import json_value, redact, source_display_label
 
 log = logging.getLogger(__name__)
 
 CONSOLIDATE_SYSTEM = (
     f"你是个人信息雷达的跨来源新闻整合编辑。constitution 只用于理解关注重点。{PREFERENCE_FACTS}"
-    "输入是一组语义相近的候选事件（可能来自 Telegram、QQ群、微信群、酷安、小黑盒、公众号、B站等不同渠道）。"
+    "输入是一组语义相近的候选事件（可能来自 QQ群、酷安、小黑盒、小红书、B站、邮件等不同渠道）。"
     "请严格判断哪些事件报道的是【同一件具体新闻、公告或事实】，并将它们合并；"
     "若只是共享同一个泛实体（如同一家公司、同一款游戏或同一种药物）但属于不同事件或不同议题，必须保持拆开，切勿强行合并。"
     "数字或日期有出入时，判断来源是否仍在报道同一事件。不同批次、场次或版本应分别保留。"
@@ -60,10 +59,7 @@ _NUMBER_RE = re.compile(r"\d+(?:[.．]\d+)*")
 _DENSE_CLUSTER_LIMIT = 1000
 _SPARSE_NEIGHBOR_LIMIT = 128
 _SOURCE_ALIASES = {
-    "tg_group": ("Telegram",),
     "qq_group": ("QQ群",),
-    "wechat_group": ("微信群", "WeChat Group"),
-    "wechat_mp": ("微信公众号", "WeChat MP", "WeChat Official Account"),
 }
 _ChannelKey = tuple[str, str]
 _ChannelIdentity = tuple[str, str, str]
@@ -91,7 +87,6 @@ class EventCandidate:
     has_feedback: bool
     meta: dict
     created_at: str
-    is_tg_broadcast_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -110,13 +105,7 @@ def _source_key(value: object) -> str:
 
 
 def _channel_key(entry: dict) -> _ChannelKey:
-    src = _source_key(entry.get("source"))
-    raw_cid = entry.get("channel_id")
-    if src == "wechat_mp" and isinstance(raw_cid, str) and raw_cid.strip():
-        cid = " ".join(unicodedata.normalize("NFKC", raw_cid).split())
-    else:
-        cid = _source_key(raw_cid)
-    return cid, _source_key(entry.get("channel_name"))
+    return _source_key(entry.get("channel_id")), _source_key(entry.get("channel_name"))
 
 
 def _channels_by_source(sources: Sequence[dict]) -> dict[str, set[_ChannelKey]]:
@@ -554,7 +543,6 @@ def _survivor_key(candidate: EventCandidate) -> tuple:
     return (
         int(candidate.highlighted),
         int(candidate.has_feedback),
-        int(not candidate.is_tg_broadcast_only),
         candidate.base_score,
         richness,
         candidate.created_at,
@@ -697,7 +685,7 @@ def prune_blocked_consolidation(
     }
     blocked_labels.update(blocked_platform_aliases)
     blocked_only = {k for k in blocked_labels - active_labels if k}
-    blocked_plat_tokens = {k for k in blocked_platform_aliases if k != "微信"}
+    blocked_plat_tokens = set(blocked_platform_aliases)
     platform_pattern = (
         re.compile(
             "|".join(
@@ -1253,8 +1241,7 @@ def _participating_sources(
             if key == "其他来源":
                 continue
             aliases.setdefault(key, {identity: label})
-            if key != "微信":
-                platform_names.add(key)
+            platform_names.add(key)
     return aliases, platform_names
 
 
@@ -1361,7 +1348,7 @@ def _sanitize_analysis_blocks(
         if label and summary and sources:
             comparison["stances"].append({"label": label, "summary": summary, "sources": list(sources.values())})
     if platforms:
-        # Match source-specific aliases in phrases. Broad labels like 微信 require an exact match.
+        # Match source-specific aliases in phrases.
         platform_pattern = re.compile("|".join(
             (r"(?<!\w)" if name[0].isascii() else "") + re.escape(name)
             + (r"(?!\w)" if name[-1].isascii() else "")
@@ -1498,7 +1485,6 @@ def consolidate_events(
     event_ids = [row["memory_id"] for row in events]
     event_ids_json = json.dumps(event_ids)
     blocked = _blocked_channel_check(db)
-    tg_tiers = db.channel_tier_map(["tg_group"])
     items_by_event = db.event_items(event_ids, full=False)
     feedback_ids = {
         row["event_id"]
@@ -1538,41 +1524,6 @@ def consolidate_events(
         base_score = _valid_score(consolidation_meta.get("base_score"))
         if base_score is None:
             base_score = raw_score
-        source_platforms = {
-            entry.get("source") for entry in (*sources, *filtered_perspectives, *eligible_chat_channels)
-            if isinstance(entry.get("source"), str) and entry.get("source")
-        }
-        has_non_tg = (
-            any(platform != "tg_group" for platform in source_platforms)
-            or any(item.get("source") != "tg_group" for item in items)
-        )
-        saved_tg_cids = {
-            iid: scid.strip()
-            for entry in saved_sources
-            if isinstance(entry, dict)
-            and entry.get("source") == "tg_group"
-            and isinstance(iid := entry.get("item_id") or entry.get("memory_id"), str) and iid
-            and isinstance(scid := entry.get("channel_id"), str) and scid.strip()
-        }
-        has_high_tg = any(
-            entry.get("source") == "tg_group" and (
-                tg_tiers[("tg_group", cid)] == "high"
-                if ("tg_group", cid := _norm_tier_id(
-                    "tg_group",
-                    str(entry.get("channel_id") or "").strip()
-                    or saved_tg_cids.get(entry.get("item_id") or entry.get("memory_id"), ""),
-                )) in tg_tiers
-                else entry.get("tier") == "high"
-            )
-            for entry in (*sources, *items, *filtered_perspectives, *eligible_chat_channels)
-        )
-        has_tg_human_group = any(item.get("source") == "tg_group" and is_chat_group(item) for item in items)
-        is_tg_broadcast_only = (
-            bool(source_platforms or items)
-            and not has_non_tg
-            and not has_high_tg
-            and not has_tg_human_group
-        )
         candidates.append(EventCandidate(
             event_id=eid,
             title=str(row.get("title") or ""),
@@ -1586,7 +1537,6 @@ def consolidate_events(
             has_feedback=eid in feedback_ids,
             meta=meta,
             created_at=str(row.get("created_at") or ""),
-            is_tg_broadcast_only=is_tg_broadcast_only,
         ))
 
     if len(candidates) < 2:
@@ -1603,30 +1553,12 @@ def consolidate_events(
     entity_sets = [frozenset(entities_by_event.get(cand.event_id, ())) for cand in candidates]
 
     item_sets = [frozenset(item["memory_id"] for item in candidate.items) for candidate in candidates]
-    mp_keys = [
-        {key for row in candidate.sources if row.get("source") == "wechat_mp"
-         and isinstance(row.get("url"), str) and (key := wechat_mp_article_key(row["url"]))}
-        for candidate in candidates
-    ]
-
     is_email_a = [json_value(cand.meta.get("email"), {}).get("category") == "A" for cand in candidates]
-
-    def conflicting_mp_push(left_keys: set[str], right_keys: set[str]) -> bool:
-        pushes: dict[tuple[str, str], set[str]] = defaultdict(set)
-        for key in left_keys | right_keys:
-            if key.startswith("mp:"):
-                parts = key.split(":", 3)
-                if len(parts) == 4:
-                    pushes[(parts[1], parts[2])].add(parts[3])
-        return any(len(indexes) > 1 for indexes in pushes.values())
 
     def compatible(left: int, right: int) -> bool:
         if is_email_a[left] or is_email_a[right]:
             return False
-        if not item_sets[left].isdisjoint(item_sets[right]):
-            return False
-        left_keys, right_keys = mp_keys[left], mp_keys[right]
-        return not ((left_keys or right_keys) and conflicting_mp_push(left_keys, right_keys))
+        return item_sets[left].isdisjoint(item_sets[right])
 
     has_gateway = bool(settings.get("MAGPIE_API_KEY").strip())
     candidate_texts = [_candidate_text(candidate) for candidate in candidates]
@@ -1663,43 +1595,7 @@ def consolidate_events(
 
     reference, _ = split_constitution_feedback(constitution[:CONSTITUTION_PROMPT_LIMIT])
     thinking = settings.flag("CONSOLIDATE_THINKING_ENABLED", False)
-    tg_group_chat_ids = {
-        item["memory_id"]
-        for candidate in candidates
-        for item in candidate.items
-        if item.get("source") == "tg_group" and is_chat_group(item)
-    }
-    tg_broadcast_ids = sorted({
-        *(
-            item["memory_id"]
-            for candidate in candidates
-            for item in candidate.items
-            if is_tg_broadcast_item(item)
-        ),
-        *(
-            item_id
-            for candidate in candidates
-            for src in candidate.sources
-            if src.get("source") == "tg_group"
-            and isinstance(item_id := src.get("item_id"), str) and item_id
-            and item_id not in tg_group_chat_ids
-        ),
-        *(
-            item_id
-            for candidate in candidates
-            for persp in extract_consolidation_blocks(candidate.meta)["perspectives"]
-            if persp.get("source") == "tg_group"
-            for item_id in json_value(persp.get("item_ids"), [])
-            if isinstance(item_id, str) and item_id and item_id not in tg_group_chat_ids
-        ),
-    })
-    deduped_item_ids = {
-        row["item_id"]
-        for row in db.rows(
-            "SELECT item_id FROM reviewed_items WHERE disposition='deduped' AND item_id IN (SELECT value FROM json_each(?))",
-            (json.dumps(tg_broadcast_ids),),
-        )
-    } if tg_broadcast_ids else set()
+    deduped_item_ids: set[str] = set()
 
     def resolve_cluster(members: list[EventCandidate]) -> list[ResolvedGroup]:
         if has_gateway:

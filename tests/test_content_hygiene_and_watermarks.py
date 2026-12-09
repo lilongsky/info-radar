@@ -50,11 +50,10 @@ def test_strip_media_player_noise_recognizes_control_context(block):
 
 
 @pytest.mark.parametrize(("opening", "ending"), [
-    ("切换到竖屏全屏 退出全屏", "已同步到看一看 写下你的评论\n\n视频详情"),
-    ("以下视频来源于", "已同步到看一看 写下你的评论"),
+    ("切换到竖屏全屏 退出全屏", "视频详情"),
     ("以下视频来源于：广州青年", "视频详情"),
 ])
-def test_strip_media_player_noise_removes_wechat_video_card(opening, ending):
+def test_strip_media_player_noise_removes_embedded_video_card(opening, ending):
     before = "两个乘组在中国空间站会合。"
     after = "随后， 6名航天员合影留念，记录下这一时刻。"
     block = f"""{opening}
@@ -101,7 +100,7 @@ def test_strip_media_player_noise_removes_wechat_video_card(opening, ending):
 
 广州青年 已关注
 
-分享 点赞 推荐 在看
+分享 点赞 推荐
 
 {ending}"""
     assert strip_media_player_noise(f"{before}\n{block}\n\n{after}") == f"{before}\n\n{after}"
@@ -136,19 +135,19 @@ def test_strip_media_player_noise_preserves_labels_separated_from_control_block(
     assert strip_media_player_noise(text) == f"{BEFORE}\n高清\n\n{AFTER}"
 
 
-def test_strip_media_player_noise_preserves_labels_next_to_wechat_card():
+def test_strip_media_player_noise_preserves_labels_next_to_card():
     text = "功能规格如下\n高清\n\n切换到竖屏全屏 退出全屏\n\n继续播放\n\n视频详情\n流畅\n网络条件说明"
     assert strip_media_player_noise(text) == "功能规格如下\n高清\n\n流畅\n网络条件说明"
 
 
-def test_wechat_rss_strips_player_dom_before_ingestion(settings, db, monkeypatch):
-    spec = {"source": "wechat_mp", "id": "tech", "name": ACCOUNT, "url": "https://rss.example.test/wechat"}
+def test_rss_strips_player_dom_before_ingestion(settings, db, monkeypatch):
+    spec = {"source": "coolapk", "id": "tech", "name": ACCOUNT, "url": "https://rss.example.test/feed"}
     controls = "\n".join(f"<div>{label}</div>" for label in PLAYER_LINES)
     feed = f"""<rss version="2.0"><channel><title>{ACCOUNT}</title>
       <item><title>使用记录</title><guid isPermaLink="false">fixture-article</guid>
         <description><![CDATA[
           <p>{BEFORE}</p>
-          <section class="wx_video_context">
+          <section class="video_context">
             <div>以下视频来源于<br><span>{ACCOUNT}</span></div>
             {controls}
           </section>
@@ -164,7 +163,7 @@ def test_wechat_rss_strips_player_dom_before_ingestion(settings, db, monkeypatch
 
 
 def test_rss_fallback_message_id_uses_body_before_player_cleanup(settings, db, item, monkeypatch):
-    spec = {"source": "wechat_mp", "id": "tech", "name": ACCOUNT, "url": "https://rss.example.test/wechat"}
+    spec = {"source": "coolapk", "id": "tech", "name": ACCOUNT, "url": "https://rss.example.test/feed"}
     title = "使用记录"
     raw_body = f"{BEFORE}\n\n重播 分享 赞\n\n您的浏览器不支持 video 标签"
     legacy_id = hashlib.sha256((title + raw_body).encode()).hexdigest()
@@ -224,8 +223,8 @@ def test_unchanged_rss_poll_skips_media_for_pruned_entry(settings, db, monkeypat
 
 def test_event_detail_strips_player_noise_from_previously_stored_content(db, item):
     block = "\n\n".join(("以下视频来源于", ACCOUNT, *PLAYER_LINES))
-    original = f"[公众号·{ACCOUNT} 11-26 08:30] 使用记录\n{BEFORE}\n\n{block}\n\n{AFTER}"
-    article = IngestItem(**{**item, "source": "wechat_mp", "channel_id": "tech", "channel_name": ACCOUNT,
+    original = f"[酷安·{ACCOUNT} 11-26 08:30] 使用记录\n{BEFORE}\n\n{block}\n\n{AFTER}"
+    article = IngestItem(**{**item, "source": "coolapk", "channel_id": "tech", "channel_name": ACCOUNT,
                             "content": original})
     db.ingest([(article, "")])
     event_id = db.add_event("使用记录", "实测总结", 0.9, db.rows("SELECT * FROM raw_items"))
@@ -237,10 +236,9 @@ def test_event_detail_strips_player_noise_from_previously_stored_content(db, ite
 
 
 def test_initialize_clears_legacy_passive_alerts_idempotently(db):
-    passive = {(source, "offline-channel") for source in ("qq_group", "wechat_group", "wechat_mp")}
-    protected = {(source, "__offline_sync__") for source in ("qq_group", "wechat_group", "wechat_mp")}
-    protected.add(("wechat_mp", "wechat_mp_all"))
-    protected.update((source, "active-channel") for source in ("bilibili", "coolapk", "xiaoheihe", "tg_group", "email"))
+    passive = {("qq_group", "offline-channel")}
+    protected = {("qq_group", "__offline_sync__")}
+    protected.update((source, "active-channel") for source in ("bilibili", "coolapk", "xiaoheihe", "email"))
     with db.connect() as connection:
         connection.executemany(
             "INSERT INTO channel_watermarks VALUES (?,?,?,?,?,?,?,?)",
@@ -249,7 +247,7 @@ def test_initialize_clears_legacy_passive_alerts_idempotently(db):
              for index, (source, channel_id) in enumerate(sorted(passive | protected))],
         )
     db.execute("INSERT INTO channel_watermarks VALUES (?,?,?,?,?,?,?,?)",
-               ("wechat_mp", "already-passive", "静默公众号", None, None, None, None, "preserved"))
+               ("qq_group", "already-passive", "静默群聊", None, None, None, None, "preserved"))
     query = "SELECT * FROM channel_watermarks ORDER BY source, channel_id"
     expected = db.rows(query)
     for row in expected:
@@ -296,7 +294,7 @@ def test_ingest_serializes_with_concurrent_blacklist(db, item, monkeypatch):
     assert db.rows("SELECT channel_id FROM channel_watermarks") == []
 
 
-@pytest.mark.parametrize("source", ["qq_group", "wechat_group", "wechat_mp"])
+@pytest.mark.parametrize("source", ["qq_group"])
 def test_ingest_drops_passive_channel_threshold_even_for_legacy_senders(db, item, monkeypatch, source):
     stamp = "2026-11-28T00:00:00+00:00"
     monkeypatch.setattr("app.db.now", lambda: stamp)
@@ -319,15 +317,15 @@ def test_watermarks_preserves_fields_and_counts_recent_receipts_by_channel(setti
     channels = {
         ("bilibili", "shared"): ("视频动态", "B站", 1),
         ("coolapk", "hot"): ("酷安热榜", "酷安", 0),
+        ("email", "inbox"): ("邮箱订阅", "邮件", 0),
         ("qq_group", "__offline_sync__"): ("QQ 群离线同步（MacBook）", "QQ", 0),
-        ("wechat_mp", "shared"): (ACCOUNT, "公众号", 2),
-        ("wechat_mp", "other"): ("另一个公众号", "公众号", 0),
-        ("wechat_mp", "wechat_mp_all"): ("主动拉取", "公众号", 0),
+        ("qq_group", "other"): ("另一个群", "QQ", 0),
+        ("qq_group", "shared"): (ACCOUNT, "QQ", 2),
         ("xiaoheihe", "games"): ("游戏资讯", "小黑盒", 0),
     }
     arrivals = [
-        ("wechat_mp", "shared", 9), ("wechat_mp", "shared", 23), ("wechat_mp", "shared", 25),
-        ("bilibili", "shared", 2), ("wechat_mp", "other", 25), ("xiaoheihe", "games", -1),
+        ("qq_group", "shared", 9), ("qq_group", "shared", 23), ("qq_group", "shared", 25),
+        ("bilibili", "shared", 2), ("qq_group", "other", 25), ("xiaoheihe", "games", -1),
     ]
     for number, (source, channel_id, hours_ago) in enumerate(arrivals):
         name, _, _ = channels[source, channel_id]
@@ -343,7 +341,7 @@ def test_watermarks_preserves_fields_and_counts_recent_receipts_by_channel(setti
         db.mark_source(source, channel_id, name, 6, cursor="private-cursor")
     db.execute("""
         UPDATE channel_watermarks SET last_success=?, error=?, alert_at=?
-        WHERE source='wechat_mp' AND channel_id='wechat_mp_all'
+        WHERE source='email' AND channel_id='inbox'
         """, ((moment - timedelta(hours=8)).isoformat(timespec="seconds"), "upstream unavailable",
               (moment - timedelta(hours=1)).isoformat(timespec="seconds")))
 
@@ -356,13 +354,12 @@ def test_watermarks_preserves_fields_and_counts_recent_receipts_by_channel(setti
     for existing, row in zip(saved, response.json(), strict=True):
         key = existing["source"], existing["channel_id"]
         _, label, count = channels[key]
-        active_feed = key == ("wechat_mp", "wechat_mp_all")
+        overdue = key == ("email", "inbox")
         existing.pop("cursor")
-        assert row == {**existing, "overdue": active_feed, "source_label": label, "recent_24h_count": count,
+        assert row == {**existing, "overdue": overdue, "source_label": label, "recent_24h_count": count,
                        "tier": "normal",
                        "is_sync_heartbeat": key == ("qq_group", "__offline_sync__"),
-                       "is_passive_channel": key in {("wechat_mp", "shared"), ("wechat_mp", "other")},
-                       "is_active_feed": active_feed}
+                       "is_passive_channel": key in {("qq_group", "shared"), ("qq_group", "other")}}
 
 
 @pytest.mark.parametrize("fraction", [0, 123456])

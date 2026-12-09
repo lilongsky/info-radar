@@ -45,7 +45,7 @@ def test_structured_answer_still_rejects_invalid_or_non_object_payload(payload):
     ("EMS中国邮政速递物流", "谁在我身上安监控了？！\n内含EMS寄件福利", "大肥鱼你真的是串麻了",
      _answer("EMS 寄件福利与大肥鱼二创", "EMS 推文提到寄件福利，B 站字幕是女仆对白。",
              points=("热门评论讨论二创",), entities=("大肥鱼", "EMS")), "EMS"),
-], ids=["wechat-tour-vs-cop31", "wechat-ems-vs-animation"])
+], ids=["coolapk-tour-vs-cop31", "coolapk-ems-vs-animation"])
 def test_analysis_uses_only_current_items_even_when_recall_finds_another_source(
     online, db, item, monkeypatch, channel, raw, foreign, answer, anchor,
 ):
@@ -65,7 +65,7 @@ def test_analysis_uses_only_current_items_even_when_recall_finds_another_source(
     fts = Mock(side_effect=AssertionError("analysis queried full-text history"))
     monkeypatch.setattr(db, "search", fts)
     send = Mock(return_value=answer)
-    rows = [{**item, "source": "wechat_mp", "channel_name": channel, "content": raw}]
+    rows = [{**item, "source": "coolapk", "channel_name": channel, "content": raw}]
 
     result = Analyzer(settings, memory, send).analyze(rows, "优先一手来源")
 
@@ -83,7 +83,7 @@ def test_analysis_uses_only_current_items_even_when_recall_finds_another_source(
 
 
 def test_unrelated_output_without_platform_markers_falls_back(online, item):
-    rows = [{**item, "source": "wechat_mp", "content": "INSPIRATIVE 后摇巡演\n广州双专场已官宣"}]
+    rows = [{**item, "source": "coolapk", "content": "INSPIRATIVE 后摇巡演\n广州双专场已官宣"}]
     memory = Mock()
     memory.retrieve.return_value = [MemoryHit("external", "安塔利亚气候谈判", "COP31 是气候大会", ("sqlite_fts5",))]
     send = Mock(return_value=_answer("安塔利亚气候谈判", "COP31 会议未通过两份草案。"))
@@ -93,10 +93,10 @@ def test_unrelated_output_without_platform_markers_falls_back(online, item):
 
 
 def test_quoted_question_in_summary_does_not_cut_off_source_facts(online, item):
-    rows = [{**item, "source": "wechat_mp", "channel_name": "EMS中国邮政速递物流",
+    rows = [{**item, "source": "coolapk", "channel_name": "EMS中国邮政速递物流",
              "content": "谁在我身上安监控了？！\n内含EMS寄件福利"}]
-    summary = "EMS公众号发布《谁在我身上安监控了？！》，并注明内含EMS寄件福利。"
-    send = Mock(return_value=_answer("EMS公众号推送寄件福利", summary))
+    summary = "EMS官号发布《谁在我身上安监控了？！》，并注明内含EMS寄件福利。"
+    send = Mock(return_value=_answer("EMS官号推送寄件福利", summary))
 
     assert Analyzer(online, Mock(retrieve=Mock(return_value=[])), send).analyze(rows).summary == summary
 
@@ -105,7 +105,7 @@ def test_quoted_question_in_summary_does_not_cut_off_source_facts(online, item):
     ("manual", "The Atlas team rolled out a new search cache. Requests now finish 30% faster in local tests.",
      "Engineering", _answer("Atlas search gets a new cache", "Local tests show a 30% speedup for Atlas requests.",
                             points=("New search cache rolled out", "Requests ran 30% faster"), entities=("Atlas",)), SYSTEM),
-    ("wechat_mp", "广州公布国际灯光节将于12月4日举办，地点为花城广场，实行预约入场。", "广州发布",
+    ("coolapk", "广州公布国际灯光节将于12月4日举办，地点为花城广场，实行预约入场。", "广州发布",
      _answer("广州国际灯光节12月4日开幕", "灯光节将在花城广场举行，观众需预约入场。",
              points=("12月4日开幕", "花城广场需预约"), entities=("花城广场",)), SYSTEM),
     ("qq_group", "[14:04 张三]: 支持动态批处理的推理引擎新版上线。\n[14:06 李四]: 压测吞吐提高三成，尾延迟仍待确认。",
@@ -125,7 +125,7 @@ def test_grounding_accepts_normal_paraphrases(online, item, source, body, channe
 
 
 def test_analysis_discards_unrelated_key_points_and_unmentioned_entities(online, item):
-    rows = [{**item, "source": "wechat_mp", "content": "广州奥体优托邦发布泰国乐队 INSPIRATIVE 巡演。\n12月12日有广州双专场。"}]
+    rows = [{**item, "source": "coolapk", "content": "广州奥体优托邦发布泰国乐队 INSPIRATIVE 巡演。\n12月12日有广州双专场。"}]
     send = Mock(return_value=_answer("INSPIRATIVE 巡演官宣", "泰国乐队将于12月12日开广州双专场。",
                                     points=("12月12日有广州双专场", "安塔利亚未通过两份气候草案"),
                                     entities=("INSPIRATIVE", "COP31", "安塔利亚")))
@@ -139,11 +139,11 @@ def test_analysis_discards_unrelated_key_points_and_unmentioned_entities(online,
 def test_bilibili_guidance_uses_current_group_source(online, item):
     memory = Mock(retrieve=Mock(return_value=[]))
     analyzer = Analyzer(online, memory)
-    wechat = {**item, "source": "wechat_mp", "channel_id": "discovery"}
+    article = {**item, "source": "coolapk", "channel_id": "discovery"}
     video = {**item, "source": "bilibili", "extra": {"cover_ocr": "新设备实测", "subtitle_text": "延迟降低"}}
 
-    assert BILIBILI_GUIDANCE not in analyzer._prepare_analysis([wechat]).system
-    prepared = analyzer._prepare_analysis([wechat, video])
+    assert BILIBILI_GUIDANCE not in analyzer._prepare_analysis([article]).system
+    prepared = analyzer._prepare_analysis([article, video])
     assert prepared.system == SYSTEM + BILIBILI_GUIDANCE
     assert "封面文字：新设备实测" in prepared.text and "字幕摘录：延迟降低" in prepared.text
 
@@ -158,7 +158,7 @@ def test_bilibili_guidance_uses_current_group_source(online, item):
 ], ids=["single-word-summary", "single-word-title", "second-sentence", "second-sentence-with-keyword",
         "channel-only-title", "channel-only-title-and-summary"])
 def test_analysis_rejects_unsupported_title_or_summary(online, item, title, summary):
-    rows = [{**item, "source": "wechat_mp", "channel_name": "蓝海资料站",
+    rows = [{**item, "source": "coolapk", "channel_name": "蓝海资料站",
              "content": "谁在我身上安监控了？！\n内含EMS寄件福利"}]
     analyzer = Analyzer(online, Mock(retrieve=Mock(return_value=[])), Mock(return_value=_answer(title, summary)))
 
@@ -365,7 +365,7 @@ def test_grounding_checks_video_id_next_to_chinese_case_sensitively(online, item
 def test_bilibili_analysis_checks_each_supplied_video_feature(online, item, extra, attribution):
     raw = "新版固件已修复待机耗电。"
     rows = [{**item, "source": "bilibili", "content": raw, "extra": extra},
-            {**item, "source": "wechat_mp", "content": "新版固件发布，待机续航改善。"}]
+            {**item, "source": "coolapk", "content": "新版固件发布，待机续航改善。"}]
     answer = _answer("新版固件修复待机耗电", f"{attribution}{raw}")
     analyzer = Analyzer(online, Mock(retrieve=Mock(return_value=[])), Mock(return_value=answer))
 
@@ -520,7 +520,7 @@ def test_chat_reduce_rejects_topic_mismatch_and_preserves_original_map_topic(onl
     rover = Analysis("月球车完成低温测试", "月球车在低温环境运行两小时。", 0.7, ("月球车",),
                      ("月球车完成低温测试",))
     topics = [ChatTopic("qq_group", "fees", rover.title, fees, ("fee-item",)),
-              ChatTopic("wechat_group", "rover", "航天群", rover, ("rover-item",))]
+              ChatTopic("qq_group", "rover", "航天群", rover, ("rover-item",))]
     events = [{"topic_ids": cited_refs, "title": rover.title, "summary": rover.summary,
                "key_points": rover.key_points, "entities": rover.entities, "score": 0.99}]
     if valid_event:

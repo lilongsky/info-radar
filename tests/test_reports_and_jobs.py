@@ -172,7 +172,7 @@ def test_reports_clear_stale_snapshot_analysis_for_stored_events(settings, db, i
     [item_id] = db.ingest([(IngestItem.model_validate(item), "")])
     raw = db.rows("SELECT * FROM raw_items WHERE memory_id=?", (item_id,))
     event_id = db.add_event("固件发布", "固件已发布。", 0.9, raw, meta=live_meta)
-    old_summary = {"channel_count": 2, "platform_count": 2, "platforms": ["manual", "tg_group"],
+    old_summary = {"channel_count": 2, "platform_count": 2, "platforms": ["manual", "qq_group"],
                    "merged_count": 1, "corroboration_bonus": 0.02}
     old_probe = {"probed_at": "2026-11-25T08:00:00+00:00", "counts": {"local_chat": 2}, "summary": "旧补充"}
     snapshot = {
@@ -343,7 +343,7 @@ def test_overdue_notifications_aggregate_and_mark_only_after_delivery(settings, 
             [("email", str(index), f"采集源 {index}", overdue_stamp, 2, None, None, None)
              for index in range(1, pending_count + 1)] + [
                 ("email", "already-alerted", "已发告警", overdue_stamp, 2, None, None, overdue_stamp),
-                ("wechat_group", "quiet", "静默微信群", overdue_stamp, None, None, None, None),
+                ("qq_group", "quiet", "静默QQ群", overdue_stamp, None, None, None, None),
             ],
         )
     calls = []
@@ -686,7 +686,7 @@ def test_report_card_and_markdown_include_topic_and_analysis():
     meta = {"story_link": story_link, "consolidation": {
         "verification": {"conflicts": [{"point": "推送批次"}, {"point": "支持机型"}]},
         "comparison": {"stances": [{"label": "实测"}]},
-        "perspectives": [{"source": "coolapk"}, {"source": "tg_group"}],
+        "perspectives": [{"source": "coolapk"}, {"source": "qq_group"}],
     }}
     event = digest_job.hydrate_report_event({
         "memory_id": "firmware-launch", "source": "coolapk", "title": "新版固件", "summary": "固件已发布。",
@@ -719,13 +719,13 @@ def test_event_detail_includes_analysis_and_persisted_or_default_channel_profile
     [item_id] = db.ingest([(IngestItem.model_validate(item), "")])
     raw = db.rows("SELECT * FROM raw_items WHERE memory_id=?", (item_id,))
     verification = {"consensus": ["固件已发布。"]}
-    comparison = {"platform_diffs": [{"platform": "TG", "focus": "主要关注发布时间。", "tone": "快报"}]}
-    perspectives = [{"source": "tg_group", "channel_id": item["channel_id"], "summary": "固件已发布。"}]
+    comparison = {"platform_diffs": [{"platform": "QQ", "focus": "主要关注发布时间。", "tone": "快报"}]}
+    perspectives = [{"source": "qq_group", "channel_id": item["channel_id"], "summary": "固件已发布。"}]
     story_link = {"topic_id": "topic-1", "topic_title": "固件跟进", "related_event_ids": ["prev"]}
     meta = {"consolidation": {"verification": verification, "comparison": comparison, "perspectives": perspectives},
             "story_link": story_link}
     event_id = db.add_event("固件发布", "固件已发布。", 0.9, raw, ("开始推送。",), meta=meta)
-    source = {"source": "tg_group", "channel_id": item["channel_id"], "channel_name": "发布快报"}
+    source = {"source": "qq_group", "channel_id": item["channel_id"], "channel_name": "发布快报"}
     db.execute("UPDATE events SET sources=? WHERE memory_id=?", (json.dumps([
         {**source, "url": "https://example.test/first"}, {**source, "url": "https://example.test/second"},
     ]), event_id))
@@ -1194,3 +1194,32 @@ def test_latest_reports_stubs_historical_editions_and_hydrates_on_demand(setting
         assert all("summary_only" not in r and len(r["content"]["events"]) == 1 for r in all_full)
         all_full_explicit = client.get("/api/reports/latest?full_limit=3").json()
         assert all("summary_only" not in r and len(r["content"]["events"]) == 1 for r in all_full_explicit)
+
+
+def test_blocking_email_sender_during_summarize_excludes_email_actions(settings, db, monkeypatch):
+    moment = datetime.now(timezone.utc)
+    [raw_id] = db.ingest([(IngestItem.model_validate({
+        "source": "email", "channel_id": "mail@example.test", "channel_name": "Mail",
+        "message_id": "mail-action-1", "timestamp": moment - timedelta(minutes=5),
+        "content": "事务邮件待办。请处理账单。",
+    }), "")])
+    [raw_row] = db.rows("SELECT * FROM raw_items WHERE memory_id=?", (raw_id,))
+    db.add_event("待办1", "摘要1。", 0.90, [raw_row],
+                 meta={"email": {"category": "A", "resolved": False, "urgency": "high", "action_required": True}})
+    monkeypatch.setattr(Analyzer, "analyze_batch", lambda *_a, **_kw: [])
+    monkeypatch.setattr(digest_job, "map_chat_batches", lambda *_a, **_kw: ([], set(), set()))
+
+    def block_during_summarize(_self, grouped, _ref):
+        db.blacklist_channel("email", "mail@example.test", "Mail")
+        return digest_job.local_report_overview(grouped)
+
+    monkeypatch.setattr(Analyzer, "summarize_report", block_during_summarize)
+    cfg = replace(settings, values={
+        **settings.values,
+        "MAGPIE_API_KEY": "k", "MAGPIE_BASE_URL": "https://gateway.test/v1",
+        "CHAT_DISTILL_ENABLED": "false", "CONSOLIDATE_ENABLED": "false",
+        "ACTIVE_SEARCH_ENABLED": "false", "TOPIC_LINK_ENABLED": "false",
+    })
+    res = digest_job._digest(cfg, db, moment, "am")
+    assert "email_actions" not in res
+    assert not (settings.data / "reports" / f"{moment.date()}_am_email_actions.md").exists()

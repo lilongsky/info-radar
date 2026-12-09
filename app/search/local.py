@@ -8,7 +8,7 @@ from itertools import combinations, islice
 from sqlite3 import Connection, Row
 
 from ..db import UNBLOCKED_RAW_OR_SAVED_SQL, Database, _blacklist_key, _norm_tier_id, parse_utc
-from ..pipeline.sanitize import CHAT_SPEAKER_PREFIX, json_value, merge_ocr_text, strip_media_player_noise, strip_source_prefix
+from ..pipeline.sanitize import json_value, merge_ocr_text, strip_media_player_noise, strip_source_prefix
 from ..schemas import CHANNEL_TIER_SOURCES
 from .web import (
     _URL_APOSTROPHE,
@@ -220,16 +220,6 @@ def _excerpt(row: Row, limit: int, terms: Sequence[str] = ()) -> str:
     return ("…" if start else "") + excerpt + ("…" if end < len(text) else "")
 
 
-def _tg_line(row: Row, text: str) -> str:
-    body = " ".join(text.split())
-    if not body or CHAT_SPEAKER_PREFIX.match(body):
-        return body
-    moment = parse_utc(row["timestamp"])
-    author = " ".join(clean_text(row["author"]).split())[:60]
-    label = " ".join(part for part in (moment.strftime("%H:%M") if moment else "", author) if part)
-    return f"[{label}] {body}" if label else body
-
-
 def _resolved_row_channel_id(conn: Connection, row: Row) -> str:
     cid = (row["channel_id"] or "").strip() if isinstance(row["channel_id"], str) else ""
     if cid:
@@ -328,15 +318,14 @@ def _resolved_row_channel_id(conn: Connection, row: Row) -> str:
 
 
 def _same_channel_id(source: str, left: str, right: str) -> bool:
-    if source in ("xiaohongshu", "tg_group"):
+    if source == "xiaohongshu":
         return _blacklist_key(source, left)[1] == _blacklist_key(source, right)[1]
     return _norm_tier_id(source, left) == _norm_tier_id(source, right)
 
 
 def _local_hit(conn: Connection, row: Row, terms: Sequence[str], excluded: str) -> ProbeEvidence | None:
     is_chat = row["source"] in CHANNEL_TIER_SOURCES
-    is_telegram = row["source"] == "tg_group"
-    anchor = _excerpt(row, 320 if is_telegram else 1000, terms)
+    anchor = _excerpt(row, 1000, terms)
     if not anchor:
         return None
     moment = parse_utc(row["timestamp"])
@@ -344,8 +333,7 @@ def _local_hit(conn: Connection, row: Row, terms: Sequence[str], excluded: str) 
     anchor_cid = _resolved_row_channel_id(conn, row)
     contributors: tuple[dict, ...] = ()
     if is_chat and moment:
-        before, after = _chat_neighbors(conn, row, moment, excluded, minutes=10 if is_telegram else 30,
-                                        limit=6 if is_telegram else 1)
+        before, after = _chat_neighbors(conn, row, moment, excluded, minutes=30, limit=1)
         message_rows: list[tuple[Row, str]] = []
         for item in (*before, row, *after):
             cid = anchor_cid if item is row else _resolved_row_channel_id(conn, item)
@@ -353,11 +341,8 @@ def _local_hit(conn: Connection, row: Row, terms: Sequence[str], excluded: str) 
                 continue
             message_rows.append((item, cid))
         messages = [item for item, _ in message_rows]
-        neighbor_limit = 120 if is_telegram else 450
-        excerpts = [anchor if item is row else _excerpt(item, neighbor_limit) for item in messages]
-        if is_telegram:
-            excerpts = [_tg_line(item, content) for item, content in zip(messages, excerpts, strict=True)]
-        snippet = ("\n" if is_telegram else "\n\n").join(filter(None, excerpts))
+        excerpts = [anchor if item is row else _excerpt(item, 450) for item in messages]
+        snippet = "\n\n".join(filter(None, excerpts))
         contributors = tuple(
             {
                 "item_id": item["memory_id"],

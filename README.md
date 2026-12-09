@@ -243,7 +243,7 @@ uv run python -m app.jobs.digest --dry-run
 | **访问控制** | `ALLOWED_TS_USERS` / `PWA_TAILSCALE_AUTH` | Tailscale 登录账号白名单与免口令代理开关 |
 | **模型网关** | `MAGPIE_BASE_URL` / `MAGPIE_API_KEY` | Magpie 统一网关地址与密钥 |
 | **模型网关** | `LLM_MODEL_ANALYZE` / `LLM_MODEL_VISION` | 文本分析与视觉理解逻辑模型名 |
-| **群聊与暗流** | `CHAT_DISTILL_ENABLED` / `TG_DISTILL_ENABLED` | 群聊 Map-Reduce 与广播频道流提纯开关（接入对应来源时生效） |
+| **群聊与暗流** | `CHAT_DISTILL_ENABLED` | 群聊 Map-Reduce 提纯开关（接入对应来源时生效） |
 | **群聊与暗流** | `UNDERCURRENT_ENABLED` / `UNDERCURRENT_SELF_AUTHORS` | 群聊异动暗流引擎开关及去重时排除的自身发言人名称 |
 | **检索与记忆** | `ACTIVE_SEARCH_ENABLED` / `BRAVE_API_KEY` / `TAVILY_API_KEY` | 日报自动补查与主动深挖外部搜索密钥 |
 | **检索与记忆** | `MEMORY_RETRIEVAL_BACKENDS` / `QDRANT_URL` | 记忆召回后端（`markdown_index,sqlite_fts5,qdrant_vector`）与向量库地址 |
@@ -288,10 +288,10 @@ uv run python -m app.jobs.digest --dry-run
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `source` | 是 | 来源标识，例如 `manual`、`email`、`wechat_mp`、`qq_group`、`wechat_group`、`xiaoheihe`、`coolapk` |
-| `channel_id` | 是 | 频道 / 群聊 / 订阅 ID（如 `tech-blog`） |
-| `channel_name` | 是 | 展示用的频道名称 |
-| `message_id` | 是 | 频道内唯一消息 ID，用于幂等去重 |
+| `source` | 是 | 来源标识，例如 `manual`、`email`、`qq_group`、`bilibili`、`xiaoheihe`、`coolapk` |
+| `channel_id` | 是 | 来源标识 ID（如 QQ 群 ID 或 `tech-blog`） |
+| `channel_name` | 是 | 展示用的来源名称 |
+| `message_id` | 是 | 来源内唯一消息 ID，用于幂等去重 |
 | `timestamp` | 是 | **必须带时区**的 ISO-8601 时间（如 `2026-11-28T23:00:00+08:00`） |
 | `author` | 否 | 作者名称 |
 | `content` | 否 | 正文文本（最长 120,000 字符） |
@@ -338,7 +338,7 @@ curl -X POST "http://127.0.0.1:8787/api/ingest" \
   "scanned_at": "2026-11-28T14:00:00Z",
   "expected_interval_hours": 26,
   "sources": {
-    "wechat_mp": {
+    "qq_group": {
       "enabled": true,
       "ok": true,
       "exported_items": 12,

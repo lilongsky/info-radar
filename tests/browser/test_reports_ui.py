@@ -85,7 +85,7 @@ def test_phone_swipe_reveals_then_hides_the_block_button(open_app):
     button = item.locator(".watermark-swipe-btn")
     expect(button).to_be_visible()
     expect(button).to_have_attribute("tabindex", "0")
-    app.page.mouse.click(20, 400)
+    app.page.locator("#sources-group-status").click()
     expect(item).not_to_have_class("watermark-swipe-item is-swiped")
     expect(button).to_have_attribute("tabindex", "-1")
 

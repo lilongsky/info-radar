@@ -107,9 +107,9 @@ def test_memory_weekly_review_filters_and_adjusts_tiers(open_app, radar, device)
     expect(rows).to_have_count(2)
     expect(page.locator("#channel-tier-overview")).to_have_text("周度复盘 · 0 个高价值 / 2 个群")
 
-    review.locator('[data-tier-source="tg_group"]').click()
-    expect(rows).to_have_count(1)
-    expect(rows).to_contain_text("科技快讯")
+    review.locator('[data-tier-source="qq_group"]').click()
+    expect(rows).to_have_count(2)
+    expect(rows).to_contain_text(["Mac 玩家俱乐部", "开发者交流群"])
     review.locator('[data-tier-source=""]').click()
     page.fill("#channel-tier-search", "qq-1")  # 按群 ID
     expect(rows).to_have_count(1)

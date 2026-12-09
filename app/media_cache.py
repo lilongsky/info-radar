@@ -20,8 +20,7 @@ from .security import MAX_IMAGE_BYTES, MediaRejected
 logger = logging.getLogger("inforadar.media")
 
 CDN_HOSTS = ("coolapk.com", "hdslb.com", "xiaoheihe.cn", "max-c.com", "qpic.cn",
-             "sinaimg.cn", "zhimg.com", "biliimg.com", "res.wx.qq.com", "wx.qlogo.cn", "mmbiz.qlogo.cn",
-             "xhscdn.com", "xiaohongshu.com")
+             "sinaimg.cn", "zhimg.com", "biliimg.com", "xhscdn.com", "xiaohongshu.com")
 USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 MIME_TYPES = {"jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "gif": "image/gif"}

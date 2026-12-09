@@ -37,9 +37,6 @@ def image_run_budget(settings: Settings) -> list[int]:
 def image_budget_for_item(settings: Settings, item: CollectedItem, title: str = "") -> int:
     if not item.media or (item.source == "bilibili" and item.extra.get("bvid")):
         return 0
-    if item.source == "tg_group":
-        # Telegram already caps attachments at collection time, including on long chat slices.
-        return min(4, len(item.media))
     max_per_item = _nonnegative_int(settings, "IMAGE_READ_MAX_PER_ITEM", 2)
     if item.source == "xiaohongshu":
         return min(max_per_item, len(item.media))

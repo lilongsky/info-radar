@@ -18,7 +18,7 @@ from ..db import (UNBLOCKED_RAW_SQL, Database, _blacklist_key, _norm_channel_nam
                   blocked_channel_matcher, collect_attribution_item_ids, deep_merge_meta, event_corroboration,
                   event_sources, filter_blocked_attribution, filter_blocked_probe, has_attributable_survival, now,
                   parse_utc, source_channels, stable_id)
-from ..memory.dedup import conflicting_wechat_mp_keys, groups, normalized_title, wechat_mp_article_key
+from ..memory.dedup import groups
 from ..memory.entities import update_entities
 from ..memory.markdown_store import MarkdownStore, atomic_text
 from ..memory.reflect import LOCAL_ZONE, constitution
@@ -27,15 +27,14 @@ from ..memory.retriever import MemoryRetriever
 from ..memory.source_profiles import ensure_source_profiles
 from ..memory.topics import link_events_to_topics
 from ..pipeline.analyze import Analyzer, _local_analyze, _text_key, local_report_overview
-from ..pipeline.chat_distill import (_tg_broadcast_fingerprint, build_map_batches, dedup_tg_broadcast_rows,
-                                     map_chat_batches, order_chat_event_members, order_chat_perspectives,
-                                     reduce_chat_topics, screen_wechat_mp_groups, select_vision_rows)
+from ..pipeline.chat_distill import (build_map_batches, map_chat_batches, order_chat_event_members,
+                                     order_chat_perspectives, reduce_chat_topics, select_vision_rows)
 from ..pipeline.consolidate import consolidate_events, extract_consolidation_blocks, prune_blocked_consolidation
 from ..pipeline.email_triage import triage_and_evaluate_emails
 from ..pipeline.image_reader import image_budget_for_item, inline_image_refs
 from ..pipeline.ocr import COVER_VISION_PROMPT, OCR, OCRUnavailable, VISION_PROMPT, describe_image_vision
 from ..pipeline.sanitize import (CHAT_GROUP_SOURCES, SHORTCUT_UNAVAILABLE, STAT_KEYS, clean_lines,
-                                 clean_shortcut_share_text, extract_bvid, is_shortcut_url, is_tg_broadcast_item,
+                                 clean_shortcut_share_text, extract_bvid, is_shortcut_url,
                                  json_value, merge_ocr_text, normalize_hot_comments, shortcut_share_urls,
                                  source_display_label, strip_source_prefix, video_url)
 from ..pipeline.shortcut_url import enrich_shortcut_url, needs_url_enrichment
@@ -289,44 +288,6 @@ def _source_summary(
         "corroboration_bonus": float(bonus) if type(bonus) in (int, float) and 0 <= bonus <= 1 else 0.0,
         "spectrum": meta.get("spectrum", saved.get("spectrum")),
     }
-
-
-def _is_tg_broadcast_only(
-    source: str,
-    sources: list[dict],
-    items: list[dict],
-    meta: dict,
-    source_summary: dict,
-    chat_fields: dict,
-    channel_tiers: Mapping[tuple[str, str], str],
-    fallback: object = None,
-    *,
-    perspectives: Iterable[dict] | None = None,
-    chat_channels: Iterable[dict] = (),
-) -> bool:
-    if source != "tg_group":
-        return False
-    if chat_fields.get("channel_tier") == "high":
-        return False
-    if source_summary.get("platform_count", 1) > 1:
-        return False
-    eligible_perspectives = extract_consolidation_blocks(meta)["perspectives"] if perspectives is None else perspectives
-    for entry in chain(sources, items, eligible_perspectives, chat_channels):
-        if not isinstance(entry, dict):
-            continue
-        entry_source = entry.get("source")
-        if isinstance(entry_source, str) and entry_source and entry_source != "tg_group":
-            return False
-        if entry_source == "tg_group" and _resolved_channel_tier(
-            "tg_group", _text(entry.get("channel_id")).strip(), channel_tiers, entry.get("tier"),
-        ) == "high":
-            return False
-    tg_items = [item for item in items if item.get("source") == "tg_group"]
-    if tg_items:
-        return all(is_tg_broadcast_item(item) for item in tg_items)
-    if isinstance(fallback, bool):
-        return fallback
-    return True
 
 
 def _report_chat_fields(
@@ -743,11 +704,6 @@ def hydrate_report_event(event: dict, items: list[dict], *, has_full_content: bo
         "meta": meta,
         "email_meta": json_value(meta.get("email"), {}) or None,
         "source_summary": source_summary,
-        "tg_broadcast_only": _is_tg_broadcast_only(
-            source, eligible_sources, eligible_items, meta, source_summary, chat_fields,
-            tiers, None if had_blocked else event.get("tg_broadcast_only"),
-            perspectives=eligible_perspectives, chat_channels=eligible_chat_channels,
-        ),
         "classification": meta.get("classification", event.get("classification")),
         **_report_analysis_fields(meta),
         **chat_fields,
@@ -762,7 +718,7 @@ def _chat_report_rank(event: dict) -> tuple[float, float, bool]:
     return priority, score, high
 
 
-_CORE_PROTECTED_SOURCES = frozenset({"qq_group", "wechat_group", "wechat_mp", "xiaohongshu"})
+_CORE_PROTECTED_SOURCES = frozenset({"qq_group", "xiaohongshu"})
 
 
 def _select_report_events(events: list[dict], settings: Settings, db: Database,
@@ -771,15 +727,6 @@ def _select_report_events(events: list[dict], settings: Settings, db: Database,
         max_events = max(0, settings.integer("DIGEST_MAX_EVENTS", 60))
     except ValueError:
         max_events = 60
-    try:
-        tg_max_events = max(0, settings.integer("TG_REPORT_MAX_EVENTS", 8))
-    except ValueError:
-        tg_max_events = 8
-    try:
-        tg_broadcast_max = settings.integer("TG_BROADCAST_REPORT_MAX_EVENTS", 5)
-    except ValueError:
-        tg_broadcast_max = 5
-    tg_broadcast_max = max(0, min(tg_max_events, tg_broadcast_max))
     default_normal_min_score = 0.55
     try:
         normal_min_score = float(settings.get("NORMAL_CHAT_MIN_SCORE", str(default_normal_min_score)))
@@ -795,15 +742,9 @@ def _select_report_events(events: list[dict], settings: Settings, db: Database,
         source = event["source"]
         if source in tiered_sources and event.get("channel_tier") == "normal":
             coverage = event["source_summary"]
-            if source == "tg_group":
-                cross_source = coverage["platform_count"] > 1 or (
-                    not event.get("tg_broadcast_only")
-                    and max(coverage["channel_count"], len(event.get("chat_channels", ()))) > 1
-                )
-            else:
-                cross_source = max(
-                    coverage["channel_count"], coverage["platform_count"], len(event.get("chat_channels", ())),
-                ) > 1
+            cross_source = max(
+                coverage["channel_count"], coverage["platform_count"], len(event.get("chat_channels", ())),
+            ) > 1
             breakout = event["score"] >= normal_min_score or cross_source
             if not breakout and not event["highlighted"]:
                 continue
@@ -817,61 +758,26 @@ def _select_report_events(events: list[dict], settings: Settings, db: Database,
     selected_ids: set[str] = set()
     selected_by_source: dict[str, deque[dict]] = {}
     queues = {}
-    tg_pool: list[dict] = []
     for source, candidates in by_source.items():
-        if source == "tg_group":
+        if source in tiered_sources:
+            candidates.sort(key=_chat_report_rank, reverse=True)
+        else:
             candidates.sort(
-                key=lambda event: (
-                    *_chat_report_rank(event),
-                    not event.get("tg_broadcast_only"),
-                ) if source in tiered_sources else (
-                    event["score"],
-                    not event.get("tg_broadcast_only"),
-                ),
+                key=lambda event: (event["score"], event.get("timestamp") or "", event["memory_id"]),
                 reverse=True,
             )
-            tg_pool = candidates
-        else:
-            if source in tiered_sources:
-                candidates.sort(key=_chat_report_rank, reverse=True)
-            else:
-                candidates.sort(
-                    key=lambda event: (event["score"], event.get("timestamp") or "", event["memory_id"]),
-                    reverse=True,
-                )
-            if candidates:
-                queues[source] = deque(candidates)
+        if candidates:
+            queues[source] = deque(candidates)
 
     def _competition_score(source: str, event: dict) -> float:
-        base = _chat_report_rank(event)[0] if source in tiered_sources else event["score"]
-        if source == "tg_group" and event.get("tg_broadcast_only") and event.get("channel_tier") != "high":
-            return max(0.0, round(base - 0.08, 4))
-        return base
-
-    tg_broadcast_used = 0
-
-    def _pick_tg_index() -> int | None:
-        taken = len(selected_by_source.get("tg_group", ()))
-        if taken >= tg_max_events or not tg_pool:
-            return None
-        eligible = [
-            idx for idx, candidate in enumerate(tg_pool)
-            if not (candidate.get("tg_broadcast_only") and tg_broadcast_used >= tg_broadcast_max)
-        ]
-        if not eligible:
-            return None
-        if taken < 2:
-            return eligible[0]
-        return max(eligible, key=lambda idx: (_competition_score("tg_group", tg_pool[idx]), -idx))
+        return _chat_report_rank(event)[0] if source in tiered_sources else event["score"]
 
     def _pick_source_index(source: str) -> int | None:
-        if source == "tg_group":
-            return _pick_tg_index()
         queue = queues.get(source)
         if not queue:
             return None
         taken = len(selected_by_source.get(source, ()))
-        source_cap = 18 if source in CHANNEL_TIER_SOURCES else (15 if source in ("wechat_mp", "email") else 12)
+        source_cap = 18 if source in CHANNEL_TIER_SOURCES else (15 if source == "email" else 12)
         if taken >= source_cap:
             return None
         if source in _CORE_PROTECTED_SOURCES and taken < 4 and queue[0]["score"] < 0.35:
@@ -880,12 +786,12 @@ def _select_report_events(events: list[dict], settings: Settings, db: Database,
                     return idx
         return 0
 
-    # Give each source up to 2 coverage slots, protect core non-TG ecosystems up to 4 when score >= 0.35,
+    # Give each source up to 2 coverage slots, protect core ecosystems up to 4 when score >= 0.35,
     # then fill remaining budget by competition score without mutating displayed event["score"].
     order = {event["memory_id"]: index for index, event in enumerate(regular)}
 
     def _queue_key(key: str, picked_idx: int) -> tuple:
-        head = tg_pool[picked_idx] if key == "tg_group" else queues[key][picked_idx]
+        head = queues[key][picked_idx]
         taken = len(selected_by_source.get(key, ()))
         base_floor = max(0, 2 - taken)
         core_floor = max(0, 4 - taken) if key in _CORE_PROTECTED_SOURCES and head["score"] >= 0.35 else 0
@@ -900,24 +806,19 @@ def _select_report_events(events: list[dict], settings: Settings, db: Database,
 
     while len(selected_ids) < max_events:
         picked: dict[str, int] = {}
-        for source in (*queues, "tg_group"):
+        for source in list(queues):
             if (idx := _pick_source_index(source)) is not None:
                 picked[source] = idx
         if not picked:
             break
         source = max(picked, key=lambda key: _queue_key(key, picked[key]))
         idx = picked[source]
-        if source == "tg_group":
-            event = tg_pool.pop(idx)
-            if event.get("tg_broadcast_only"):
-                tg_broadcast_used += 1
-        else:
-            queue = queues[source]
-            event = queue.popleft() if idx == 0 else queue[idx]
-            if idx != 0:
-                del queue[idx]
-            if not queue:
-                del queues[source]
+        queue = queues[source]
+        event = queue.popleft() if idx == 0 else queue[idx]
+        if idx != 0:
+            del queue[idx]
+        if not queue:
+            del queues[source]
         selected_by_source.setdefault(source, deque()).append(event)
         selected_ids.add(event["memory_id"])
 
@@ -1042,17 +943,8 @@ def _recent_analysis_groups(db: Database, selected: list[dict]) -> Iterator[tupl
         )
     } if existing else {}
     items = db.event_items(existing, full=True)
-    all_item_ids = sorted({item["memory_id"] for rows in items.values() for item in rows})
-    deduped_ids = {
-        row["item_id"]
-        for row in db.rows(
-            "SELECT item_id FROM reviewed_items WHERE disposition='deduped' AND item_id IN (SELECT value FROM json_each(?))",
-            (json.dumps(all_item_ids),),
-        )
-    } if all_item_ids else set()
 
     blocked = blocked_channel_matcher(db.list_blacklisted_channels())
-    tg_tiers = db.channel_tier_map(["tg_group"])
     assigned: set[str] = set()
     for event_id in existing:
         if raw_members := items.get(event_id, []):
@@ -1070,7 +962,6 @@ def _recent_analysis_groups(db: Database, selected: list[dict]) -> Iterator[tupl
                 raw_members,
                 key=lambda item: (
                     not item["highlighted"],
-                    item["memory_id"] in deduped_ids and is_tg_broadcast_item(item),
                     source_pos.get(item["memory_id"], len(source_pos)),
                 ),
             )
@@ -1079,32 +970,7 @@ def _recent_analysis_groups(db: Database, selected: list[dict]) -> Iterator[tupl
                 event_sources(saved_src, members), members, saved_persp, blocked,
                 chat_channels=saved_chats, saved_sources=saved_src,
             )
-            live_tg = [item for item in unblocked if is_tg_broadcast_item(item)]
-            if any(item["memory_id"] in deduped_ids for item in live_tg):
-                live_non_deduped = {item["memory_id"] for item in live_tg if item["memory_id"] not in deduped_ids}
-                kept_tg, folded_tg = dedup_tg_broadcast_rows(
-                    live_tg, channel_tiers=tg_tiers, preferred_rep_ids=live_non_deduped, min_norm_len=1,
-                )
-                kept_tg_ids = {item["memory_id"] for item in kept_tg}
-                tg_by_id = {item["memory_id"]: item for item in live_tg}
-                superseded_ids = {
-                    cid
-                    for rep_id, cids in folded_tg.items()
-                    for cid in cids
-                    if rep_id in deduped_ids
-                    or cid in deduped_ids
-                    or len(_tg_broadcast_fingerprint(tg_by_id[cid], high=False).norm_text) >= 24
-                }
-                evidence = [
-                    item for item in unblocked
-                    if not is_tg_broadcast_item(item)
-                    or (
-                        item["memory_id"] not in superseded_ids
-                        and (item["memory_id"] in kept_tg_ids or item["memory_id"] not in deduped_ids)
-                    )
-                ] or unblocked
-            else:
-                evidence = unblocked
+            evidence = unblocked
             if evidence:
                 yield evidence, members, event_id
     for group in groups([row for row in selected if row["memory_id"] not in assigned]):
@@ -1549,9 +1415,7 @@ def _pending_chat_retries(
         linked_rep = dup_to_rep.get(item_id)
         if linked_rep in expired_reps:
             expired_ids.append(item_id)
-        elif row["source"] != "tg_group" or row["timestamp"] >= cutoff or item_id in counts or linked_rep in active_retry_reps:
-            # Keep Telegram's normal window for rows that were never attempted, while preserving
-            # folded duplicates attached to an active failed representative.
+        else:
             pending.append(row)
 
     if pending or previous:
@@ -1600,294 +1464,17 @@ def backfill_shortcut_urls(settings: Settings, db: Database, selected: list[dict
             row.update(updated)
 
 
-def _longest_first(rows: list[dict]) -> list[dict]:
-    return sorted(rows, key=lambda row: len(row["content"]), reverse=True)
-
-
-def _fresh_mp_rows(db: Database, item_ids: Iterable[str]) -> dict[str, dict]:
-    ids = [iid for iid in dict.fromkeys(item_ids) if isinstance(iid, str) and iid]
-    if not ids:
-        return {}
-    rows = db.rows(
-        "SELECT memory_id,source,channel_id,channel_name,message_id,author,timestamp,content,url,ocr_text,highlighted,media_json,extra_json "
-        "FROM raw_items WHERE memory_id IN (SELECT value FROM json_each(?)) AND status='active'",
-        (json.dumps(ids),),
-    )
-    by_id: dict[str, dict] = {}
-    for row in rows:
-        row["media"] = [ref for ref in json_value(row.pop("media_json"), [])
-                        if isinstance(ref, dict) and isinstance(ref.get("media_id"), str)]
-        row["extra"] = json_value(row.pop("extra_json"), {})
-        by_id[row["memory_id"]] = row
-    return by_id
-
-
-def _group_still_matches_history(grp: Sequence[dict], old_rows: Sequence[dict]) -> bool:
-    if not grp or not old_rows:
-        return False
-    new_keys = {key for row in grp if (key := wechat_mp_article_key(row.get("url")))}
-    old_keys = {key for row in old_rows if (key := wechat_mp_article_key(row.get("url")))}
-    if conflicting_wechat_mp_keys(new_keys | old_keys):
-        return False
-    seed_titles = {t for row in old_rows if (t := normalized_title(row))}
-    for row in grp:
-        if (k := wechat_mp_article_key(row.get("url"))) and k in old_keys:
-            if t := normalized_title(row):
-                seed_titles.add(t)
-    for row in grp:
-        row_key = wechat_mp_article_key(row.get("url"))
-        row_title = normalized_title(row)
-        if not ((row_key and row_key in old_keys) or (row_title and row_title in seed_titles)):
-            return False
-    return True
-
-
-@dataclass(frozen=True)
-class _MPUpgrade:
-    event_id: str
-    evidence: list[dict]
-    new_ids: list[str]
-    matched_old_ids: tuple[str, ...] = ()
-
-
-def _prepare_wechat_mp(db: Database, pending: list[dict], since: str) -> tuple[list[list[dict]], list[_MPUpgrade]]:
-    if not pending:
-        return [], []
-    history = db.rows("""
-        SELECT e.memory_id AS event_id, e.sources AS event_sources_json, e.meta_json AS event_meta_json, r.*
-        FROM events e
-        JOIN event_items ei ON ei.event_id=e.memory_id JOIN raw_items r ON r.memory_id=ei.item_id
-        WHERE e.status='active' AND e.created_at>=? AND r.status='active' AND r.source='wechat_mp'
-        ORDER BY length(r.content) DESC,e.created_at DESC,e.memory_id,r.memory_id
-        """, (since,))
-    blacklisted = blocked_channel_matcher(db.list_blacklisted_channels())
-    event_records: dict[str, tuple[str, str, list[dict]]] = {}
-    for row in history:
-        event_id = row.pop("event_id")
-        ev_src_json = row.pop("event_sources_json")
-        ev_meta_json = row.pop("event_meta_json")
-        rec = event_records.setdefault(event_id, (ev_src_json, ev_meta_json, []))
-        rec[2].append(row)
-    existing_by_key: dict[str, dict[str, set[str]]] = {}
-    existing_by_title: dict[str, dict[str, set[str]]] = {}
-    existing_rows: dict[str, list[dict]] = {}
-    existing_keys: dict[str, set[str]] = {}
-    for event_id, (ev_src_json, ev_meta_json, ev_rows) in event_records.items():
-        saved_src = json_value(ev_src_json, [])
-        ev_meta = json_value(ev_meta_json, {})
-        saved_persp = extract_consolidation_blocks(ev_meta)["perspectives"]
-        saved_chats = [e for e in json_value(ev_meta.get("chat_channels"), []) if isinstance(e, dict)]
-        elig_src, elig_items, elig_persp, elig_chats, _ = filter_blocked_attribution(
-            event_sources(saved_src, ev_rows), ev_rows, saved_persp, blacklisted,
-            chat_channels=saved_chats, saved_sources=saved_src,
-        )
-        if (saved_src or ev_rows or saved_persp or saved_chats) and (
-            not elig_items
-            or not has_attributable_survival(elig_src, elig_items, elig_persp, elig_chats)
-        ):
-            continue
-        existing_rows[event_id] = elig_items
-        for row in elig_items:
-            rid = row["memory_id"]
-            if key := wechat_mp_article_key(row.get("url")):
-                existing_by_key.setdefault(key, {}).setdefault(event_id, set()).add(rid)
-                existing_keys.setdefault(event_id, set()).add(key)
-            if title := normalized_title(row):
-                existing_by_title.setdefault(title, {}).setdefault(event_id, set()).add(rid)
-
-    new_groups = []
-    matched: dict[str, list[tuple[list[dict], set[str]]]] = {}
-    for group in groups(pending):
-        group = _longest_first(group)
-        keys = dict.fromkeys(key for row in group if (key := wechat_mp_article_key(row.get("url"))))
-        exact_keys = [key for key in keys if not key.startswith("mp_short:")]
-        short_keys = [key for key in keys if key.startswith("mp_short:")]
-        event_id = next((candidate for key in exact_keys for candidate in existing_by_key.get(key, ())
-                         if not conflicting_wechat_mp_keys(existing_keys[candidate].union(keys))), None)
-        short_candidates: dict[str, None] = {}
-        if event_id is None and short_keys:
-            for key in short_keys:
-                for candidate in existing_by_key.get(key, ()):
-                    if not conflicting_wechat_mp_keys(existing_keys[candidate].union(keys)):
-                        short_candidates[candidate] = None
-            if len(short_candidates) == 1:
-                event_id = next(iter(short_candidates))
-            elif len(short_candidates) > 1:
-                title_matches = set().union(*(existing_by_title.get(normalized_title(row), ()) for row in group))
-                narrowed = title_matches & set(short_candidates)
-                if len(narrowed) == 1:
-                    event_id = narrowed.pop()
-        if event_id is None and not short_candidates:
-            title_matches = set().union(*(existing_by_title.get(normalized_title(row), ()) for row in group))
-            if len(title_matches) == 1:
-                title_match = title_matches.pop()
-                if not conflicting_wechat_mp_keys(set(keys).union(existing_keys.get(title_match, ()))):
-                    event_id = title_match
-        if event_id is None:
-            new_groups.append(group)
-        else:
-            existing_keys.setdefault(event_id, set()).update(keys)
-            src_ids: set[str] = set()
-            for key in keys:
-                src_ids.update(existing_by_key.get(key, {}).get(event_id, ()))
-            for row in group:
-                if t := normalized_title(row):
-                    src_ids.update(existing_by_title.get(t, {}).get(event_id, ()))
-            matched.setdefault(event_id, []).append((group, src_ids))
-
-    pending_upgrades: list[tuple[str, list[tuple[list[dict], set[str]]], list[dict]]] = []
-    for event_id, group_entries in matched.items():
-        old_rows = existing_rows[event_id]
-        all_new_rows = [row for grp, _ in group_entries for row in grp]
-        if len(old_rows[0]["content"]) < 400 and max(len(row["content"]) for row in all_new_rows) >= 800:
-            pending_upgrades.append((event_id, group_entries, old_rows))
-        else:
-            with db.transaction():
-                tx_blocked = blocked_channel_matcher(db.list_blacklisted_channels())
-                fresh_in = _fresh_mp_rows(db, (row["memory_id"] for grp, _ in group_entries for row in grp))
-                live_ev = db.rows(
-                    "SELECT sources, meta_json FROM events WHERE memory_id=? AND status='active'",
-                    (event_id,),
-                )
-                if not live_ev:
-                    for grp, _ in group_entries:
-                        fresh_grp = [fresh_in[r["memory_id"]] for r in grp if r["memory_id"] in fresh_in]
-                        if surviving := [row for row in fresh_grp if not tx_blocked(row)]:
-                            new_groups.append(surviving)
-                    continue
-                live_items = db.event_items([event_id], full=False).get(event_id, [])
-                saved_src = json_value(live_ev[0]["sources"], [])
-                live_meta = json_value(live_ev[0]["meta_json"], {})
-                saved_persp = extract_consolidation_blocks(live_meta)["perspectives"]
-                saved_chats = [e for e in json_value(live_meta.get("chat_channels"), []) if isinstance(e, dict)]
-                elig_src, elig_live, elig_persp, elig_chats, _ = filter_blocked_attribution(
-                    event_sources(saved_src, live_items), live_items, saved_persp, tx_blocked,
-                    chat_channels=saved_chats, saved_sources=saved_src,
-                )
-                elig_live_by_id = {r["memory_id"]: r for r in elig_live}
-                has_records = bool(saved_src or live_items or saved_persp or saved_chats)
-                attr_alive = has_attributable_survival(elig_src, elig_live, elig_persp, elig_chats)
-                link_ids: list[str] = []
-                for grp, group_old_ids in group_entries:
-                    fresh_grp = [fresh_in[r["memory_id"]] for r in grp if r["memory_id"] in fresh_in]
-                    surviving_incoming = [row for row in fresh_grp if not tx_blocked(row)]
-                    req_old_ids = group_old_ids or {row["memory_id"] for row in old_rows}
-                    matched_old_live = [elig_live_by_id[mid] for mid in req_old_ids if mid in elig_live_by_id]
-                    if (
-                        len(fresh_grp) != len(grp)
-                        or len(surviving_incoming) != len(fresh_grp)
-                        or (has_records and (not attr_alive or not matched_old_live))
-                        or conflicting_wechat_mp_keys(
-                            {k for r in (*surviving_incoming, *elig_live) if (k := wechat_mp_article_key(r.get("url")))}
-                        )
-                        or not _group_still_matches_history(surviving_incoming, matched_old_live)
-                    ):
-                        if surviving_incoming:
-                            new_groups.extend(_longest_first(sub) for sub in groups(surviving_incoming))
-                        continue
-                    link_ids.extend(row["memory_id"] for row in fresh_grp)
-                if link_ids:
-                    db.link_event_items(event_id, link_ids)
-                    db.mark_reviewed(link_ids, "deduped")
-    upgrades = []
-    if pending_upgrades:
-        upgrade_ids = [event_id for event_id, *_ in pending_upgrades]
-        full_items = db.event_items(upgrade_ids, full=True)
-        fresh_pending_in = _fresh_mp_rows(
-            db,
-            (row["memory_id"] for _, group_entries, _ in pending_upgrades for grp, _ in group_entries for row in grp),
-        )
-        upgrade_rows = {
-            row["memory_id"]: row
-            for row in db.rows(
-                "SELECT memory_id, sources, meta_json FROM events WHERE memory_id IN (SELECT value FROM json_each(?)) AND status='active'",
-                (json.dumps(upgrade_ids),),
-            )
-        }
-        blacklisted = blocked_channel_matcher(db.list_blacklisted_channels())
-        for event_id, group_entries, old_rows in pending_upgrades:
-            live_ev = upgrade_rows.get(event_id)
-            if live_ev is None:
-                for grp, _ in group_entries:
-                    fresh_grp = [fresh_pending_in[r["memory_id"]] for r in grp if r["memory_id"] in fresh_pending_in]
-                    if surviving := [row for row in fresh_grp if not blacklisted(row)]:
-                        new_groups.append(surviving)
-                continue
-            saved_src = json_value(live_ev.get("sources"), [])
-            saved_meta = json_value(live_ev.get("meta_json"), {})
-            saved_persp = extract_consolidation_blocks(saved_meta)["perspectives"]
-            saved_chats = [e for e in json_value(saved_meta.get("chat_channels"), []) if isinstance(e, dict)]
-            base_rows = full_items.get(event_id, old_rows)
-            group_new_rows = [
-                fresh_pending_in[row["memory_id"]]
-                for grp, _ in group_entries for row in grp if row["memory_id"] in fresh_pending_in
-            ]
-            seen_ids = {row["memory_id"] for row in group_new_rows}
-            combined_candidates = list(group_new_rows) + [row for row in base_rows if row["memory_id"] not in seen_ids]
-            elig_src, elig_rows, elig_persp, elig_chats, _ = filter_blocked_attribution(
-                event_sources(saved_src, combined_candidates), combined_candidates, saved_persp, blacklisted,
-                chat_channels=saved_chats, saved_sources=saved_src,
-            )
-            elig_by_id = {row["memory_id"]: row for row in elig_rows}
-            elig_ids = set(elig_by_id)
-            attr_alive = has_attributable_survival(elig_src, elig_rows, elig_persp, elig_chats)
-            survived_rows: list[dict] = []
-            survived_new_ids: list[str] = []
-            req_old_union: set[str] = set()
-            fallback_old_ids = {row["memory_id"] for row in old_rows}
-            for grp, group_old_ids in group_entries:
-                req_old_ids = group_old_ids or fallback_old_ids
-                fresh_grp = [fresh_pending_in[row["memory_id"]] for row in grp if row["memory_id"] in fresh_pending_in]
-                surviving_grp = [row for row in fresh_grp if row["memory_id"] in elig_ids]
-                matched_old_live = [elig_by_id[mid] for mid in req_old_ids if mid in elig_by_id]
-                if (
-                    len(fresh_grp) != len(grp)
-                    or len(surviving_grp) != len(fresh_grp)
-                    or not attr_alive
-                    or not matched_old_live
-                    or not _group_still_matches_history(surviving_grp, matched_old_live)
-                ):
-                    if surviving_grp:
-                        new_groups.extend(_longest_first(sub) for sub in groups(surviving_grp))
-                    continue
-                survived_rows.extend(surviving_grp)
-                survived_new_ids.extend(row["memory_id"] for row in surviving_grp)
-                req_old_union.update(req_old_ids & elig_ids)
-            if not survived_rows:
-                continue
-            combined = list(survived_rows)
-            seen_combined = set(survived_new_ids)
-            for row in base_rows:
-                if row["memory_id"] not in seen_combined and row["memory_id"] in elig_ids:
-                    seen_combined.add(row["memory_id"])
-                    combined.append(row)
-            if max(len(row["content"]) for row in survived_rows) < 800:
-                db.link_event_items(event_id, survived_new_ids)
-                db.mark_reviewed(survived_new_ids, "deduped")
-                continue
-            if combined:
-                upgrades.append(_MPUpgrade(
-                    event_id, _longest_first(combined),
-                    survived_new_ids,
-                    matched_old_ids=tuple(req_old_union),
-                ))
-    return new_groups, upgrades
-
-
 def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, reference: str,
                      moment: datetime, reanalyze_recent: bool) -> tuple[list[str], str, str]:
     cutoff = (moment - timedelta(hours=36)).isoformat(timespec="seconds")
     until = moment.isoformat(timespec="seconds")
-    mp_full = not reanalyze_recent and bool(settings.get("MAGPIE_API_KEY").strip())
-    email_full = mp_full and settings.flag("EMAIL_TRIAGE_ENABLED", True)
-    chat_enabled = mp_full and settings.flag("CHAT_DISTILL_ENABLED", True)
-    tg_enabled = mp_full and settings.flag("TG_DISTILL_ENABLED", True)
+    has_gateway = not reanalyze_recent and bool(settings.get("MAGPIE_API_KEY").strip())
+    email_full = has_gateway and settings.flag("EMAIL_TRIAGE_ENABLED", True)
+    chat_enabled = has_gateway and settings.flag("CHAT_DISTILL_ENABLED", True)
     chat_sources = sorted(CHAT_GROUP_SOURCES) if chat_enabled else []
-    if tg_enabled:
-        chat_sources.append("tg_group")
-    excluded = (["wechat_mp"] if mp_full else []) + (["email"] if email_full else []) + chat_sources
+    excluded = (["email"] if email_full else []) + chat_sources
     excluded_parked_ids: list[str] = []
-    if not reanalyze_recent and not (chat_enabled and tg_enabled):
+    if not reanalyze_recent and not chat_enabled:
         parked_state = {
             row["name"]: row["value"]
             for row in db.rows(
@@ -1927,22 +1514,8 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
         recent = list(_recent_analysis_groups(db, selected))
         return _reanalyze_groups(db, analyzer, reference, recent, reset_analysis_metadata=True), "", ""
 
-    mp_pending = [
-        row for row in (
-            _full_pending(db, cutoff, until, ["wechat_mp"]) if mp_full
-            else [row for row in sampled if row["source"] == "wechat_mp"]
-        )
-        if row["memory_id"] not in highlighted_ids
-    ]
-    mp_since = (moment - timedelta(days=14)).isoformat(timespec="seconds")
-    mp_groups, upgrades = _prepare_wechat_mp(db, mp_pending, mp_since)
-    mp_filtered = []
-    if mp_full and len(mp_groups) > 15:
-        mp_groups, mp_filtered = screen_wechat_mp_groups(analyzer, mp_groups, reference)
-
     chat_pending = []
     map_input = []
-    tg_folded: dict[str, list[str]] = {}
     chat_tiers: dict[tuple[str, str], str] = {}
     saved_dedup_groups: dict[str, list[str]] = {}
     mapped = None
@@ -1959,16 +1532,7 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
             chat_pending = [row for row in chat_pending if not chat_blocked(row)]
         if chat_pending:
             chat_tiers = db.channel_tier_map(chat_sources)
-            if settings.flag("TG_BROADCAST_DEDUP_ENABLED", True):
-                map_input, tg_folded = dedup_tg_broadcast_rows(
-                    chat_pending, channel_tiers=chat_tiers, preferred_rep_ids=set(saved_dedup_groups),
-                )
-                for rep_id, dup_ids in tg_folded.items():
-                    max_fail = max([retry_counts.get(rep_id, 0), *(retry_counts.get(d, 0) for d in dup_ids)])
-                    if max_fail > 0:
-                        retry_counts[rep_id] = max_fail
-            else:
-                map_input = chat_pending
+            map_input = chat_pending
             batches = build_map_batches(map_input, settings, channel_tiers=chat_tiers)
             mapped = map_chat_batches(analyzer, batches, reference)
     chat_vision = select_vision_rows(map_input, mapped.topics) if mapped else []
@@ -1984,17 +1548,11 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
         if email_pending or previous_email:
             _remember_email_retries(db, [row["memory_id"] for row in email_pending])
 
-    regular = list({
-        row["memory_id"]: row
-        for row in chain(highlighted, (row for row in sampled if row["source"] != "wechat_mp"))
-    }.values())
-    vision = {row["memory_id"]: row for row in chain(
-        chat_vision, regular, email_pending,
-        chain.from_iterable(mp_groups), chain.from_iterable(upgrade.evidence for upgrade in upgrades)
-    )}
+    regular = list({row["memory_id"]: row for row in chain(highlighted, sampled)}.values())
+    vision = {row["memory_id"]: row for row in chain(chat_vision, regular, email_pending)}
     backfill_pending_vision(settings, db, list(vision.values()))
 
-    analysis_groups = groups(regular) + mp_groups
+    analysis_groups = groups(regular)
     analyses = analyzer.analyze_batch(analysis_groups, reference)
     for members, result in zip(analysis_groups, analyses, strict=True):
         revisions = _shortcut_analysis_versions(members)
@@ -2004,10 +1562,9 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
                 continue
             event_id = db.add_event(result.title, result.summary, result.score, members, key_points=result.key_points,
                                     meta={"shortcut_url_analysis": revisions} if revisions else None)
-            if members[0]["source"] == "wechat_mp" or any(row.get("highlighted") for row in members):
+            if any(row.get("highlighted") for row in members):
                 db.mark_reviewed((row["memory_id"] for row in members), "event")
             update_entities(db, result.entities, result.summary, event_id=event_id)
-    db.mark_reviewed((row["memory_id"] for row in chain.from_iterable(mp_filtered)), "filtered")
 
     revisits = []
     for evidence, members, event_id in _recent_analysis_groups(db, linked):
@@ -2017,57 +1574,6 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
             if any(version != applied.get(item_id) for item_id, version in versions.items()):
                 revisits.append((evidence, members, event_id))
     updated_ids = _reanalyze_groups(db, analyzer, reference, revisits) if revisits else []
-    for upgrade in upgrades:
-        result = analyzer.analyze(upgrade.evidence, reference)
-        ev_ids_used = [row["memory_id"] for row in upgrade.evidence]
-        ev_id_set = set(ev_ids_used)
-        new_id_set = set(upgrade.new_ids)
-        # Commit the new links with the upgraded summary so an interrupted analysis stays retryable.
-        with db.transaction():
-            tx_blocked = blocked_channel_matcher(db.list_blacklisted_channels())
-            live_rows = db.rows("SELECT sources, meta_json FROM events WHERE memory_id=? AND status='active'", (upgrade.event_id,))
-            if not live_rows:
-                continue
-            saved_src = json_value(live_rows[0]["sources"], [])
-            saved_meta = json_value(live_rows[0]["meta_json"], {})
-            saved_persp = extract_consolidation_blocks(saved_meta)["perspectives"]
-            saved_chats = [e for e in json_value(saved_meta.get("chat_channels"), []) if isinstance(e, dict)]
-            live_items_full = db.event_items([upgrade.event_id], full=True).get(upgrade.event_id, [])
-            linked_live_by_id = {row["memory_id"]: row for row in live_items_full}
-            old_ev_ids = ev_id_set - new_id_set
-            if not old_ev_ids.issubset(linked_live_by_id):
-                continue
-            fresh_new_by_id = _fresh_mp_rows(db, upgrade.new_ids)
-            if not new_id_set.issubset(fresh_new_by_id):
-                continue
-            fresh_by_id = {**linked_live_by_id, **fresh_new_by_id}
-            if any(
-                (fresh_row := fresh_by_id.get(orig["memory_id"])) is None
-                or (fresh_row["content"], fresh_row["ocr_text"], fresh_row.get("url") or "")
-                != (orig["content"], orig["ocr_text"], orig.get("url") or "")
-                for orig in upgrade.evidence
-            ):
-                continue
-            fresh_evidence = [fresh_by_id[mid] for mid in ev_ids_used]
-            all_up_rows = [*fresh_evidence, *(r for r in live_items_full if r["memory_id"] not in ev_id_set)]
-            if conflicting_wechat_mp_keys(
-                {key for row in all_up_rows if (key := wechat_mp_article_key(row.get("url")))}
-            ):
-                continue
-            _, elig_rows, _, _, _ = filter_blocked_attribution(
-                event_sources(saved_src, all_up_rows), all_up_rows, saved_persp, tx_blocked,
-                chat_channels=saved_chats, saved_sources=saved_src,
-            )
-            elig_id_set = {row["memory_id"] for row in elig_rows}
-            if not ev_id_set.issubset(elig_id_set) or (
-                upgrade.matched_old_ids and not any(mid in elig_id_set for mid in upgrade.matched_old_ids)
-            ):
-                continue
-            db.update_event(upgrade.event_id, result.title, result.summary, result.score, fresh_evidence,
-                            key_points=result.key_points)
-            db.mark_reviewed(upgrade.new_ids, "upgraded")
-            update_entities(db, result.entities, result.summary, event_id=upgrade.event_id)
-        updated_ids.append(upgrade.event_id)
 
     email_note = ""
     if email_pending:
@@ -2092,39 +1598,25 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
         return updated_ids, "", email_note
     events, chat_note = reduce_chat_topics(analyzer, mapped.topics, reference,
                                            scanned_channels=len(mapped.scanned_channels),
-                                           telegram_channels=sum(source == "tg_group" for source, _ in mapped.scanned_channels),
                                            vision_rows=chat_vision)
     chat_by_id = {row["memory_id"]: row for row in chat_pending}
-    high_channels = {key for key, tier in chat_tiers.items() if tier == "high"}
     event_item_ids = set()
     title_occurrences: Counter[tuple[tuple[str, ...], str]] = Counter()
     deferred_ids: set[str] = set()
-    deferred_rep_groups: dict[str, list[str]] = {}
-    deferred_promoted_reps: list[str] = []
     with db.transaction():
         tx_blocked = blocked_channel_matcher(db.list_blacklisted_channels())
         for event in events:
             result = event.analysis
             expanded_ids = tuple(dict.fromkeys(
-                member_id
-                for item_id in event.item_ids
-                for member_id in (item_id, *tg_folded.get(item_id, ()))
-                if member_id in chat_by_id
+                item_id for item_id in event.item_ids if item_id in chat_by_id
             ))
             members = order_chat_event_members(
                 [chat_by_id[item_id] for item_id in expanded_ids if not tx_blocked(chat_by_id[item_id])],
-                high_channels,
             )
             if not members:
                 continue
             member_ids = {item["memory_id"] for item in members}
             clean_rep_ids = tuple(item_id for item_id in event.item_ids if item_id in member_ids)
-            rep_lost_all = any(
-                item_id in chat_by_id
-                and item_id not in member_ids
-                and not any(dup_id in member_ids for dup_id in tg_folded.get(item_id, ()))
-                for item_id in event.item_ids
-            )
             persp_blocked = any(
                 tx_blocked(entry)
                 or (
@@ -2134,18 +1626,7 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
                 for entry in event.perspectives
             )
             # Defer if any original rep or perspective became blocked (avoid attributing blocked rep's unique prose).
-            if not clean_rep_ids or len(clean_rep_ids) != len(event.item_ids) or rep_lost_all or persp_blocked:
-                for orig_rep in event.item_ids:
-                    surviving_dups = [dup_id for dup_id in tg_folded.get(orig_rep, ()) if dup_id in member_ids]
-                    if orig_rep in member_ids:
-                        deferred_ids.add(orig_rep)
-                        if surviving_dups:
-                            deferred_rep_groups[orig_rep] = surviving_dups
-                    elif surviving_dups:
-                        deferred_ids.add(surviving_dups[0])
-                        deferred_promoted_reps.append(surviving_dups[0])
-                        if surviving_dups[1:]:
-                            deferred_rep_groups[surviving_dups[0]] = surviving_dups[1:]
+            if not clean_rep_ids or len(clean_rep_ids) != len(event.item_ids) or persp_blocked:
                 deferred_ids.update(member_ids)
                 continue
             signature = tuple(sorted(clean_rep_ids)), result.title.casefold()
@@ -2163,7 +1644,7 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
                 for entry in event.perspectives
                 if not tx_blocked(entry)
                 and any(item_id in member_ids for item_id in entry.get("item_ids", ()))
-            ], chat_by_id, high_channels)
+            ], chat_by_id)
             clean_perspectives = [
                 {
                     **entry,
@@ -2183,55 +1664,30 @@ def _analyze_pending(settings: Settings, db: Database, analyzer: Analyzer, refer
         db.mark_reviewed(event_item_ids, "event")
         filtered_reps = mapped.reviewed_ids - event_item_ids - deferred_ids
         db.mark_reviewed(filtered_reps, "filtered")
-        retained_folded_ids = {
-            dup_id
-            for rep_id in event_item_ids
-            for dup_id in tg_folded.get(rep_id, ())
-            if not (dup_id in chat_by_id and tx_blocked(chat_by_id[dup_id]))
-        } - event_item_ids
-        filtered_folded_ids = {
-            dup_id
-            for rep_id in filtered_reps
-            for dup_id in tg_folded.get(rep_id, ())
-        } - retained_folded_ids - event_item_ids - deferred_ids
-        db.mark_reviewed(retained_folded_ids, "deduped")
-        db.mark_reviewed(filtered_folded_ids, "filtered")
         exhausted = set()
         for item_id in mapped.failed_ids:
             failures = retry_counts.get(item_id, 0) + 1
             retry_counts[item_id] = failures
             if failures > max_retries:
                 exhausted.add(item_id)
-                exhausted.update(tg_folded.get(item_id, ()))
                 log.warning("Chat Map retry limit reached for item %s after %d failed rounds", item_id, failures)
         db.mark_reviewed(exhausted, "filtered")
-        remaining_reps = list(dict.fromkeys([
-            *(row["memory_id"] for row in map_input
-              if (row["memory_id"] not in mapped.reviewed_ids or row["memory_id"] in deferred_ids)
-              and row["memory_id"] not in exhausted),
-            *(did for did in (*deferred_promoted_reps, *deferred_rep_groups) if did not in exhausted),
-        ]))
+        remaining_reps = list(dict.fromkeys(
+            row["memory_id"] for row in map_input
+            if (row["memory_id"] not in mapped.reviewed_ids or row["memory_id"] in deferred_ids)
+            and row["memory_id"] not in exhausted
+        ))
         for did in remaining_reps:
             if did in deferred_ids:
                 retry_counts.setdefault(did, 1)
-        deferred_dups = (
-            dup_id
-            for rep_id in remaining_reps
-            for dup_id in (*tg_folded.get(rep_id, ()), *deferred_rep_groups.get(rep_id, ()))
-        )
         parked_set = set(parked_ids)
         retry_dedup_groups = {
             rep_id: dup_ids
             for rep_id, dup_ids in saved_dedup_groups.items()
             if rep_id in parked_set
         }
-        for rep_id in remaining_reps:
-            if rep_id in deferred_rep_groups:
-                retry_dedup_groups[rep_id] = deferred_rep_groups[rep_id]
-            elif rep_id in retry_counts and rep_id in tg_folded:
-                retry_dedup_groups[rep_id] = tg_folded[rep_id]
         _remember_chat_retries(
-            db, chain(parked_ids, remaining_reps, deferred_dups), retry_counts, retry_dedup_groups,
+            db, chain(parked_ids, remaining_reps), retry_counts, retry_dedup_groups,
         )
     return updated_ids, chat_note, email_note
 

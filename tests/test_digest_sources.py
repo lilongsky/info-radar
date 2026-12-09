@@ -187,23 +187,23 @@ def test_dropzone_isolates_ocr_runtime_error_without_blocking_later_files(tmp_pa
     assert not list(pending.glob("*.jsonl"))
 
 
-def test_we_mp_rss_collects_atom_and_clears_empty_source_error(tmp_path: Path, monkeypatch):
+def test_rss_collects_atom_and_clears_error(tmp_path: Path, monkeypatch):
     empty_atom = b"""<?xml version="1.0" encoding="utf-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom" xmlns:content="http://purl.org/rss/1.0/modules/content/">
-  <title>WeRss</title>
+  <title>TechFeed</title>
   <link rel="alternate" href="http://127.0.0.1:14000/feed/all.atom" />
   <id>http://127.0.0.1:14000/feed/all.atom</id>
   <updated>Wed, 25 Nov 2026 23:18:37 +0800</updated>
-  <author>Mp-We-Rss</author>
+  <author>TechFeed</author>
 </feed>"""
     article = b"""<entry>
-    <id>mp-full</id>
+    <id>feed-full</id>
     <title>Fulltext Article</title>
-    <link href="https://mp.weixin.qq.com/s/full"/>
+    <link href="https://example.test/s/full"/>
     <updated>Wed, 25 Nov 2026 15:00:00 +0800</updated>
     <summary>Short</summary>
     <author>Test account</author>
-    <content:encoded>&lt;p&gt;Full WeChat article body with complete paragraphs and details.&lt;/p&gt;</content:encoded>
+    <content:encoded>&lt;p&gt;Full article body with complete paragraphs and details.&lt;/p&gt;</content:encoded>
   </entry>"""
 
     atom = empty_atom
@@ -213,9 +213,9 @@ def test_we_mp_rss_collects_atom_and_clears_empty_source_error(tmp_path: Path, m
     db = Database(settings.data / "radar.db")
     db.initialize()
     spec = {
-        "id": "wechat_mp_all",
-        "name": "微信公众号汇总",
-        "source": "wechat_mp",
+        "id": "tech_feed_all",
+        "name": "技术订阅汇总",
+        "source": "manual",
         "url": "http://127.0.0.1:14000/feed/all.atom",
         "expected_interval_hours": 24,
     }
@@ -223,15 +223,15 @@ def test_we_mp_rss_collects_atom_and_clears_empty_source_error(tmp_path: Path, m
     watermark_params = (spec["source"], spec["id"])
     assert rss.collect_source(settings, db, spec) == 0
     assert db.rows(watermark_query, watermark_params) == [
-        {"error": "微信公众号源尚未提供文章", "last_success": None}
+        {"error": None, "last_success": db.rows(watermark_query, watermark_params)[0]["last_success"]}
     ]
     assert not db.rows("SELECT message_id FROM raw_items")
 
     atom = empty_atom.replace(b"</feed>", article + b"</feed>")
     assert rss.collect_source(settings, db, spec) == 1
-    row = db.rows("SELECT content, url FROM raw_items WHERE message_id='mp-full'")[0]
-    assert "Full WeChat article body with complete paragraphs and details." in row["content"]
-    assert row["url"] == "https://mp.weixin.qq.com/s/full"
+    row = db.rows("SELECT content, url FROM raw_items WHERE message_id='feed-full'")[0]
+    assert "Full article body with complete paragraphs and details." in row["content"]
+    assert row["url"] == "https://example.test/s/full"
     watermark = db.rows(watermark_query, watermark_params)[0]
     assert watermark["last_success"] and watermark["error"] is None
 

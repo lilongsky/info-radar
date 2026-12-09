@@ -3,10 +3,6 @@ data/
 logs/
 .venv/
 __pycache__/
-*.session
-*.session-journal
-*.session-wal
-*.session-shm
 *.py[cod]
 .DS_Store
 .env.*

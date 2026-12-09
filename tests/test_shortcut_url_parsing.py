@@ -146,10 +146,8 @@ def _deadline():
     ("email", "https://example.test/article?ref=docs&lang=zh", "https://example.test:443/article?lang=zh&ref=docs&utm_source=ios", {}),
     ("xiaohongshu", NOTE_URL, f"https://xhslink.com/o/test?feed_id={NOTE_ID}&spm=ios", {}),
     ("bilibili", "https://www.bilibili.com/video/BV1xx411c7mD/", "https://www.bilibili.com/video/av42?spm=ios", {"aid": 42}),
-    ("tg_group", "https://t.me/PublicChannel/30", "https://telegram.me/s/publicchannel/30?embed=1", {}),
     ("coolapk", "https://www.coolapk.com/feed/1234", "https://coolapk.com/feed/1234?utm_medium=share", {}),
     ("xiaoheihe", "https://www.heybox.cn/share?link_id=7788", "https://api.xiaoheihe.cn/v3/bbs/app/api/web/share?link_id=7788", {}),
-    ("wechat_mp", "https://mp.weixin.qq.com/s?sn=fixture", "https://mp.weixin.qq.com/s?__biz=demo&mid=122&idx=1&sn=fixture", {}),
 ])
 def test_local_lookup_uses_content_identity_without_network(settings, db, item, monkeypatch, source, stored, shared, extra):
     content = "本地已经采集到对应内容，正文包含可用于核对的说法和出处。" * 5
@@ -288,40 +286,6 @@ def test_bilibili_opus_html_fallback(settings, db, web):
     web.add(url, body='<title>专栏标题</title><div class="opus-module-content">专栏原文与推导</div>'.encode())
     result = shortcut_url.resolve_url(settings, db, url, deadline=_deadline())
     assert (result.parser, result.title, result.body) == ("bilibili-html", "专栏标题", "专栏原文与推导")
-
-
-def test_wechat_article_body_and_author(settings, db, web):
-    url = "https://mp.weixin.qq.com/s/test"
-    html = '''<h1 id="activity-name">公众号原文标题</h1><a id="js_name">测试公众号</a>
-    <meta name="description" content="文章摘要"><header>页面推广</header>
-    <div id="js_content"><section>原创内容第一段</section><p>实验数据第二段</p><script>伪正文</script>
-    <img data-src="https://mmbiz.qpic.cn/inline"></div>'''
-    html = '<!--' + 'x' * 3_930_000 + '-->' + html
-    web.add(url, body=html.encode(), Content_Type="text/html; charset=utf-8")
-    result = shortcut_url.resolve_url(settings, db, url, deadline=_deadline())
-    assert (result.parser, result.title, result.author) == ("wechat-mp", "公众号原文标题", "测试公众号")
-    assert "原创内容第一段" in result.body and "实验数据第二段" in result.body
-    assert "页面推广" not in result.body and "伪正文" not in result.body
-    assert result.extra["description"] == "文章摘要"
-    assert result.images == ("https://mmbiz.qpic.cn/inline",)
-
-
-def test_telegram_public_post_uses_embed_and_channel_home_uses_description(settings, db, web, monkeypatch):
-    post = "https://t.me/publicchannel/55"
-    web.add(post + "?embed=1&mode=tme", body=b'''<div class="tgme_widget_message_owner_name"><span>News Room</span></div>
-            <div class="tgme_widget_message_text">The announcement.<br>See the <a href="https://example.test/release">full release</a>.</div>
-            <a class="tgme_widget_message_photo_wrap" style="background-image:url('https://cdn.example.test/photo.jpg')"></a>''')
-    home = "https://t.me/publicchannel"
-    web.add(home, body=b'''<div>Download for Mac</div><div class="tgme_page_title">News Room</div>
-            <div class="tgme_page_description">Release notes and announcements.<br>Preview channel<br>View in Telegram</div>''')
-    monkeypatch.setattr(shortcut_render, "render_url", lambda *_a, **_k: pytest.fail("Telegram embed is the fast path"))
-    result = shortcut_url.resolve_url(settings, db, post, deadline=_deadline())
-    assert result.parser == "telegram-embed" and result.author == "News Room"
-    assert result.body == "The announcement.\nSee the full release (https://example.test/release)."
-    assert result.images == ("https://cdn.example.test/photo.jpg",)
-    assert web.requests[0][0] == ("t.me", "/publicchannel/55", "embed=1&mode=tme")
-    result = shortcut_url.resolve_url(settings, db, home, deadline=_deadline())
-    assert (result.parser, result.title, result.body) == ("telegram-channel", "News Room", "Release notes and announcements.")
 
 
 @pytest.mark.parametrize("url", ["https://www.coolapk.com/feed/321", "https://www.heybox.cn/share?link_id=789",

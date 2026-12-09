@@ -14,7 +14,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .pipeline.sanitize import (clean_lines, json_value, merge_image_entries, merge_ocr_text, redact,
                                 source_display_label, strip_media_player_noise, strip_source_prefix)
-from .schemas import (CHANNEL_TIER_SOURCES, OFFLINE_SYNC_CHANNEL_ID, OFFLINE_SYNC_LABELS, WECHAT_MP_ACTIVE_FEED_ID,
+from .schemas import (CHANNEL_TIER_SOURCES, OFFLINE_SYNC_CHANNEL_ID, OFFLINE_SYNC_LABELS,
                       CollectedItem, IngestItem, SyncHeartbeat, is_offline_channel_watermark)
 
 _CANONICAL_EVENT_SOURCES = """
@@ -329,55 +329,14 @@ def stable_id(*fields: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, "info-radar:" + json.dumps(fields, ensure_ascii=False)))
 
 
-_TG_PEER_NUMBER = re.compile(r"-?[0-9]{1,19}")
 _PROBE_TRACKING_PARAMS = {
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
     "spm_id_from", "from", "source", "share_source", "share_medium",
-    "scene", "subscene", "chksm", "mpshare", "clicktime", "enterid",
 }
-_TG_VIEW_PARAMS = {"single", "embed", "comment", "thread"}
-_TG_RESERVED_PATHS = frozenset({
-    "s", "c", "addstickers", "joinchat", "share", "proxy", "socks",
-    "iv", "bg", "addtheme", "addemoji", "setlanguage", "nft", "giftcode", "boost",
-})
-
-
-def _norm_tg_channel_id(value: str) -> str:
-    cleaned = unicodedata.normalize("NFKC", value).strip()
-    if not cleaned:
-        return ""
-    if _TG_PEER_NUMBER.fullmatch(cleaned):
-        return cleaned
-    lower = cleaned.casefold()
-    if lower.startswith(("t.me/", "telegram.me/", "www.t.me/", "www.telegram.me/", "https://", "http://")):
-        try:
-            link = urlsplit(cleaned if "://" in cleaned else f"https://{cleaned}")
-        except ValueError:
-            link = None
-        if link is not None:
-            host = (link.hostname or "").casefold().removeprefix("www.")
-            if host in {"t.me", "telegram.me"}:
-                parts = [p for p in link.path.strip("/").split("/") if p]
-                if parts:
-                    head = parts[0].casefold()
-                    if head == "c" and len(parts) >= 2 and parts[1].isascii() and parts[1].isdigit():
-                        bare_id = int(parts[1])
-                        if 0 < bare_id < 2**63 - 10**12:
-                            return str(-(10**12 + bare_id))
-                    if head == "s" and len(parts) >= 2:
-                        parts = parts[1:]
-                        head = parts[0].casefold()
-                    if head not in {"c", "joinchat"} and (
-                        len(parts) == 1 or all(p.isascii() and p.isdigit() for p in parts[1:])
-                    ):
-                        cleaned = parts[0]
-    return cleaned.removeprefix("@").casefold()
 
 
 def _blacklist_key(source: str, channel_id: str) -> tuple[str, str]:
     cleaned = channel_id.strip()
-    if source == "tg_group":
-        return source, _norm_tg_channel_id(cleaned)
     return source, cleaned.casefold() if source == "xiaohongshu" else cleaned
 
 
@@ -928,33 +887,6 @@ def _bilibili_bvid(url: object) -> str:
     return match.group(1) if match else ""
 
 
-def _tg_url_channel_id(url: object) -> str:
-    if not isinstance(url, str) or not (raw := url.strip()):
-        return ""
-    try:
-        parsed = urlsplit(raw)
-    except ValueError:
-        return ""
-    if parsed.scheme.casefold() not in ("http", "https"):
-        return ""
-    host = (parsed.hostname or "").casefold().rstrip(".").removeprefix("www.")
-    if host not in {"t.me", "telegram.me"}:
-        return ""
-    parts = [p for p in parsed.path.strip("/").split("/") if p]
-    if not parts:
-        return ""
-    if parts[0].casefold() == "s" and len(parts) >= 2:
-        parts = parts[1:]
-    head = parts[0].casefold()
-    if head == "c" and len(parts) >= 2 and parts[1].isascii() and parts[1].isdigit():
-        return _norm_tg_channel_id(f"https://t.me/c/{parts[1]}")
-    if head.startswith("+") or head in _TG_RESERVED_PATHS:
-        return ""
-    if len(parts) == 1 or all(p.isascii() and p.isdigit() for p in parts[1:]):
-        return _norm_tg_channel_id(parts[0])
-    return ""
-
-
 def canonical_probe_url(url: object) -> str:
     if not isinstance(url, str) or not (raw := url.strip()):
         return ""
@@ -966,26 +898,12 @@ def canonical_probe_url(url: object) -> str:
     if scheme not in ("http", "https") or not parsed.hostname:
         return raw
     netloc = parsed.netloc.casefold()
-    host = (parsed.hostname or "").casefold().rstrip(".").removeprefix("www.")
     path = parsed.path.rstrip("/")
-    is_tg = host in {"t.me", "telegram.me"}
-    if is_tg:
-        scheme = "https"
-        netloc = "t.me"
-        parts = [p for p in path.split("/") if p]
-        if parts and parts[0].casefold() == "s" and len(parts) >= 2:
-            parts = parts[1:]
-        if parts:
-            parts[0] = parts[0].casefold()
-            path = "/" + "/".join(parts)
-        else:
-            path = ""
     query_items = [
         (k, v)
         for k, v in parse_qsl(parsed.query, keep_blank_values=True)
         if k.casefold() not in _PROBE_TRACKING_PARAMS
         and not k.casefold().startswith("utm_")
-        and not (is_tg and k.casefold() in _TG_VIEW_PARAMS)
     ]
     return urlunsplit((scheme, netloc, path, urlencode(sorted(query_items)), ""))
 
@@ -1016,17 +934,10 @@ def _url_filter_sql(urls: Sequence[str]) -> tuple[str, list[str]]:
             tail_param = f"/{parts[-1].lower()}"
         else:
             tail_param = ""
-        if host in {"t.me", "telegram.me"}:
-            clauses.append(
-                f"((instr(lower(r.url), 't.me/') > 0 OR instr(lower(r.url), 'telegram.me/') > 0){tail_clause})"
-            )
-            if tail_param:
-                params.append(tail_param)
-        else:
-            clauses.append(f"(instr(lower(r.url), ?) > 0{tail_clause})")
-            params.append(host)
-            if tail_param:
-                params.append(tail_param)
+        clauses.append(f"(instr(lower(r.url), ?) > 0{tail_clause})")
+        params.append(host)
+        if tail_param:
+            params.append(tail_param)
     return "(" + " OR ".join(clauses) + ")" if clauses else "0", params
 
 
@@ -1043,16 +954,7 @@ def blocked_raw_probe_urls_for_conn(conn: sqlite3.Connection, urls: Iterable[str
         return set(), set()
     blocked = blocked_channel_matcher(bl_rows)
     direct_blocked: set[str] = set()
-    remaining: list[str] = []
-    for u in candidates:
-        if (tg_cid := _tg_url_channel_id(u)) and blocked({"source": "tg_group", "channel_id": tg_cid}):
-            direct_blocked.add(u)
-            if nu := canonical_probe_url(u):
-                direct_blocked.add(nu)
-        else:
-            remaining.append(u)
-    if not remaining:
-        return direct_blocked, set()
+    remaining = candidates
 
     suspect_pairs = [
         (row["source"], row["channel_id"])
@@ -1220,19 +1122,6 @@ def filter_blocked_probe(
             seed_extra_urls.add(clean_u)
             if norm_u := canonical_probe_url(clean_u):
                 seed_extra_urls.add(norm_u)
-    for container in (raw_web_sources, raw_findings):
-        if isinstance(container, list):
-            for entry in container:
-                if (
-                    isinstance(entry, dict)
-                    and isinstance(raw_u := entry.get("url"), str)
-                    and (clean_u := raw_u.strip())
-                    and (tg_cid := _tg_url_channel_id(clean_u))
-                    and blocked({"source": "tg_group", "channel_id": tg_cid})
-                ):
-                    seed_extra_urls.add(clean_u)
-                    if norm_u := canonical_probe_url(clean_u):
-                        seed_extra_urls.add(norm_u)
     blocked_web_urls: set[str] = blocked_bili_urls | dropped_archive_urls | (dropped_highlight_urls - kept_highlight_urls) | seed_extra_urls
     blocked_bvids: set[str] = {bvid for u in blocked_web_urls if (bvid := _bilibili_bvid(u))}
     kept_bilibili_count = 0
@@ -1594,7 +1483,7 @@ def event_corroboration(sources: Iterable[dict], base_score: float) -> tuple[flo
     distinct_sources = len(channels)
     if distinct_sources >= 2:
         bonus = round(min(0.06, 0.03 * (distinct_sources - 1)), 4)
-    elif distinct_channels >= 2 and set(channels) != {"tg_group"}:
+    elif distinct_channels >= 2:
         bonus = 0.01
     else:
         bonus = 0.0
@@ -1656,10 +1545,7 @@ def _refresh_event_corroboration(
 def _norm_tier_id(source: object, cid: object) -> str:
     if not isinstance(cid, str):
         return ""
-    cleaned = cid.strip()
-    if source == "tg_group":
-        return _norm_tg_channel_id(cleaned)
-    return cleaned
+    return cid.strip()
 
 
 def has_attributable_survival(
@@ -1752,9 +1638,8 @@ class Database:
             db.execute("CREATE INDEX IF NOT EXISTS events_merged_into ON events(merged_into)")
             db.execute("""
                 UPDATE channel_watermarks SET expected_interval_hours=NULL, alert_at=NULL
-                WHERE expected_interval_hours IS NOT NULL AND channel_id != ?
-                  AND (source IN ('qq_group', 'wechat_group') OR (source='wechat_mp' AND channel_id != ?))
-                """, (OFFLINE_SYNC_CHANNEL_ID, WECHAT_MP_ACTIVE_FEED_ID))
+                WHERE expected_interval_hours IS NOT NULL AND channel_id != ? AND source = 'qq_group'
+                """, (OFFLINE_SYNC_CHANNEL_ID,))
             self._backfill_report_events(db)
 
     @staticmethod
@@ -1965,23 +1850,12 @@ class Database:
         with self.connect() as db:
             existing_name = ""
             if not channel_name.strip():
-                if source == "tg_group":
-                    row = db.execute(
-                        "SELECT channel_name FROM channel_tiers WHERE source=? AND norm_tier_id(source, channel_id)=norm_tier_id(source, ?) AND channel_name != '' LIMIT 1",
-                        (source, channel_id),
-                    ).fetchone()
-                else:
-                    row = db.execute(
-                        "SELECT channel_name FROM channel_tiers WHERE source=? AND channel_id=? AND channel_name != '' LIMIT 1",
-                        (source, channel_id),
-                    ).fetchone()
+                row = db.execute(
+                    "SELECT channel_name FROM channel_tiers WHERE source=? AND channel_id=? AND channel_name != '' LIMIT 1",
+                    (source, channel_id),
+                ).fetchone()
                 if row is not None:
                     existing_name = row["channel_name"]
-            if source == "tg_group":
-                db.execute(
-                    "DELETE FROM channel_tiers WHERE source=? AND norm_tier_id(source, channel_id)=norm_tier_id(source, ?) AND channel_id != ?",
-                    (source, channel_id, channel_id),
-                )
             return dict(db.execute("""
                 INSERT INTO channel_tiers(source, channel_id, channel_name, tier, updated_at)
                 VALUES (?1, ?2, coalesce(nullif(?3,''), nullif(?6,''),
@@ -2029,7 +1903,7 @@ class Database:
 
     @staticmethod
     def _matching_blacklist_ids(db: sqlite3.Connection, source: str, channel_id: str) -> list[str]:
-        if source not in ("xiaohongshu", "tg_group"):
+        if source != "xiaohongshu":
             return [channel_id]
         key = _blacklist_key(source, channel_id)
         return [row["channel_id"] for row in db.execute("""

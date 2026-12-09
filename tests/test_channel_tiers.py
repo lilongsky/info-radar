@@ -41,16 +41,20 @@ def test_db_channel_tiers_are_scoped_by_source_and_store_explicit_normal(db):
     high = db.set_channel_tier("qq_group", " 42 ", "high")
     assert high == {"source": "qq_group", "channel_id": "42", "channel_name": "硬件讨论群",
                     "tier": "high", "updated_at": high["updated_at"]}
-    db.set_channel_tier("tg_group", "42", "high", "备份交流")
+    db.set_channel_tier("qq_group", "43", "high", "备份交流")
     normal = db.set_channel_tier("qq_group", "42", "normal")
     db.initialize()
     assert normal["channel_name"] == "硬件讨论群" and normal["tier"] == "normal"
-    assert db.list_channel_tiers("qq_group") == [normal]
-    assert db.channel_tier_map(["tg_group"]) == {("tg_group", "42"): "high"}
+    assert db.list_channel_tiers("qq_group") == [
+        {"source": "qq_group", "channel_id": "43", "channel_name": "备份交流", "tier": "high",
+         "updated_at": db.list_channel_tiers("qq_group")[0]["updated_at"]},
+        normal,
+    ]
+    assert db.channel_tier_map(["qq_group"]) == {("qq_group", "42"): "normal", ("qq_group", "43"): "high"}
     assert db.channel_tier_map([]) == {}
-    assert db.channel_tier_map() == {("qq_group", "42"): "normal", ("tg_group", "42"): "high"}
+    assert db.channel_tier_map() == {("qq_group", "42"): "normal", ("qq_group", "43"): "high"}
     for source, channel, tier in [("bilibili", "42", "high"), ("qq_group", "42", "muted"),
-                                  ("qq_group", " ", "normal"), ("wechat_group", OFFLINE_SYNC_CHANNEL_ID, "high")]:
+                                  ("qq_group", " ", "normal"), ("qq_group", OFFLINE_SYNC_CHANNEL_ID, "high")]:
         with pytest.raises(ValueError):
             db.set_channel_tier(source, channel, tier)
 
@@ -60,16 +64,16 @@ def test_channel_tiers_api_returns_config_recent_activity_and_watermark_tiers(se
     recent = moment - timedelta(hours=1)
     older = _item(db, "qq_group", "primary", "one", stamp=recent - timedelta(days=1), channel_name="旧群名")
     newest = _item(db, "qq_group", "primary", "two", stamp=recent, channel_name="技术群")
-    wx = _item(db, "wechat_group", "wx", "three", stamp=recent)
-    _item(db, "tg_group", "tg", "four", stamp=recent)
+    peer = _item(db, "qq_group", "peer", "three", stamp=recent)
+    _item(db, "qq_group", "other", "four", stamp=recent)
     _item(db, "qq_group", "primary", "too old", stamp=recent - timedelta(days=8))
     _item(db, "qq_group", "primary", "future", stamp=moment + timedelta(hours=1))
     _item(db, "qq_group", "blocked", "ignored", stamp=recent)
     db.blacklist_channel("qq_group", "blocked")
-    _event(db, "本周话题", 0.7, older, newest, wx)
+    _event(db, "本周话题", 0.7, older, newest, peer)
     old_topic = _event(db, "此前的话题", 0.8, older)
     db.execute("UPDATE events SET created_at=? WHERE memory_id=?", ((recent - timedelta(days=8)).isoformat(), old_topic))
-    db.mark_source("wechat_group", OFFLINE_SYNC_CHANNEL_ID, "离线同步", None)
+    db.mark_source("qq_group", OFFLINE_SYNC_CHANNEL_ID, "离线同步", None)
     db.mark_source("bilibili", "bili", "B站", None)
 
     with TestClient(create_app(settings), base_url="https://radar.test") as client:
@@ -87,19 +91,17 @@ def test_channel_tiers_api_returns_config_recent_activity_and_watermark_tiers(se
         assert payload["window_days"] == 7
         assert {row["channel_id"] for row in payload["items"]} == {"primary", quiet["channel_id"]}
         assert payload["by_source"] == {
-            "qq_group": {"active": 1, "configured": 2, "high": 2, "normal": 0},
-            "wechat_group": {"active": 1, "configured": 0, "high": 0, "normal": 1},
-            "tg_group": {"active": 1, "configured": 0, "high": 0, "normal": 1},
+            "qq_group": {"active": 3, "configured": 2, "high": 2, "normal": 2},
         }
         active = {row["channel_id"]: row for row in payload["active_channels"]}
-        assert set(active) == {"primary", "wx", "tg"}
+        assert set(active) == {"primary", "peer", "other"}
         assert active["primary"]["channel_name"] == "技术群" and active["primary"]["tier"] == "high"
-        assert [(active[key]["recent_7d_count"], active[key]["recent_7d_topic_count"]) for key in ("primary", "wx", "tg")] == [
+        assert [(active[key]["recent_7d_count"], active[key]["recent_7d_topic_count"]) for key in ("primary", "peer", "other")] == [
             (2, 1), (1, 1), (1, 0),
         ]
 
         watermarks = {row["channel_id"]: row["tier"] for row in client.get("/api/watermarks", headers=headers).json()}
-        assert watermarks == {"primary": "high", "wx": "normal", "tg": "normal",
+        assert watermarks == {"primary": "high", "peer": "normal", "other": "normal",
                               OFFLINE_SYNC_CHANNEL_ID: "normal", "bili": "normal"}
         demoted = client.put(path, headers=headers, json={**body, "tier": "normal"})
         assert demoted.json()["tier"] == "normal"
@@ -132,7 +134,7 @@ def test_digest_admits_normal_breakouts_and_keeps_high_weight_out_of_displayed_s
     combined_high = _event(db, "包含高价值群观点", 0.22, _item(db, "qq_group", "normal", "mixed"),
                            _item(db, "qq_group", "high", "mixed"))
     highlight = _event(db, "用户标记", 0.1, _item(db, "qq_group", "normal", "manual", highlighted=True))
-    other = _event(db, "其他未分级来源", 0.2, _item(db, "wechat_group", "wechat", "keep"))
+    other = _event(db, "其他未分级来源", 0.2, _item(db, "coolapk", "cool-other", "keep"))
 
     report, events = _report(settings, db)
     assert {row["memory_id"] for row in events} == {
@@ -145,7 +147,7 @@ def test_digest_admits_normal_breakouts_and_keeps_high_weight_out_of_displayed_s
         (merged, 0.34, "normal", True), (combined_high, 0.22, "high", False),
     ]
     assert events[0]["memory_id"] == highlight and events[0]["normal_breakout"] is False
-    assert next(row for row in events if row["memory_id"] == other)["normal_breakout"] is False
+    assert "normal_breakout" not in next(row for row in events if row["memory_id"] == other)
     markdown = (settings.data / "reports" / f"{report['day']}_am.md").read_text()
     assert "> 普通群精选" in markdown and "> ★ 高价值群" in markdown
 
@@ -161,19 +163,19 @@ def test_digest_admits_normal_breakouts_and_keeps_high_weight_out_of_displayed_s
 
 @pytest.mark.parametrize(("high_score", "normal_score"), [(0.64, 0.65), (0.74, 0.75)])
 def test_strong_normal_chat_wins_the_last_slot_against_a_lower_score_high_group(settings, db, high_score, normal_score):
-    db.set_channel_tier("tg_group", "high", "high")
-    _event(db, "高价值群的较低分话题", high_score, _item(db, "tg_group", "high", "topic"))
-    ordinary = _event(db, "普通群高分话题", normal_score, _item(db, "tg_group", "normal", "topic"))
+    db.set_channel_tier("qq_group", "high", "high")
+    _event(db, "高价值群的较低分话题", high_score, _item(db, "qq_group", "high", "topic"))
+    ordinary = _event(db, "普通群高分话题", normal_score, _item(db, "qq_group", "normal", "topic"))
 
     _, [winner] = _report(settings, db, DIGEST_MAX_EVENTS="1")
     assert winner["memory_id"] == ordinary and winner["normal_breakout"]
 
 
 def test_chat_candidate_cap_applies_after_tier_filtering(settings, db):
-    db.set_channel_tier("wechat_group", "high", "high")
+    db.set_channel_tier("qq_group", "high", "high")
     for index in range(20):
-        _event(db, f"多条低分条目 {index}", 0.66, _item(db, "wechat_group", "normal", str(index)))
-    eligible = _event(db, "较低分但属于高价值群", 0.57, _item(db, "wechat_group", "high", "keep"))
+        _event(db, f"多条低分条目 {index}", 0.66, _item(db, "qq_group", "normal", str(index)))
+    eligible = _event(db, "较低分但属于高价值群", 0.57, _item(db, "qq_group", "high", "keep"))
 
     _, [row] = _report(settings, db, NORMAL_CHAT_MIN_SCORE="0.67")
     assert row["memory_id"] == eligible and row["score"] == 0.57
@@ -198,8 +200,8 @@ def test_tier_adjusted_chat_score_competes_for_the_last_slot_across_sources(sett
 
 def test_report_fills_unused_source_budget_by_score_with_bilibili_coverage(settings, db):
     db.set_channel_tier("qq_group", "high", "high")
-    volumes = {"qq_group": 14, "bilibili": 16, "wechat_group": 12, "tg_group": 12, "wechat_mp": 12,
-               "coolapk": 12, "email": 12, "xiaoheihe": 12, "xiaohongshu": 12}
+    volumes = {"qq_group": 14, "bilibili": 16, "coolapk": 12, "email": 12,
+               "xiaoheihe": 12, "xiaohongshu": 12, "manual": 12}
     for source, count in volumes.items():
         for index in range(count):
             row = _item(db, source, "normal", str(index))
@@ -215,7 +217,7 @@ def test_report_fills_unused_source_budget_by_score_with_bilibili_coverage(setti
 
 @pytest.mark.parametrize("association", ["sources", "items", "perspectives"])
 def test_hydration_includes_tiers_of_associated_chat_groups(association):
-    chat = {"source": "tg_group", "channel_id": "group", "channel_name": "Telegram 技术群"}
+    chat = {"source": "qq_group", "channel_id": "group", "channel_name": "技术群"}
     event = {"memory_id": "event", "source": "coolapk", "channel_id": "original", "title": "同一话题",
              "summary": "归纳原文", "key_points": ["可核实的结论"], "normal_breakout": True}
     items = []
@@ -226,6 +228,6 @@ def test_hydration_includes_tiers_of_associated_chat_groups(association):
     else:
         event["meta"] = {"consolidation": {"perspectives": [chat]}}
 
-    result = digest.hydrate_report_event(event, items, channel_tiers={("tg_group", "group"): "high"})
+    result = digest.hydrate_report_event(event, items, channel_tiers={("qq_group", "group"): "high"})
     assert result["channel_tier"] == "high" and result["normal_breakout"] is False
     assert result["chat_channels"] == [{**chat, "tier": "high"}]

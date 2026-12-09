@@ -71,19 +71,6 @@ def verify_files(batch, radar, vectors):
         raise ValueError("批次号或双侧清单不一致")
     check_database(verify_file(radar, "radar.db", doc["radar_db_sha256"]), radar=True)
     verify_file(radar, "env.backup", doc["env_backup_sha256"])
-    for name, info in doc.get("wewe_rss_dbs", {}).items():
-        if Path(name).name != name or not name.endswith(".db"):
-            raise ValueError("WeWe-RSS 库名无效")
-        check_database(verify_file(radar / "wewe_rss_db", name, info["sha256"]))
-    for name, info in doc.get("we_mp_rss_dbs", {}).items():
-        path = Path(name)
-        if path.is_absolute() or path.as_posix() != name or not name.endswith(".db"):
-            raise ValueError("we-mp-rss 库路径无效")
-        check_database(verify_file(radar / "we_mp_rss_db", name, info["sha256"]))
-    for name, digest in doc.get("we_mp_rss_state_files", {}).items():
-        if name not in {"wx.lic", "key.lic"}:
-            raise ValueError("we-mp-rss 授权状态文件名无效")
-        verify_file(radar / "we_mp_rss_state", name, digest)
     if "mirror_files" in doc:
         mirrored = {p.relative_to(radar).as_posix()
                     for directory in ("config_mirror", "data_mirror")
@@ -230,9 +217,7 @@ def main():
                     break
         doc = verify_files(batch, radar, vectors)
         counts, differences = restore_vectors(doc, vectors, radar)
-        print(json.dumps({"batch": batch, "sqlite": "ok", "wewe_dbs": len(doc.get("wewe_rss_dbs", {})),
-                          "we_mp_rss_dbs": len(doc.get("we_mp_rss_dbs", {})),
-                          "we_mp_rss_state_files": len(doc.get("we_mp_rss_state_files", {})),
+        print(json.dumps({"batch": batch, "sqlite": "ok",
                           "memory_files": len(doc.get("memory_files", {})), "qdrant_version": doc["qdrant_version"],
                           "qdrant_status": doc.get("qdrant_status"), "qdrant_reason": doc.get("qdrant_reason"),
                           "restored_points": counts, "index_differences": differences}))

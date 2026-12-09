@@ -352,30 +352,30 @@ const {renderMeta, renderEventFooter, renderEvent} = vm.runInNewContext(
 );
 const link = (source, channel_id, name) => ({source, channel_id, url: "https://example.test/" + name});
 const sources = [
-  link("tg_group", "one", "primary"), link("tg_group", "one", "same-channel"),
-  link("tg_group", "one", "extra-message"),
+  link("bilibili", "one", "primary"), link("bilibili", "one", "same-channel"),
+  link("bilibili", "one", "extra-message"),
   link("coolapk", "one", "coolapk"), link("coolapk", "one", "extra-coolapk"),
-  link("tg_group", "two", "two"), link("wechat_mp", "three", "three"),
+  link("bilibili", "two", "two"), link("email", "three", "three"),
   {source: "qq_group", channel_id: "bad", url: "javascript:void(0)"},
 ];
 const event = {
-  source: "tg_group", primary_url: sources[0].url, sources,
-  source_summary: {platform_count: 2, platforms: ["tg_group", "coolapk"], channel_count: 4, spectrum: [1, {}]},
+  source: "bilibili", primary_url: sources[0].url, sources,
+  source_summary: {platform_count: 2, platforms: ["bilibili", "coolapk"], channel_count: 4, spectrum: [1, {}]},
   classification: {version: 99, categories: null},
 };
 const coverage = renderMeta(event, null).children;
 const badges = coverage.filter(child => child.className === "source-badge secondary-source-badge");
 assert.deepEqual(badges.map(badge => badge.dataset.source), ["coolapk"]);
 assert.equal(coverage.find(child => child.className === "consolidation-badge cross-platform-badge").textContent, "跨 2 平台 · 4 来源");
-const historical = renderMeta({source: "tg_group", sources: sources.slice(0, 6)}, null).children;
+const historical = renderMeta({source: "bilibili", sources: sources.slice(0, 6)}, null).children;
 assert.equal(historical.find(child => child.className === "consolidation-badge cross-platform-badge").textContent, "跨 2 平台 · 3 来源");
 const sameSource = renderMeta({
-  source: "tg_group",
-  sources: [link("tg_group", "one", "a"), link("tg_group", "two", "b"), link("tg_group", "three", "c"), link("tg_group", "four", "d")],
-  source_summary: {platform_count: 1, platforms: ["tg_group"], channel_count: 4},
+  source: "bilibili",
+  sources: [link("bilibili", "one", "a"), link("bilibili", "two", "b"), link("bilibili", "three", "c"), link("bilibili", "four", "d")],
+  source_summary: {platform_count: 1, platforms: ["bilibili"], channel_count: 4},
 }, null).children;
 assert.equal(sameSource.find(child => child.className === "consolidation-badge same-source-badge").textContent, "同源折叠 4 频道");
-assert.equal(renderMeta({source: "tg_group"}, null).children.length, 1);
+assert.equal(renderMeta({source: "bilibili"}, null).children.length, 1);
 const story = {topic_title: "<b>部署专题</b>", delta: "开放推送", shift: "进入稳定版"};
 const assessed = renderMeta({...event, story_link: story, conflict_count: 2, has_comparison: true}, null).children;
 assert.equal(assessed.find(child => child.className === "topic-badge").textContent, "专题 · <b>部署专题</b>");
@@ -388,12 +388,12 @@ const copy = storyCard.children.find(child => child.className === "event-preview
 assert.equal(copy.children.find(child => child.className === "story-delta-callout").textContent,
   "今日增量：开放推送 · 风向：进入稳定版");
 const highlightedEvent = {
-  highlighted: true, source: "tg_group",
-  sources: [link("tg_group", "one", "tg"), link("coolapk", "two", "cool")],
-  source_summary: {platform_count: 2, platforms: ["tg_group", "coolapk"], channel_count: 2},
+  highlighted: true, source: "bilibili",
+  sources: [link("bilibili", "one", "bili"), link("coolapk", "two", "cool")],
+  source_summary: {platform_count: 2, platforms: ["bilibili", "coolapk"], channel_count: 2},
 };
 const hiBadges = renderMeta(highlightedEvent, null).children.filter(c => c.className.includes("source-badge"));
-assert.deepEqual(hiBadges.map(b => [b.textContent, b.dataset.source]), [["我的投喂", "manual"], ["TG", "tg_group"], ["酷安", "coolapk"]]);
+assert.deepEqual(hiBadges.map(b => [b.textContent, b.dataset.source]), [["我的投喂", "manual"], ["B站", "bilibili"], ["酷安", "coolapk"]]);
 const actions = renderEventFooter(event, null).children[0].children[0].children;
 const primary = actions.find(child => child.className === "original-link");
 assert.equal(primary.textContent, "原文 ↗");
@@ -415,9 +415,9 @@ const liveFooter = renderEventFooter(event, null).children[0];
 assert.equal(liveFooter.children[1].children.filter(child => child.className === "vote-btn").length, 2);
 
 const urls = Array.from({length: 4}, (_, index) => `https://example.test/anonymous-${index}`);
-const anonymous = urls.map(url => ({source: "tg_group", url}));
+const anonymous = urls.map(url => ({source: "bilibili", url}));
 const snapshot = renderEventFooter({
-  source: "tg_group", sources: [...anonymous, anonymous[2]], has_full_content: false, vote: 1, note: "历史批注",
+  source: "bilibili", sources: [...anonymous, anonymous[2]], has_full_content: false, vote: 1, note: "历史批注",
 }, null);
 const [snapshotActions, snapshotCurate] = snapshot.children[0].children;
 assert.equal(snapshotActions.children.find(child => child.className === "original-link").href, urls[0]);
@@ -731,7 +731,7 @@ const probe = {
   ],
   chat_highlights: [
     {channel_name: "固件测试群", source: "qq_group", channel_tier: "high", snippet: "两台设备收到推送"},
-    {channel_name: "一般讨论群", source: "wechat_group", channel_tier: "normal", snippet: "仍在等待"},
+    {channel_name: "一般讨论群", source: "qq_group", channel_tier: "normal", snippet: "仍在等待"},
   ],
   web_sources: [
     {title: "公告原文", url: announcement, provider: "brave", snippet: "更新分批开放"},
@@ -763,7 +763,7 @@ assert.deepEqual(findings.querySelectorAll(".analysis-tag").map(tag => tag.textC
 assert.equal(findings.querySelector("p").textContent, claim);
 assert.match(findings.textContent, /厂商公告.*档案有历史版本.*QQ.*群聊补充机型/);
 assert.equal(panel.querySelector("img"), null);
-assert.deepEqual(chats.children.map(row => row.textContent), ["固件测试群★QQ 群两台设备收到推送", "一般讨论群微信群仍在等待"]);
+assert.deepEqual(chats.children.map(row => row.textContent), ["固件测试群★QQ 群两台设备收到推送", "一般讨论群QQ 群仍在等待"]);
 assert.deepEqual(sources.querySelectorAll(".analysis-tag").map(tag => tag.textContent), ["Brave", "Tavily"]);
 assert.match(sources.textContent, /公告原文.*更新分批开放.*媒体实测.*首批支持三款设备/);
 assert.deepEqual(panel.querySelectorAll("a").map(link => [link.href, link.target, link.rel]),
@@ -866,7 +866,7 @@ assert.match(probeTime.textContent, /^上次深挖：\d{2}-\d{2} \d{2}:\d{2}/);
 def test_pwa_probe_opens_analysis_for_multiple_sources_while_detail_loads(run_reader_js):
     run_reader_js(r"""
 const event = {
-  memory_id: "multi", title: "多源消息", sources: [{source: "coolapk"}, {source: "tg_group"}], has_probe: false,
+  memory_id: "multi", title: "多源消息", sources: [{source: "coolapk"}, {source: "bilibili"}], has_probe: false,
 };
 const path = "/api/events/multi";
 const earlier = deferred();
@@ -1044,13 +1044,13 @@ def test_pwa_reader_opens_undercurrent_detail_with_get_and_signal(run_reader_js)
 const ucPath = "/api/undercurrent/uc%2F1";
 respond(ucPath, {
   memory_id: "uc/1",
-  source: "wechat_group",
-  items: [{source: "wechat_group", content: "群友讨论原始记录"}],
+  source: "qq_group",
+  items: [{source: "qq_group", content: "群友讨论原始记录"}],
 });
 await openReader({
   memory_id: "uc/1",
   title: "群聊异动标题",
-  source: "wechat_group",
+  source: "qq_group",
   _isUndercurrent: true,
 });
 const req = requests.at(-1);
@@ -1068,7 +1068,7 @@ respond("/api/undercurrent/uc%2F2", late.promise);
 const pendingOpen = openReader({
   memory_id: "uc/2",
   title: "关闭中断测试",
-  source: "wechat_group",
+  source: "qq_group",
   _isUndercurrent: true,
 });
 const abortReq = requests.at(-1);
@@ -1077,7 +1077,7 @@ assert.equal(abortReq.path, "/api/undercurrent/uc%2F2");
 assert.equal(abortReq.signal.aborted, false);
 dialog.close();
 assert.equal(abortReq.signal.aborted, true);
-late.resolve({memory_id: "uc/2", source: "wechat_group", items: [{source: "wechat_group", content: "迟到的群聊记录"}]});
+late.resolve({memory_id: "uc/2", source: "qq_group", items: [{source: "qq_group", content: "迟到的群聊记录"}]});
 await pendingOpen;
 await settle();
 assert.doesNotMatch(readerBody.textContent, /迟到的群聊记录/);
@@ -1238,7 +1238,7 @@ assert.doesNotMatch(standaloneProbe.textContent, /旧深挖摘要|旧深挖发�
 
 def test_pwa_reader_switches_between_comparison_and_topic_timeline(run_reader_js):
     run_reader_js(r"""
-const event = {memory_id: "release", title: "开始推送", source: "tg_group"};
+const event = {memory_id: "release", title: "开始推送", source: "bilibili"};
 const story_link = {
   topic_id: topic.memory_id, topic_slug: topic.slug, prev_context: "固件完成测试",
   delta: "开放分批推送", shift: "进入稳定版",
@@ -1738,9 +1738,9 @@ assert.equal($("#note-dirty").textContent, "已保存");
 """)
 
 
-def test_pwa_reader_formats_tg_group_chat_transcript(run_reader_js):
+def test_pwa_reader_formats_qq_group_chat_transcript(run_reader_js):
     run_reader_js(r"""
-const event = {memory_id: "tg-chat", title: "工具链运行时架构讨论", source: "tg_group"};
+const event = {memory_id: "qq-chat-long", title: "工具链运行时架构讨论", source: "qq_group"};
 const longQuote = "确实，但很多人把“接入底层能力”和“完成稳定交付”这两件事混为一谈了。实际上决定可靠性的往往是执行循环、上下文压缩、权限隔离与失败恢复等外围编排机制。";
 const content = [
   `[13:06 用户甲]: (回复 ${longQuote}) 请问能把本地执行循环做到线上同款稳定性吗？`,
@@ -1754,8 +1754,8 @@ const content = [
   "javascript:alert(1)",
   "转发自 示例科技圈",
 ].join("\n");
-respond("/api/events/tg-chat", {
-  items: [{source: "tg_group", extra: {tg_kind: "group"}, content}],
+respond("/api/events/qq-chat-long", {
+  items: [{source: "qq_group", content}],
 });
 await openReader(event, new Element("button"));
 
@@ -1803,7 +1803,7 @@ assert.equal(messages[2].querySelector(".chat-forward").textContent, "转发自 
 """)
 
 
-def test_pwa_reader_formats_qq_and_wechat_group_edge_cases(run_reader_js):
+def test_pwa_reader_formats_qq_group_edge_cases(run_reader_js):
     run_reader_js(r"""
 const event = {memory_id: "qq-chat", title: "群聊讨论", source: "qq_group"};
 const qqContent = [
@@ -1811,14 +1811,14 @@ const qqContent = [
   "[23:01 成员乙[南区]] (回复 成员甲[北区/一队]「有谁整理过配置说明吗？」): @成员甲[北区/一队] 直接看示例文档",
   "[18:13 成员丙] (回复 群友丁(临时备注「那个示例标题 (测试截断…」): 正常的",
 ].join("\n");
-const wechatContent = [
+const secondGroupContent = [
   "[00:35 路人戊]: 新工具链太好用了。",
   "[00:36 路人己] (回复 路人庚「这个套餐恢复原价之后消耗真快」): 现在调整方案了吗",
 ].join("\n");
 respond("/api/events/qq-chat", {
   items: [
     {source: "qq_group", channel_name: "测试技术群", author: "成员甲", timestamp: "2026-12-01T14:49:00Z", content: qqContent},
-    {source: "wechat_group", channel_name: "测试交流群", author: "路人己", timestamp: "2026-12-01T16:35:00Z", content: wechatContent},
+    {source: "qq_group", channel_name: "测试交流群", author: "路人己", timestamp: "2026-12-01T16:35:00Z", content: secondGroupContent},
   ],
 });
 await openReader(event, new Element("button"));
@@ -1838,20 +1838,20 @@ assert.equal(qqMessages[2].querySelector(".chat-reply-author").textContent, "回
 assert.equal(qqMessages[2].querySelector(".chat-reply-text").textContent, "那个示例标题 (测试截断…");
 assert.equal(qqMessages[2].querySelector(".chat-text").textContent, "正常的");
 
-const wechatMessages = transcripts[1].querySelectorAll(".chat-message");
-assert.equal(wechatMessages.length, 2);
-assert.equal(wechatMessages[1].querySelector(".chat-reply-author").textContent, "回复 · 路人庚");
-assert.equal(wechatMessages[1].querySelector(".chat-reply-text").textContent, "这个套餐恢复原价之后消耗真快");
+const secondMessages = transcripts[1].querySelectorAll(".chat-message");
+assert.equal(secondMessages.length, 2);
+assert.equal(secondMessages[1].querySelector(".chat-reply-author").textContent, "回复 · 路人庚");
+assert.equal(secondMessages[1].querySelector(".chat-reply-text").textContent, "这个套餐恢复原价之后消耗真快");
 """)
 
 
-def test_pwa_reader_keeps_tg_channel_and_articles_in_prose(run_reader_js):
+def test_pwa_reader_keeps_articles_in_prose(run_reader_js):
     run_reader_js(r"""
-const channelEvent = {memory_id: "tg-chan", title: "频道公告", source: "tg_group"};
-respond("/api/events/tg-chan", {
+const channelEvent = {memory_id: "article-prose", title: "资讯公告", source: "coolapk"};
+respond("/api/events/article-prose", {
   items: [
-    {source: "tg_group", extra: {tg_kind: "channel"}, content: "[10:00 频道播报]: 这是一条单行频道快讯。\n\n第二段正文内容。"},
-    {source: "wechat_mp", extra: {}, content: "前言\n[10:00 引用]: 这不是群聊。"},
+    {source: "coolapk", extra: {}, content: "[10:00 频道播报]: 这是一条单行频道快讯。\n\n第二段正文内容。"},
+    {source: "email", extra: {}, content: "前言\n[10:00 引用]: 这不是群聊。"},
   ],
 });
 await openReader(channelEvent, new Element("button"));
@@ -1871,15 +1871,15 @@ const probe = {
   chat_highlights: [
     {
       channel_name: "示例科技群",
-      source: "tg_group",
+      source: "qq_group",
       channel_tier: "high",
       snippet: `[13:06 管理员] (回复 ${xss}) 实测可用。\n[13:07 群友] 同感\n第一点结论`,
     },
     {
-      channel_name: "测试微信群",
-      source: "wechat_group",
+      channel_name: "测试二群",
+      source: "qq_group",
       channel_tier: "normal",
-      snippet: "[09:12 张三]: 微信群也能结构化渲染",
+      snippet: "[09:12 张三]: 普通群聊也能结构化渲染",
     },
     {
       channel_name: "纯文本群",
@@ -1898,17 +1898,17 @@ assert.equal(list.tag, "ol");
 assert.equal(list.classList.contains("is-compact"), true);
 const cards = standaloneProbe.querySelectorAll(".probe-card");
 assert.equal(cards.length, 3);
-const tgMsgs = cards[0].querySelectorAll(".chat-message");
-assert.equal(tgMsgs.length, 2);
-assert.equal(tgMsgs[0].querySelector(".chat-speaker").textContent, "管理员");
-assert.equal(tgMsgs[0].querySelector(".chat-reply-text").textContent, xss);
-assert.equal(tgMsgs[0].querySelector(".chat-text").textContent, "实测可用。");
-assert.equal(tgMsgs[1].querySelector(".chat-text").textContent, "同感\n第一点结论");
+const highMsgs = cards[0].querySelectorAll(".chat-message");
+assert.equal(highMsgs.length, 2);
+assert.equal(highMsgs[0].querySelector(".chat-speaker").textContent, "管理员");
+assert.equal(highMsgs[0].querySelector(".chat-reply-text").textContent, xss);
+assert.equal(highMsgs[0].querySelector(".chat-text").textContent, "实测可用。");
+assert.equal(highMsgs[1].querySelector(".chat-text").textContent, "同感\n第一点结论");
 assert.equal(cards[0].querySelector("img"), null);
 
-const wechatList = cards[1].querySelector(".chat-transcript");
-assert.ok(wechatList);
-assert.equal(wechatList.classList.contains("is-compact"), true);
+const normalList = cards[1].querySelector(".chat-transcript");
+assert.ok(normalList);
+assert.equal(normalList.classList.contains("is-compact"), true);
 assert.equal(cards[1].querySelector(".chat-speaker").textContent, "张三");
 assert.equal(cards[2].querySelector(".chat-transcript"), null);
 assert.equal(cards[2].querySelector(".probe-chat-plain").textContent, "第一行纯文本\n第二行纯文本");
@@ -2029,7 +2029,7 @@ def test_digest_balances_collection_and_report_slots_by_source(settings, db, ite
             "content": f"{source} 独立报道第{index}篇\n新增的事实为条目{index}。",
         })
         for source, count, stamp in [
-            ("coolapk", 65, recent), ("wechat_mp", 3, recent - timedelta(hours=4)), ("xiaoheihe", 2, recent - timedelta(hours=5)),
+            ("coolapk", 65, recent), ("bilibili", 3, recent - timedelta(hours=4)), ("xiaoheihe", 2, recent - timedelta(hours=5)),
         ]
         for index in range(count)
     ]
@@ -2038,16 +2038,16 @@ def test_digest_balances_collection_and_report_slots_by_source(settings, db, ite
     result = digest.run(configured, "am")
     assert result["events"] == 17
     analyzed = db.rows("SELECT r.source FROM event_items ei JOIN raw_items r ON r.memory_id=ei.item_id")
-    assert Counter(row["source"] for row in analyzed) == {"coolapk": 15, "wechat_mp": 3, "xiaoheihe": 2}
+    assert Counter(row["source"] for row in analyzed) == {"coolapk": 15, "bilibili": 3, "xiaoheihe": 2}
     [saved] = db.rows("SELECT * FROM reports WHERE memory_id=?", (result["report_id"],))
     content = json.loads(saved["content"])
-    assert Counter(event["source"] for event in content["events"]) == {"coolapk": 12, "wechat_mp": 3, "xiaoheihe": 2}
+    assert Counter(event["source"] for event in content["events"]) == {"coolapk": 12, "bilibili": 3, "xiaoheihe": 2}
     assert {row["source"]: row["count"] for row in content["overview"]["by_source"]} == {
-        "coolapk": 12, "wechat_mp": 3, "xiaoheihe": 2,
+        "coolapk": 12, "bilibili": 3, "xiaoheihe": 2,
     }
     assert 1 <= len(content["overview"]["highlights"]) <= 4
     markdown = (settings.data / "reports" / f"{saved['day']}_am.md").read_text()
-    assert all(label in markdown for label in ("## 本期要点总览", "酷安（12 条）", "公众号（3 条）", "小黑盒（2 条）"))
+    assert all(label in markdown for label in ("## 本期要点总览", "酷安（12 条）", "B站（3 条）", "小黑盒（2 条）"))
     with TestClient(create_app(settings), base_url="https://radar.test") as client:
         response = client.get("/api/reports/latest", headers=_auth(settings))
         assert response.status_code == 200
@@ -2130,7 +2130,7 @@ def test_report_source_coverage_and_detail_perspectives(settings, db, item):
             "url": f"https://example.test/{source}/release", "content": statement,
         })
         for source, channel, statement in [
-            ("tg_group", "维护频道", "星洲固件已上线。"), ("coolapk", "酷安论坛", "论坛确认固件已上线。"),
+            ("bilibili", "维护频道", "星洲固件已上线。"), ("coolapk", "酷安论坛", "论坛确认固件已上线。"),
         ]
     ]
     ids = db.ingest([(row, "") for row in originals])
@@ -2145,7 +2145,7 @@ def test_report_source_coverage_and_detail_perspectives(settings, db, item):
         [event] = client.get("/api/reports/latest").json()[0]["content"]["events"]
         assert event["primary_url"] == originals[0].url
         assert event["source_summary"] == {
-            "channel_count": 2, "platform_count": 2, "platforms": ["tg_group", "coolapk"], "merged_count": 0,
+            "channel_count": 2, "platform_count": 2, "platforms": ["bilibili", "coolapk"], "merged_count": 0,
             "corroboration_bonus": 0.02, "spectrum": None,
         }
         detail = client.get(f"/api/events/{event_id}").json()

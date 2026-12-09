@@ -88,7 +88,7 @@ _COMMON = frozenset("""
     some than that the their them these they this those through was were when where which while will with would
     video article group content share
     他们 其中 内容 介绍 以及 相关 讨论 表示 提到 提供 分享 视频 文章 话题 用户 进行 这个 这些 可以 目前
-    通过 根据 一些 更多 不同 来自 本次 如何 没有 已经 使用 主要 包括 情况 继续 需要 可能 认为 公众号 公众 众号
+    通过 根据 一些 更多 不同 来自 本次 如何 没有 已经 使用 主要 包括 情况 继续 需要 可能 认为
     公告 发布 宣布 报道 信息 消息 提醒 说明 通知
 """.split())
 _PARAPHRASES = tuple((re.compile(pattern), replacement) for pattern, replacement in (

@@ -53,7 +53,6 @@ trap 'exit 143' TERM HUP
 echo "[$(date '+%F %T')] 冷备开始（batch=$RUN_TS）"
 STAGE_DIR="$(mktemp -d "$BASE_DIR/data/.backup_stage.${RUN_TS}.XXXXXX")"
 QSTAGE_DIR="$(mktemp -d "$BASE_DIR/data/.backup_stage.qdrant.${RUN_TS}.XXXXXX")"
-mkdir -p "$STAGE_DIR/wewe_rss_db" "$STAGE_DIR/we_mp_rss_db" "$STAGE_DIR/we_mp_rss_state"
 
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
 export RSYNC_RSH="ssh ${SSH_OPTS[*]}"
@@ -127,43 +126,7 @@ snapshot_sqlite "$BASE_DIR/data/radar.db" "$STAGE_DIR/radar.db" radar
 DB_SHA256="$(shasum -a 256 "$STAGE_DIR/radar.db" | awk '{print $1}')"
 test -n "$DB_SHA256"
 
-# 2. 为新旧公众号 RSS 的 SQLite 库单独生成在线一致快照
-WEWE_ITEMS=""
-for wewe_db in "$BASE_DIR/data/wewe-rss"/*.db(N); do
-  db_name="$(basename "$wewe_db")"
-  snapshot_sqlite "$wewe_db" "$STAGE_DIR/wewe_rss_db/$db_name"
-  db_sha="$(shasum -a 256 "$STAGE_DIR/wewe_rss_db/$db_name" | awk '{print $1}')"
-  WEWE_ITEMS="${WEWE_ITEMS}${db_name}|${db_sha}"$'\n'
-done
-
-WE_MP_RSS_DATA="$BASE_DIR/data/we-mp-rss"
-for mp_db in "$WE_MP_RSS_DATA"/**/*.db(ND); do
-  db_name="${mp_db#"$WE_MP_RSS_DATA/"}"
-  case "$db_name" in
-    cache/*|weread-chrome-profile/*|logs/*) continue ;;
-  esac
-  db_snapshot="$STAGE_DIR/we_mp_rss_db/$db_name"
-  mkdir -p "${db_snapshot:h}"
-  snapshot_sqlite "$mp_db" "$db_snapshot"
-done
-
-# wx.lic 保存公众号授权信息，key.lic 保存加密的浏览器 Cookie。
-for name in wx.lic key.lic; do
-  state_file="$WE_MP_RSS_DATA/$name"
-  [[ -e "$state_file" || -L "$state_file" ]] || continue
-  if [[ ! -f "$state_file" || -L "$state_file" ]]; then
-    echo "ERROR: we-mp-rss 授权状态文件必须是普通文件 ($name)" >&2
-    exit 1
-  fi
-  staged_state="$STAGE_DIR/we_mp_rss_state/$name"
-  install -m 600 "$state_file" "$staged_state"
-  if [[ ! -s "$staged_state" ]] || ! cmp -s "$state_file" "$staged_state"; then
-    echo "ERROR: we-mp-rss 授权状态文件为空或快照期间发生变化 ($name)" >&2
-    exit 1
-  fi
-done
-
-# 3. 打包配置、宪法、日报与会话文件（运行中的 RSS 数据目录已单独处理）
+# 2. 打包配置、宪法与日报
 if [ ! -f "$BASE_DIR/.env" ]; then
   echo "ERROR: 缺少必需配置 $BASE_DIR/.env，拒绝打包发布" >&2
   exit 1
@@ -174,28 +137,15 @@ test -n "$ENV_SHA256"
 
 rsync -az --delete \
   --exclude '/.backup.lock' \
-  --exclude '/.collect.lock' --exclude '/.digest.lock' --exclude '/.tg-session*.lock' \
+  --exclude '/.collect.lock' --exclude '/.digest.lock' \
   --exclude '/.xhs-collect.lock' --exclude 'xiaohongshu/bin/' \
   --exclude '/.backup-retry' \
   --exclude 'media_cache/' \
-  --exclude 'wewe-rss/' \
-  --exclude 'we-mp-rss/' \
-  --exclude '/sessions/*.session' --exclude '/sessions/*.session-wal' \
-  --exclude '/sessions/*.session-shm' --exclude '/sessions/*.session-journal' \
   --exclude 'radar.db*' \
   --exclude '.backup_stage*/' \
   --exclude 'pre_restore_*/' \
   "$BASE_DIR/data/" "$STAGE_DIR/data_mirror/"
 
-# Telethon 会话也是 SQLite；登录或采集可能正在写入。
-if [[ -L "$STAGE_DIR/data_mirror/sessions" ]]; then
-  echo "ERROR: 会话暂存目录是符号链接，无法建立独立快照" >&2
-  exit 1
-fi
-for session in "$BASE_DIR/data/sessions"/*.session(N); do
-  mkdir -p "$STAGE_DIR/data_mirror/sessions"
-  snapshot_sqlite "$session" "$STAGE_DIR/data_mirror/sessions/${session:t}"
-done
 rsync -az --delete "$BASE_DIR/config/" "$STAGE_DIR/config_mirror/"
 
 # 4. 验证可选向量层并为雷达专用集合生成快照
@@ -285,17 +235,17 @@ if [[ "$MEMORY_VECTOR_ENABLED" == true ]]; then
   fi
 fi
 
-# 5. 校验必需的本机文件并生成批次清单
+# 4. 校验必需的本机文件并生成批次清单
 phase="生成清单"
 python3 -E - "$BASE_DIR/scripts" "$STAGE_DIR" "$QSTAGE_DIR" "$RUN_TS" "$qdrant_status" "$qdrant_reason" "$QDRANT_VER" \
-  "$DB_SHA256" "$ENV_SHA256" "$WEWE_ITEMS" "$MANIFEST_ITEMS" "${(j:,:)REQUIRED_IR_COLS}" "$MEMORY_VECTOR_ENABLED" << 'PY'
+  "$DB_SHA256" "$ENV_SHA256" "$MANIFEST_ITEMS" "${(j:,:)REQUIRED_IR_COLS}" "$MEMORY_VECTOR_ENABLED" << 'PY'
 import json, pathlib, sys
 
 sys.path.insert(0, sys.argv[1])
 from verify_backup import sha256_file
 
 stage_dir, qstage_dir = map(pathlib.Path, sys.argv[2:4])
-run_ts, qstatus, qreason, qver, db_sha, env_sha, raw_wewe, raw_items, req_csv, vector_flag = sys.argv[4:]
+run_ts, qstatus, qreason, qver, db_sha, env_sha, raw_items, req_csv, vector_flag = sys.argv[4:]
 required_cols = req_csv.split(",") if qstatus == "healthy" else []
 
 db_file = stage_dir / "radar.db"
@@ -305,14 +255,6 @@ assert db_sha and sha256_file(db_file) == db_sha, "radar.db SHA256 校验失败"
 env_file = stage_dir / "env.backup"
 assert env_file.is_file() and env_file.stat().st_size > 0, "暂存区缺少 env.backup"
 assert env_sha and sha256_file(env_file) == env_sha, "env.backup SHA256 校验失败"
-
-wewe_map = {}
-for line in raw_wewe.strip().splitlines():
-    if "|" in line:
-        name, sha = line.split("|", 1)
-        wp = stage_dir / "wewe_rss_db" / name
-        assert wp.is_file() and wp.stat().st_size > 0 and sha256_file(wp) == sha, f"wewe_rss_db/{name} 校验失败"
-        wewe_map[name] = {"sha256": sha}
 
 qmap = {}
 for line in raw_items.splitlines():
@@ -327,7 +269,6 @@ mirror_files = {
 }
 memory_files = {name: sha for name, sha in mirror_files.items()
                 if name.startswith("data_mirror/memory/") and name.endswith(".md")}
-we_mp_rss_db = stage_dir / "we_mp_rss_db"
 
 doc = {
     "batch": run_ts,
@@ -338,14 +279,6 @@ doc = {
     "radar_db_sha256": db_sha,
     "env_backup_sha256": env_sha,
     "required_info_radar_collections": required_cols,
-    "wewe_rss_dbs": wewe_map,
-    "we_mp_rss_dbs": {
-        p.relative_to(we_mp_rss_db).as_posix(): {"sha256": sha256_file(p)}
-        for p in sorted(we_mp_rss_db.rglob("*.db"))
-    },
-    "we_mp_rss_state_files": {
-        p.name: sha256_file(p) for p in sorted((stage_dir / "we_mp_rss_state").iterdir())
-    },
     "qdrant_collections": qmap,
     "memory_files": memory_files,
     "mirror_files": mirror_files,
@@ -366,7 +299,6 @@ fi
 ssh "${SSH_OPTS[@]}" nas-backup "$create_batch"
 rsync -az --timeout=120 "${LINK_DEST_OPT[@]}" \
   --exclude '/radar.db-wal' --exclude '/radar.db-shm' \
-  --exclude '/wewe_rss_db/*-wal' --exclude '/wewe_rss_db/*-shm' \
   "$STAGE_DIR/" "nas-backup:$NAS_ROOT/runs/$RUN_TS/"
 if [[ "$qdrant_status" != degraded ]]; then
   rsync -az --timeout=120 "$QSTAGE_DIR/" "nas-backup:$NAS_QDRANT_ROOT/runs/$RUN_TS/"

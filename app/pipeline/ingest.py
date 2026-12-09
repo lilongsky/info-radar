@@ -56,7 +56,7 @@ def _static_image(data: bytes, *, minimum_dimension: int = 150) -> tuple[str, in
 
 def ingest_image(data: bytes, source: str, settings: Settings, db: Database, ocr: OCR, *,
                  allow_vision: bool, sticker: bool = False, supplied: str = "", allow_unread: bool = False) -> dict | None:
-    minimum_dimension = 1 if source == "tg_group" else 40 if source == "email" else 150
+    minimum_dimension = 40 if source == "email" else 150
     if sticker or (details := _static_image(data, minimum_dimension=minimum_dimension)) is None:
         return None
     ext, width, height = details
@@ -64,7 +64,7 @@ def ingest_image(data: bytes, source: str, settings: Settings, db: Database, ocr
         options = {"minimum_dimension": 40} if source == "email" and min(width, height) < 150 else {}
         text, vision, _ = ocr.analyze_image(data, supplied=supplied, allow_vision=allow_vision, **options)
     except OCRUnavailable:
-        if source not in {"tg_group", "email"} and not allow_unread:
+        if source != "email" and not allow_unread:
             raise
         # Keep attachments available for reading and for a later OCR retry.
         text = vision = ""

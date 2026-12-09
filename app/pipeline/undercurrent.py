@@ -17,7 +17,7 @@ from PIL import Image
 from ..config import Settings
 from ..db import Database, blocked_channel_matcher, stable_id
 from .analyze import MAGPIE_ERRORS, Analyzer, _parse_json_object
-from .sanitize import CHAT_GROUP_SOURCES, is_tg_broadcast_item, json_value, redact
+from .sanitize import CHAT_GROUP_SOURCES, json_value, redact
 
 log = logging.getLogger(__name__)
 
@@ -25,13 +25,11 @@ PROMPT_VERSION = "uc_v2.1"
 VALID_LABELS = frozenset({"POLICY_INDUSTRY", "LOCAL_BREAKING", "RUMOR_INTEL", "GROUP_CONFLICT", "NONE"})
 DELIVERABLE_LABELS = frozenset({"POLICY_INDUSTRY", "LOCAL_BREAKING", "RUMOR_INTEL", "GROUP_CONFLICT"})
 PRIVATE_SOURCES = frozenset(CHAT_GROUP_SOURCES)
-UNDERCURRENT_SOURCES = ("qq_group", "wechat_group", "tg_group")
+UNDERCURRENT_SOURCES = ("qq_group",)
 
 DEFAULT_PRIVATE_THRESHOLD = 0.55
-DEFAULT_TG_THRESHOLD = 0.65
 THRESHOLD_BOUNDS = {
     "private": (0.50, 0.65),
-    "tg_group": (0.55, 0.70),
 }
 
 DEFAULT_SELF_AUTHORS = frozenset({"unknown", "群友", "系统", ""})
@@ -42,25 +40,10 @@ def _self_authors(settings: Settings | None = None) -> frozenset[str]:
     if settings is None:
         return DEFAULT_SELF_AUTHORS
     return DEFAULT_SELF_AUTHORS | frozenset(settings.csv("UNDERCURRENT_SELF_AUTHORS", ""))
-QQ_WX_LINE_RE = re.compile(
+CHAT_LINE_RE = re.compile(
     r"^\[(\d{1,2}:\d{2})\s+([^\]]+?)\](?:\s*\(回复\s+(.+?)(?:「([^」]*)」)?\))?\s*[:：]\s*(.*)$"
 )
 URL_RE = re.compile(r"https?://[^\s<>\"'，。！？；：、（）【】「」]+", re.I)
-PROMO_RE = re.compile(
-    r"(?:https?://|t\.me/|@[A-Za-z0-9_]{4,}|优惠|返佣|代理|机场|兼职|引流|招[聘商]|"
-    r"拉新|福利|免费领|抽奖|点击链接|加群|私聊|telegram|频道|推广)",
-    re.I,
-)
-BOT_CMD_RE = re.compile(
-    r"^(?:/[a-zA-Z0-9_]+(?:@[A-Za-z0-9_]+)?(?:\s+.*)?|Welcome\b|欢迎加入|请完成(?:人机)?验证|Click\s+to\s+verify|Mute|Ban)",
-    re.I,
-)
-S5_SINGLE_BAN_RE = re.compile(
-    r"(?:(?:欢迎|joined|left|removed|banned|muted|unbanned|解封|封禁|踢出|禁言).{0,60}@[A-Za-z0-9_]+|@[A-Za-z0-9_]+.{0,40}(?:已被?(?:封禁|踢出|禁言|解封)|muted|banned|kicked))",
-    re.I,
-)
-PLATFORM_WIDE_WORDS_RE = re.compile(r"(?:全系|全部|所有用户|维护|停服|公告|封号潮|跑路|提现|全体)")
-HIGH_RISK_SEC_RE = re.compile(r"(?:CVSS\s*(?:v\d)?\s*[:：]?\s*(?:9\.\d|10(?:\.0)?)|0day|零日漏洞|在野利用)", re.I)
 KEYWORDS_WIN = re.compile(
     r"(?:\d+(?:\.\d+)?%|DeepSeek|Claude|GPT|Gemini|Kimi|Qwen|Codex|OpenAI|Anthropic|"
     r"封号|封杀|降智|吞吐|营收|token|限额|额度|维护|停服|漏洞|0day|跑路|提现|内部|保密|泄露|通知|邮件)",
@@ -138,7 +121,7 @@ def parse_segment_lines(content: str, *, self_authors: frozenset[str] = DEFAULT_
     parsed_msgs: list[dict] = []
     current: dict | None = None
     for ln in lines:
-        m = QQ_WX_LINE_RE.match(ln)
+        m = CHAT_LINE_RE.match(ln)
         if m:
             current = {
                 "time": m.group(1),
@@ -169,7 +152,7 @@ def number_segment_messages(content: str) -> tuple[str, dict[str, str]]:
     ref_authors: dict[str, str] = {}
     mid_idx = 0
     for ln in lines:
-        m = QQ_WX_LINE_RE.match(ln)
+        m = CHAT_LINE_RE.match(ln)
         if m or not out:
             mid_idx += 1
             ref = f"M{mid_idx}"
@@ -213,104 +196,6 @@ def window_ocr_text(text: str, *, is_probe_e: bool = False, limit: int | None = 
             break
     mid = "\n...\n".join(chunks) if chunks else text[head_n:head_n + remaining]
     return f"{head}\n...\n{mid}\n...\n{tail}"
-
-
-def build_tg_spam_context(segments: list[dict], *, self_authors: frozenset[str] = DEFAULT_SELF_AUTHORS) -> dict:
-    """Precompute cross-group hashes and shingles across current TG batch for S1/S4 rules."""
-    norm_groups: dict[str, set[str]] = defaultdict(set)
-    author_norm_groups: dict[tuple[str, str], set[str]] = defaultdict(set)
-    author_norm_cnt: Counter = Counter()
-    seg_shingles: dict[str, set[str]] = {}
-    seg_norm: dict[str, str] = {}
-
-    for seg in segments:
-        msgs = seg.get("msgs") or parse_segment_lines(seg.get("content", ""), self_authors=self_authors)["msgs"]
-        bodies = "\n".join(m["body"] for m in msgs)
-        clean = re.sub(r"[\s\W_]+", "", URL_RE.sub("", bodies).lower())[:200]
-        mid = seg["memory_id"]
-        seg_norm[mid] = clean
-        seg_shingles[mid] = _shingles(bodies, k=5)
-        if len(clean) >= 15:
-            norm_groups[clean].add(seg["channel_id"])
-            for m in msgs:
-                if m["author"] not in self_authors and len(m["body"]) >= 12:
-                    bc = re.sub(r"[\s\W_]+", "", URL_RE.sub("", m["body"]).lower())[:160]
-                    if len(bc) >= 12:
-                        author_norm_groups[(m["author"], bc)].add(seg["channel_id"])
-                        author_norm_cnt[(m["author"], bc)] += 1
-
-    cross_promo_ids: set[str] = set()
-    promo_cands = [s for s in segments if PROMO_RE.search(s.get("content", "")) and len(seg_shingles[s["memory_id"]]) >= 8]
-    for i, s1 in enumerate(promo_cands):
-        m1 = s1["memory_id"]
-        if len(norm_groups.get(seg_norm[m1], ())) >= 3:
-            cross_promo_ids.add(m1)
-            continue
-        sh1 = seg_shingles[m1]
-        hit_groups = {s1["channel_id"]}
-        for j, s2 in enumerate(promo_cands):
-            if i == j or s1["channel_id"] == s2["channel_id"]:
-                continue
-            sh2 = seg_shingles[s2["memory_id"]]
-            inter = len(sh1 & sh2)
-            if inter and inter / len(sh1 | sh2) >= 0.85:
-                hit_groups.add(s2["channel_id"])
-                if len(hit_groups) >= 3:
-                    cross_promo_ids.add(m1)
-                    break
-
-    return {
-        "cross_promo_ids": cross_promo_ids,
-        "author_norm_groups": author_norm_groups,
-        "author_norm_cnt": author_norm_cnt,
-    }
-
-
-def prefilter_tg_segment(seg: dict, cross_ctx: dict, *, s5_enabled: bool = True, s6_enabled: bool = True,
-                         self_authors: frozenset[str] = DEFAULT_SELF_AUTHORS) -> str | None:
-    """Deterministic TG spam/noise pre-filter S1..S6 returning rule tag or None if kept."""
-    mid = seg["memory_id"]
-    content = seg.get("content") or ""
-    msgs = seg.get("msgs") or parse_segment_lines(content, self_authors=self_authors)["msgs"]
-    combined_ocr = seg.get("combined_ocr") or ""
-
-    if mid in cross_ctx.get("cross_promo_ids", ()):
-        return "S1_cross_group_promo"
-
-    non_empty = [m for m in msgs if m["body"].strip()]
-    bodies_no_tags = re.sub(r"\[(?:图片|表情|视频|语音|贴纸|文件|转发|回复|图片:未缓存[^\]]*)\]", "", "".join(m["body"] for m in msgs))
-    bodies_no_tags = re.sub(r"\s+", "", bodies_no_tags)
-    if seg.get("msg_count", len(msgs)) <= 2 and len(bodies_no_tags) < 8 and not combined_ocr and not URL_RE.search(content) and "[聊天记录]" not in content:
-        return "S3_micro_or_empty"
-
-    for m in msgs:
-        bc = re.sub(r"[\s\W_]+", "", URL_RE.sub("", m["body"]).lower())[:160]
-        key = (m["author"], bc)
-        if len(cross_ctx.get("author_norm_groups", {}).get(key, ())) >= 2 and cross_ctx.get("author_norm_cnt", {}).get(key, 0) >= 5 and PROMO_RE.search(m["body"]):
-            return "S4_repeat_spammer"
-
-    if s5_enabled and non_empty:
-        bot_msgs = [m for m in non_empty if "bot" in m["author"].lower() or S5_SINGLE_BAN_RE.search(m["body"])]
-        if len(bot_msgs) == len(non_empty) and any(S5_SINGLE_BAN_RE.search(m["body"]) for m in non_empty):
-            human_replies = {m["author"] for m in non_empty if not m["author"].lower().endswith("bot") and m["author"] not in self_authors and not S5_SINGLE_BAN_RE.search(m["body"])}
-            if not PLATFORM_WIDE_WORDS_RE.search(content) and len(human_replies) < 2 and any("bot" in m["author"].lower() for m in non_empty):
-                return "S5_single_ban_or_join"
-
-    if s6_enabled and non_empty:
-        all_bot_or_feed = all("bot" in m["author"].lower() or "[链接]" in m["body"] or "[分享]" in m["body"] for m in non_empty)
-        human_followups = {m["author"] for m in non_empty if not m["author"].lower().endswith("bot") and m["author"] not in self_authors}
-        if all_bot_or_feed and URL_RE.search(content) and len(human_followups) < 2 and not HIGH_RISK_SEC_RE.search(content):
-            return "S6_rss_cve_bot"
-
-    if non_empty and not combined_ocr and not PLATFORM_WIDE_WORDS_RE.search(content) and not HIGH_RISK_SEC_RE.search(content):
-        if all(
-            BOT_CMD_RE.match(m["body"].strip())
-            or (m["author"].lower().endswith("bot") and not S5_SINGLE_BAN_RE.search(m["body"]) and not URL_RE.search(m["body"]) and len(m["body"].strip()) <= 80)
-            for m in non_empty
-        ):
-            return "S2_bot_verify_cmd"
-
-    return None
 
 
 def _crop_hash_match(h1, h2) -> bool:
@@ -624,7 +509,7 @@ def select_undercurrent_quota(
     grp_counts: Counter = Counter()
 
     def bucket(src: str) -> str:
-        return "private" if src in PRIVATE_SOURCES else "tg_group"
+        return "private" if src in PRIVATE_SOURCES else src
 
     def can_take(cand: dict, enforce_src_cap: bool = True) -> bool:
         if cand["memory_id"] in sel_ids:
@@ -670,7 +555,7 @@ def select_undercurrent_quota(
 
 
 def get_source_threshold(db: Database, source_bucket: str) -> float:
-    default = DEFAULT_PRIVATE_THRESHOLD if source_bucket == "private" else DEFAULT_TG_THRESHOLD
+    default = DEFAULT_PRIVATE_THRESHOLD
     rows = db.rows("SELECT value FROM job_state WHERE name=?", (f"undercurrent.threshold.{source_bucket}",))
     if not rows:
         return default
@@ -678,7 +563,7 @@ def get_source_threshold(db: Database, source_bucket: str) -> float:
         val = float(rows[0]["value"])
     except (TypeError, ValueError):
         return default
-    lo, hi = THRESHOLD_BOUNDS[source_bucket]
+    lo, hi = THRESHOLD_BOUNDS.get(source_bucket, (0.50, 0.65))
     return max(lo, min(hi, val))
 
 
@@ -828,7 +713,7 @@ def _load_segments_and_context(
                    us.disposition AS scan_disp
             FROM raw_items r
             LEFT JOIN undercurrent_scans us ON us.item_id = r.memory_id
-            WHERE r.status='active' AND r.source IN ('qq_group','wechat_group','tg_group')
+            WHERE r.status='active' AND r.source = 'qq_group'
               AND r.timestamp >= ?
             ORDER BY r.timestamp ASC, r.memory_id
         """, (cutoff,))
@@ -837,15 +722,13 @@ def _load_segments_and_context(
         r["media_id"]: dict(r)
         for r in db.rows("""
             SELECT media_id, source, local_path, width, height, ocr_text, vision_text
-            FROM media_assets WHERE source IN ('qq_group','wechat_group','tg_group')
+            FROM media_assets WHERE source = 'qq_group'
         """)
     }
 
     unscanned: list[dict] = []
     context: list[dict] = []
     for row in all_rows:
-        if row["source"] == "tg_group" and is_tg_broadcast_item(row):
-            continue
         extra = json_value(row.get("extra_json"), {})
         mids = [m["media_id"] for m in json_value(row.get("media_json"), []) if isinstance(m, dict) and m.get("media_id")]
         ocr_parts = [row.get("ocr_text") or ""]
@@ -911,21 +794,6 @@ def _load_group_priors(db: Database, *, days: int = 14) -> dict[tuple[str, str],
     return priors
 
 
-def _tg_budget_limit(db: Database, default_cap: int = 900) -> int:
-    since_day = (datetime.now(timezone.utc) - timedelta(days=14)).date().isoformat()
-    vols = sorted(
-        int(r["total_segs"]) for r in db.rows(
-            "SELECT day, SUM(scanned + positives) AS total_segs FROM undercurrent_group_stats WHERE source='tg_group' AND day>=? GROUP BY day",
-            (since_day,),
-        )
-        if r["total_segs"]
-    )
-    if len(vols) < 5:
-        return default_cap
-    p90 = vols[min(len(vols) - 1, math.floor(0.9 * len(vols)))]
-    return max(default_cap, round(1.5 * p90))
-
-
 def run_undercurrent_pipeline(
     settings: Settings,
     db: Database,
@@ -939,7 +807,6 @@ def run_undercurrent_pipeline(
     """Execute independent, un-constitutioned Undercurrent triage over 48h chat segments."""
     now_dt = (moment_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     stamp = now_dt.isoformat(timespec="seconds")
-    today_str = now_dt.date().isoformat()
     self_authors = _self_authors(settings)
     unscanned, context, media_by_id = _load_segments_and_context(
         db, window_hours=48, moment_utc=now_dt, self_authors=self_authors,
@@ -962,33 +829,11 @@ def run_undercurrent_pipeline(
             continue
         active_cands.append(seg)
 
-    # S5/S6 circuit-breaker flags from job_state
-    state_flags = {
-        r["name"]: r["value"]
-        for r in db.rows("SELECT name, value FROM job_state WHERE name IN ('undercurrent.s5_disabled','undercurrent.s6_disabled')")
-    }
-    s5_enabled = state_flags.get("undercurrent.s5_disabled") != "1"
-    s6_enabled = state_flags.get("undercurrent.s6_disabled") != "1"
-
-    tg_cands = [s for s in active_cands if s["source"] == "tg_group"]
-    priv_cands = [s for s in active_cands if s["source"] != "tg_group"]
-    tg_ctx = build_tg_spam_context(tg_cands, self_authors=self_authors) if tg_cands else {}
-
-    kept_tg: list[dict] = []
     prefiltered_count = 0
-    for seg in tg_cands:
-        stat_deltas[(seg["source"], seg["channel_id"], seg["day"])]["segments"] += 1
-        if rule := prefilter_tg_segment(seg, tg_ctx, s5_enabled=s5_enabled, s6_enabled=s6_enabled, self_authors=self_authors):
-            prefiltered_count += 1
-            scan_rows.append((seg["memory_id"], stamp, PROMPT_VERSION, seg["memory_id"], "prefiltered", rule))
-            stat_deltas[(seg["source"], seg["channel_id"], seg["day"])]["prefiltered"] += 1
-        else:
-            kept_tg.append(seg)
-
-    for seg in priv_cands:
+    for seg in active_cands:
         stat_deltas[(seg["source"], seg["channel_id"], seg["day"])]["segments"] += 1
 
-    all_kept = priv_cands + kept_tg
+    all_kept = active_cands
     probe_e_map = detect_probe_e(all_kept, unblocked_context, media_by_id)
     for seg in all_kept:
         seg["probe_e_hits"] = probe_e_map.get(seg["memory_id"], [])
@@ -1016,26 +861,11 @@ def run_undercurrent_pipeline(
             except Exception as exc:
                 log.warning("Undercurrent VLM backfill deferred (%s)", type(exc).__name__)
 
-    # Budget breaker for TG volume spikes (private groups always scan unconditionally)
     priors = _load_group_priors(db)
-    tg_cap = _tg_budget_limit(db)
-    if len(kept_tg) > tg_cap:
-        def _tg_priority(seg: dict) -> tuple:
-            st = priors.get((seg["source"], seg["channel_id"]), {})
-            prior = (st.get("judged_true", 0) + 1.5 * st.get("user_up", 0) + 1.0) / (st.get("segments", 0) + 20.0)
-            rot = int(stable_id("tg_rot", seg["channel_id"], today_str)[:8], 16) % 7 == 0
-            return (1 if seg["probe_e_hits"] else 0, 1 if rot else 0, prior)
-
-        kept_tg.sort(key=_tg_priority, reverse=True)
-        for seg in kept_tg[tg_cap:]:
-            scan_rows.append((seg["memory_id"], stamp, PROMPT_VERSION, seg["memory_id"], "skipped_budget", None))
-        kept_tg = kept_tg[:tg_cap]
-
-    # Order: private first -> Probe E -> TG group prior descending
+    # Order: Probe E -> group prior descending -> timestamp
     to_scan = sorted(
-        priv_cands + kept_tg,
+        all_kept,
         key=lambda s: (
-            0 if s["source"] != "tg_group" else 1,
             0 if s["probe_e_hits"] else 1,
             -((priors.get((s["source"], s["channel_id"]), {}).get("judged_true", 0) + 1.0) /
               (priors.get((s["source"], s["channel_id"]), {}).get("segments", 0) + 20.0)),
@@ -1048,7 +878,6 @@ def run_undercurrent_pipeline(
 
     guidance = build_undercurrent_guidance(db, constitution_text)
     priv_thresh = get_source_threshold(db, "private")
-    tg_thresh = get_source_threshold(db, "tg_group")
 
     if not settings.get("MAGPIE_API_KEY").strip():
         # No API configured -> leave unscanned rather than fabricating findings
@@ -1088,7 +917,7 @@ def run_undercurrent_pipeline(
     rerun_segs = [
         s for s in to_scan
         if (p := preds.get(s["memory_id"])) and p["label"] != "NONE"
-        and ((p["signal_confidence"] >= (priv_thresh if s["source"] in PRIVATE_SOURCES else tg_thresh) and p["signal_confidence"] < 0.75) or s["ocr_len"] > 800)
+        and ((p["signal_confidence"] >= priv_thresh and p["signal_confidence"] < 0.75) or s["ocr_len"] > 800)
         and (time.monotonic() - t_start) <= hard_timeout_seconds - 15.0
     ]
     if rerun_segs:
@@ -1120,8 +949,7 @@ def run_undercurrent_pipeline(
         pred = preds.get(mid)
         if not pred:
             continue
-        thresh = priv_thresh if seg["source"] in PRIVATE_SOURCES else tg_thresh
-        ok, _, witness_cnt = evaluate_code_gate(pred, seg, threshold=thresh, self_authors=self_authors)
+        ok, _, witness_cnt = evaluate_code_gate(pred, seg, threshold=priv_thresh, self_authors=self_authors)
         if not ok:
             continue
         stat_deltas[(seg["source"], seg["channel_id"], seg["day"])]["positives"] += 1

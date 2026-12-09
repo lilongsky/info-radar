@@ -38,7 +38,6 @@ _DEFAULT_IMAGE_TITLE = re.compile(
 _APP_DOMAIN_MAP: tuple[tuple[tuple[str, ...], str], ...] = (
     (("xiaohongshu.com", "xhslink.com", "xhslink.cn"), "小红书"),
     (("bilibili.com", "b23.tv"), "B站"),
-    (("mp.weixin.qq.com", "weixin.qq.com"), "微信"),
     (("x.com", "twitter.com", "t.co"), "X"),
     (("zhihu.com", "zhuanlan.zhihu.com"), "知乎"),
     (("coolapk.com",), "酷安"),
@@ -46,7 +45,6 @@ _APP_DOMAIN_MAP: tuple[tuple[tuple[str, ...], str], ...] = (
     (("douban.com",), "豆瓣"),
     (("github.com",), "GitHub"),
     (("youtube.com", "youtu.be"), "YouTube"),
-    (("t.me", "telegram.me"), "Telegram"),
     (("weibo.com", "weibo.cn"), "微博"),
     (("douyin.com", "iesdouyin.com"), "抖音"),
     (("kuaishou.com", "gifshow.com"), "快手"),

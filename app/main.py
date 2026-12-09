@@ -38,7 +38,7 @@ from .pipeline.shortcut_ingest import ingest_shortcut, parse_shortcut_payload
 from .pipeline.shortcut_url import enrich_shortcut_url
 from .push.fallback_alert import overdue_sources
 from .push.webpush import notify, validate_subscription
-from .schemas import (CHANNEL_TIER_SOURCES, OFFLINE_SYNC_CHANNEL_ID, WECHAT_MP_ACTIVE_FEED_ID,
+from .schemas import (CHANNEL_TIER_SOURCES, OFFLINE_SYNC_CHANNEL_ID,
                       ChannelTierSource, FeedbackInput, Source, is_offline_channel_watermark)
 from .search.probe import probe_event
 from .security import (SESSION_SECONDS, SIGNED_COOKIE, MediaRejected, _matches, identity, require_ingest,
@@ -134,7 +134,7 @@ def _report_overview(
     if recompute:
         blocked_srcs = dropped_sources or set()
         if isinstance(note := saved.get("chat_digest_note"), str) and note.strip() and not (
-            blocked_srcs & {"tg_group", "qq_group", "wechat_group"}
+            blocked_srcs & set(CHANNEL_TIER_SOURCES)
         ):
             overview["chat_digest_note"] = note
         if isinstance(email_note := saved.get("email_digest_note"), str) and email_note.strip() and "email" not in blocked_srcs:
@@ -392,7 +392,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "video_meta", "up_mid", "up_name", "discovery_bucket", "discovery_reason", "recommendation_reason",
                         "source_summary", "corroboration_bonus", "merged_count", "platform_count",
                         "distinct_channels", "sources_count", "extra_channels",
-                        "chat_channels", "channel_tier", "tg_broadcast_only",
+                        "chat_channels", "channel_tier",
                     ):
                         snapshot_fields.pop(key, None)
                 fields = {**stored, **snapshot_fields}
@@ -987,13 +987,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             row["recent_24h_count"] = counts[source, channel_id]
             row["is_sync_heartbeat"] = channel_id == OFFLINE_SYNC_CHANNEL_ID
             row["is_passive_channel"] = is_offline_channel_watermark(source, channel_id)
-            row["is_active_feed"] = source == "wechat_mp" and channel_id == WECHAT_MP_ACTIVE_FEED_ID
         return rows
 
     @app.get("/api/channels/tiers")
     def channel_tiers(_actor=Depends(user)):
         items = db.list_channel_tiers()
-        configured = db.channel_tier_map()
+        configured = db.channel_tier_map(CHANNEL_TIER_SOURCES)
         moment = datetime.now(timezone.utc)
         activity = db.recent_channel_activity((moment - timedelta(days=7)).isoformat(timespec="seconds"),
                                               moment.isoformat(timespec="seconds"))
@@ -1005,9 +1004,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         for row in activity:
             key = row["source"], _norm_tier_id(row["source"], row["channel_id"])
             row["tier"] = tiers.setdefault(key, "normal")
-            by_source[row["source"]]["active"] += 1
+            if row["source"] in by_source:
+                by_source[row["source"]]["active"] += 1
         for (source, _), tier in tiers.items():
-            by_source[source][tier] += 1
+            if source in by_source:
+                by_source[source][tier] += 1
         return {"items": items, "by_source": by_source, "active_channels": activity, "window_days": 7}
 
     @app.put("/api/channels/tiers")

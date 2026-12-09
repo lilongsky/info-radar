@@ -32,12 +32,9 @@ _XHS_PATH = re.compile(r"/(?:discovery/item|explore|user/profile/[a-zA-Z0-9_-]+)
 _BILI_PATH = re.compile(r"/video/(BV[0-9A-Za-z]{10}|av[0-9]{1,18})/?\Z")
 _TWEET_PATH = re.compile(r"/(?:[A-Za-z0-9_]+/status|i/web/status)/([0-9]{1,22})(?:/(?:photo|video)/\d+)?/?\Z")
 _COOLAPK_PATH = re.compile(r"/feed/([0-9]+)/?\Z")
-_TG_USERNAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_]{3,31}")
 _XHS_HOSTS = ("xiaohongshu.com", "xhslink.cn", "xhslink.com")
 _HEYBOX_HOSTS = ("xiaoheihe.cn", "heybox.cn")
-_TG_HOSTS = ("t.me", "telegram.me")
 _TRACKING = {"spm", "spm_id_from", "fbclid", "gclid", "msclkid"}
-_TG_PROMO = re.compile(r"^(?:Download for Mac|Preview channel|View in Telegram)\s*$", re.I | re.M)
 _BILI_BASE = "https://api.bilibili.com"
 _BILI_HEADERS = {"User-Agent": media_cache.USER_AGENT, "Referer": "https://www.bilibili.com/"}
 _LOCAL_EXTRA = ("title", "description", "site_name", "shared_app", "video_meta", "video_url", "bvid", "aid",
@@ -95,27 +92,13 @@ def _tweet(url: SplitResult) -> re.Match | None:
     return _TWEET_PATH.fullmatch(url.path) if _matches_host(url, ("x.com", "twitter.com")) else None
 
 
-def _telegram(url: SplitResult) -> tuple[str, str, bool] | None:
-    if not _matches_host(url, _TG_HOSTS):
-        return None
-    path = url.path.strip("/").removeprefix("s/")
-    if match := re.fullmatch(r"c/([0-9]{1,19})/([0-9]{1,10})", path):
-        return match[1], match[2], True
-    channel, _, post = path.partition("/")
-    if _TG_USERNAME.fullmatch(channel) and channel not in {"c", "joinchat", "s"} and (
-        not post or re.fullmatch(r"[0-9]{1,10}", post)
-    ):
-        return channel.lower(), post, False
-    return None
-
-
 def _browser_first(url: SplitResult) -> bool:
     return _matches_host(url, _HEYBOX_HOSTS) or bool(
         _matches_host(url, ("coolapk.com",)) and _COOLAPK_PATH.fullmatch(url.path))
 
 
 def _platform_target(url: SplitResult) -> bool:
-    return bool(_xhs_id(url) or _bili_video(url) or _tweet(url) or _telegram(url) or _browser_first(url))
+    return bool(_xhs_id(url) or _bili_video(url) or _tweet(url) or _browser_first(url))
 
 
 def _normalized(url: SplitResult) -> str:
@@ -138,15 +121,6 @@ def _identity(url: SplitResult) -> tuple[str, ...]:
         post = parse_qs(url.query).get("link_id", [""])[0]
         if post.isascii() and post.isdigit():
             return "xiaoheihe", post
-    if (telegram := _telegram(url)) and telegram[1]:
-        channel, post, private = telegram
-        return "tg_group", str(private), channel, post
-    if url.hostname == "mp.weixin.qq.com":
-        query = dict(parse_qsl(url.query))
-        if (account := query.get("__biz")) and (mid := query.get("mid")) and (idx := query.get("idx")):
-            return "wechat_mp", account, idx, mid
-        if sn := query.get("sn"):
-            return "wechat_mp", sn
     if match := _tweet(url):
         return "x", match[1]
     return "url", _normalized(url)
@@ -155,17 +129,16 @@ def _identity(url: SplitResult) -> tuple[str, ...]:
 def _local_link(db: Database, target: SplitResult) -> ParsedLink | None:
     key = _identity(target)
     source, marker = key[0], key[-1]
-    sn = parse_qs(target.query).get("sn", [""])[0] if source == "wechat_mp" else ""
     needle = (target.path.rstrip("/") or target.hostname) if source == "url" else marker
     if source == "bilibili" and marker.startswith("av"):
         needle = marker[2:]
     query = """
         SELECT source,message_id,url,content,author,media_json,ocr_text,extra_json FROM raw_items
         WHERE status='active'
-          AND (message_id=? OR instr(lower(url),?)>0 OR (?!='' AND instr(url,?)>0)
+          AND (message_id=? OR instr(lower(url),?)>0
                OR (source=? AND instr(extra_json,?)>0)) AND length(content)>=?
     """
-    args = (marker, needle.lower(), sn, sn, source, needle, MIN_ARTICLE_CHARS, source)
+    args = (marker, needle.lower(), source, needle, MIN_ARTICLE_CHARS, source)
     other_sources = "source NOT IN ('manual',?)"
     scopes = (other_sources,) if source == "url" else ("source=?", other_sources)
     rows = (row for scope in scopes for row in db.rows(f"{query} AND {scope} ORDER BY rowid DESC", args))
@@ -180,8 +153,7 @@ def _local_link(db: Database, target: SplitResult) -> ParsedLink | None:
                 candidate = target_url(url)
             except FetchError:
                 continue
-            if _identity(candidate) == key or (sn and candidate.hostname == target.hostname
-                                               and parse_qs(candidate.query).get("sn") == [sn]):
+            if _identity(candidate) == key:
                 saved = candidate.geturl()
                 break
         if not saved and source == row["source"]:
@@ -402,29 +374,8 @@ def _resolve_tweet(settings: Settings, status_id: str, deadline: float) -> Parse
     return None
 
 
-def _resolve_telegram(settings: Settings, target: tuple[str, str, bool], deadline: float) -> ParsedLink | None:
-    channel, post, private = target
-    if private:
-        return None
-    url = f"https://t.me/{channel}" + (f"/{post}" if post else "")
-    page = get(settings, url + "?embed=1&mode=tme" if post else url, min(deadline, time.monotonic() + 5),
-               allowed_hosts=("t.me",))
-    doc = ShortcutHTML(_html(page))
-    if post:
-        return html_result(url, "telegram-embed", doc, body=doc.region("tg_body"), title=doc.region("tg_author"),
-                           author=doc.region("tg_author"), images=doc.images)
-    description = doc.region("tg_description") or doc.meta.get("og:description", "")
-    return html_result(url, "telegram-channel", doc, body=_TG_PROMO.sub("", description), title=doc.region("tg_title"))
-
-
 def _static_link(page: Page, target: SplitResult) -> ParsedLink:
     html = _html(page)
-    if target.hostname == "mp.weixin.qq.com":
-        doc = ShortcutHTML(html)
-        if body := doc.region("wechat_body"):
-            return html_result(page.url, "wechat-mp", doc, body=body, title=doc.region("wechat_title"),
-                               author=doc.region("wechat_author"))
-        return extract_article(page.url, html, "wechat-mp", doc=doc)
     parser = "bilibili-html" if _matches_host(target, ("bilibili.com",)) else "x-html" if _tweet(target) else "html"
     return extract_article(page.url, html, parser)
 
@@ -453,8 +404,6 @@ def resolve_url(settings: Settings, db: Database, url: str, *, deadline: float,
             try:
                 if match := _bili_video(final):
                     fast = _resolve_bilibili(settings, match[1], static_until)
-                elif telegram := _telegram(final):
-                    fast = _resolve_telegram(settings, telegram, static_until)
                 elif match := _tweet(final):
                     fast = _resolve_tweet(settings, match[1], static_until)
             except FetchError:

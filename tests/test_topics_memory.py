@@ -399,7 +399,7 @@ def test_pinning_an_archived_topic_reactivates_it(db, notes):
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(("legacy_name", "modern_name"), [("城际交通", "城际交通"), ("Rail Desk", "ＲＡＩＬ   desk")])
 def test_corroboration_matches_legacy_names_to_modern_channel_ids(reverse, legacy_name, modern_name):
-    legacy = {"source": "tg_group", "channel_id": "", "channel_name": legacy_name}
+    legacy = {"source": "qq_group", "channel_id": "", "channel_name": legacy_name}
     modern = {**legacy, "channel_id": "-100001", "channel_name": modern_name}
     sources = [modern, legacy] if reverse else [legacy, modern]
 
@@ -407,8 +407,8 @@ def test_corroboration_matches_legacy_names_to_modern_channel_ids(reverse, legac
 
     assert score == 0.80
     assert meta == {"base_score": 0.80, "corroboration_bonus": 0.0, "distinct_channels": 1, "distinct_sources": 1}
-    assert event_corroboration([*sources, {**modern, "channel_id": "-100002"}], 0.80)[0] == 0.80
-    assert event_corroboration([*sources, {**legacy, "source": "wechat_mp"}], 0.80)[0] == 0.83
+    assert event_corroboration([*sources, {**modern, "channel_id": "-100002"}], 0.80)[0] == 0.81
+    assert event_corroboration([*sources, {**legacy, "source": "coolapk"}], 0.80)[0] == 0.83
 
 
 @pytest.mark.parametrize(("canonical_story", "patch"), [

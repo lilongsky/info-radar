@@ -34,7 +34,7 @@ def image_url(raw: object) -> str:
         if target.scheme not in {"http", "https"} or not target.hostname or target.username is not None:
             return ""
         query = parse_qs(target.query)
-        if ("/we-emoji/" in target.path.lower() or PIXEL.search(target.path)
+        if (PIXEL.search(target.path)
                 or (query.get("width", query.get("w")) == ["1"] and query.get("height", query.get("h")) == ["1"])):
             return ""
         return target._replace(fragment="").geturl()
@@ -279,10 +279,7 @@ def collect_source(settings: Settings, db: Database, spec: dict, *,
                         cache_ids[media_id] = None
         items.append(item)
     ids = ingest_collected(items, settings, db, previous, allow_vision=allow_vision)
-    if entries or source != "wechat_mp":
-        db.mark_source(source, channel_id, name, hours)
-    else:
-        db.mark_source(source, channel_id, name, hours, error="微信公众号源尚未提供文章")
+    db.mark_source(source, channel_id, name, hours)
     for media_id in cache_ids:
         if media_id in attempted_media:
             continue
