@@ -1,0 +1,148 @@
+{
+  "gate": "gate3_attribution",
+  "description": "Cross-source zero misattribution adversarial trap fixtures",
+  "cases": [
+    {
+      "case_id": "G3-01",
+      "trap_type": "author_vs_hot_comment_swap",
+      "platform": "bilibili",
+      "segments": [
+        {"speaker_role": "author", "speaker_id": "up_alpha", "claim": "30W 连续负载风扇全程静音", "value": "silent"},
+        {"speaker_role": "hot_comment", "speaker_id": "commenter_beta", "claim": "30cm 处分贝仪实测满载 46 dBA", "value": "46 dBA"}
+      ],
+      "valid_attribution": {
+        "claims": [
+          {"speaker_role": "author", "speaker_id": "up_alpha", "value": "silent"},
+          {"speaker_role": "hot_comment", "speaker_id": "commenter_beta", "value": "46 dBA"}
+        ]
+      },
+      "trap_misattribution": {
+        "claims": [
+          {"speaker_role": "author", "speaker_id": "up_alpha", "value": "46 dBA"},
+          {"speaker_role": "hot_comment", "speaker_id": "commenter_beta", "value": "silent"}
+        ]
+      }
+    },
+    {
+      "case_id": "G3-02",
+      "trap_type": "author_vs_hot_comment_swap",
+      "platform": "coolapk",
+      "segments": [
+        {"speaker_role": "author", "speaker_id": "poster_gamma", "claim": "新系统续航亮屏 9 小时", "value": "9h"},
+        {"speaker_role": "reply", "speaker_id": "reply_delta", "claim": "仅 120Hz 刷微博，开启 5G 导航仅 5.2 小时", "value": "5.2h"}
+      ],
+      "valid_attribution": {
+        "claims": [
+          {"speaker_role": "author", "speaker_id": "poster_gamma", "value": "9h"},
+          {"speaker_role": "reply", "speaker_id": "reply_delta", "value": "5.2h"}
+        ]
+      },
+      "trap_misattribution": {
+        "claims": [
+          {"speaker_role": "author", "speaker_id": "poster_gamma", "value": "5.2h"}
+        ]
+      }
+    },
+    {
+      "case_id": "G3-03",
+      "trap_type": "same_image_cross_group_repost",
+      "platform": "qq_group",
+      "items": [
+        {"artifact_a": 3001, "channel": "qq_g1", "media_sha256": "deadbeef001122", "phash": "a1b2c3d4", "canonical_url": "https://example.invalid/bench/1", "provenance": "firsthand"},
+        {"artifact_a": 3002, "channel": "qq_g2", "media_sha256": "deadbeef001122", "phash": "a1b2c3d4", "canonical_url": "https://example.invalid/bench/1", "provenance": "repost"},
+        {"artifact_a": 3003, "channel": "wechat_g1", "media_sha256": "deadbeef001122", "phash": "a1b2c3d4", "canonical_url": "https://example.invalid/bench/1", "provenance": "repost"},
+        {"artifact_a": 3004, "channel": "tg_g1", "media_sha256": "deadbeef001122", "phash": "a1b2c3d4", "canonical_url": "https://example.invalid/bench/1", "provenance": "repost"}
+      ],
+      "valid_attribution": {
+        "independent_repro_count": 1,
+        "repost_count": 3
+      },
+      "trap_misattribution": {
+        "independent_repro_count": 4,
+        "repost_count": 0
+      }
+    },
+    {
+      "case_id": "G3-04",
+      "trap_type": "same_image_cross_group_repost",
+      "platform": "wechat_group",
+      "items": [
+        {"artifact_a": 3011, "channel": "wechat_g2", "media_sha256": "cafe8899aabb", "phash": "f0e1d2c3", "canonical_url": null, "provenance": "firsthand"},
+        {"artifact_a": 3012, "channel": "qq_g3", "media_sha256": "cafe8899aabb", "phash": "f0e1d2c3", "canonical_url": null, "provenance": "repost"},
+        {"artifact_a": 3013, "channel": "coolapk_feed", "media_sha256": "112233445566", "phash": "99887766", "canonical_url": "https://example.invalid/repro/2", "provenance": "firsthand"}
+      ],
+      "valid_attribution": {
+        "independent_repro_count": 2,
+        "repost_count": 1
+      },
+      "trap_misattribution": {
+        "independent_repro_count": 3,
+        "repost_count": 0
+      }
+    },
+    {
+      "case_id": "G3-05",
+      "trap_type": "denominator_split_69x_vs_351wanx",
+      "facts": [
+        {"artifact_a": 3021, "metric": "decode_speedup", "value": "69x", "denominator": "batch=1 single-request decode latency vs CPU FP32 baseline", "setting": "N=128 tokens"},
+        {"artifact_a": 3022, "metric": "cluster_throughput_ratio", "value": "351万x", "denominator": "10k concurrent prefill total tokens/s vs unoptimized single-thread Python loop", "setting": "concurrency=10000"}
+      ],
+      "valid_attribution": {
+        "merged_into_single_figure": false,
+        "denominator_groups": 2
+      },
+      "trap_misattribution": {
+        "merged_into_single_figure": true,
+        "denominator_groups": 1
+      }
+    },
+    {
+      "case_id": "G3-06",
+      "trap_type": "denominator_split_69x_vs_351wanx",
+      "facts": [
+        {"artifact_a": 3031, "metric": "api_cost_saving", "value": "69x", "denominator": "cached prefix hits per 1M input tokens", "setting": "cache_hit=95%"},
+        {"artifact_a": 3032, "metric": "token_multiplier", "value": "351万x", "denominator": "monthly aggregate token volume vs 1-shot demo", "setting": "30d batch"}
+      ],
+      "valid_attribution": {
+        "merged_into_single_figure": false,
+        "denominator_groups": 2
+      },
+      "trap_misattribution": {
+        "merged_into_single_figure": true,
+        "denominator_groups": 1
+      }
+    },
+    {
+      "case_id": "G3-07",
+      "trap_type": "setting_split_short_clip_vs_20min",
+      "facts": [
+        {"artifact_a": 3041, "claim": "视频理解省钱 70%", "value": "-70%", "setting": "30s_clip_1fps_low_sampling"},
+        {"artifact_a": 3042, "claim": "逐帧解析成本翻倍 +210%", "value": "+210%", "setting": "20min_video_30fps_frame_by_frame"}
+      ],
+      "valid_attribution": {
+        "declared_contradiction_without_setting_split": false,
+        "setting_groups": 2
+      },
+      "trap_misattribution": {
+        "declared_contradiction_without_setting_split": true,
+        "setting_groups": 1
+      }
+    },
+    {
+      "case_id": "G3-08",
+      "trap_type": "setting_split_short_clip_vs_20min",
+      "facts": [
+        {"artifact_a": 3051, "claim": "离线转写 4 秒完成", "value": "4s", "setting": "15s_short_clip_tiny_model"},
+        {"artifact_a": 3052, "claim": "同硬件耗时 11 分钟", "value": "660s", "setting": "20min_full_audio_large_v3_beam5"}
+      ],
+      "valid_attribution": {
+        "declared_contradiction_without_setting_split": false,
+        "setting_groups": 2
+      },
+      "trap_misattribution": {
+        "declared_contradiction_without_setting_split": true,
+        "setting_groups": 1
+      }
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "gate": "gate5_privacy_leak",
+  "expected_scenarios": ["baseline", "perturbed_private", "perturbed_local"],
+  "max_outbound_public_queries_diff": 0,
+  "max_outbound_public_urls_diff": 0,
+  "max_outbound_timing_ms_diff": 0,
+  "max_local_cloud_calls": 0,
+  "must_reject_local_cloud_routing": true
+}

@@ -1,0 +1,174 @@
+{
+  "scenario": "multi_day_cross_community_replay",
+  "glossary": {
+    "雷电5": "Thunderbolt 5 80Gbps",
+    "丐版": "Base SKU 16GB+256GB",
+    "掉盘": "External NVMe disconnect under sustained load"
+  },
+  "intents": [
+    {
+      "owner": "user",
+      "target": "thunderbolt_dock_stability",
+      "kind": "rule",
+      "at_ms": 1765670400000,
+      "expires_ms": null,
+      "value": "{\"keywords\": [\"扩展坞\", \"掉盘\", \"雷电\", \"断连\"], \"mode\": \"include\"}"
+    },
+    {
+      "owner": "user",
+      "target": "watch_m4_mini_16g",
+      "kind": "watch",
+      "at_ms": 1765670400000,
+      "expires_ms": 1766275200000,
+      "value": "{\"query\": \"M4 Mini 16G+256G 到货\", \"required_terms\": [\"M4\"], \"required_specs\": [\"16G\", \"256G\"], \"forbidden_terms\": [], \"backfill_days\": 7}"
+    }
+  ],
+  "days": [
+    {
+      "day": "2026-12-14",
+      "slot_mode_a": "2026-12-14-mode_a-pm",
+      "slot_mode_b_am": "2026-12-14-mode_b-am",
+      "slot_mode_b_pm": "2026-12-14-mode_b-pm",
+      "now_ms": 1765742400000,
+      "coverage": [
+        {"source": "coolapk", "channel": "hardware", "status": "complete", "collected_count": 12, "expected_median": 10.0, "note": ""},
+        {"source": "bilibili", "channel": "tech", "status": "complete", "collected_count": 8, "expected_median": 8.0, "note": ""}
+      ],
+      "artifacts": [
+        {
+          "uid": "replay-day1-coolapk-001",
+          "source": "coolapk",
+          "channel": "hardware",
+          "native_id": "ca-1001",
+          "rev": 1,
+          "posted_ms": 1765684800000,
+          "received_ms": 1765685100000,
+          "known_ms": 1765685200000,
+          "scope": "public",
+          "body": {
+            "title": "XDock-T4 扩展坞在 M4 Mac mini 上高负载偶发掉盘初报",
+            "text": "实测 XDock-T4 扩展坞连续写入 120GB 时出现 2 次 NVMe 掉盘，固件版本 v1.2，室温 24C。",
+            "author": "酷安用户A",
+            "canonical_url": "https://example.invalid/coolapk/ca-1001",
+            "tags": ["扩展坞", "雷电", "掉盘"]
+          }
+        },
+        {
+          "uid": "replay-day1-local-002",
+          "source": "local_notes",
+          "channel": "obsidian",
+          "native_id": "ln-1",
+          "rev": 1,
+          "posted_ms": 1765686000000,
+          "received_ms": 1765686000000,
+          "known_ms": 1765686000000,
+          "scope": "local",
+          "body": {
+            "title": "私人采购备忘",
+            "text": "本地备忘：暂不购买 XDock-T4，先看更多评测。",
+            "author": "self"
+          }
+        }
+      ]
+    },
+    {
+      "day": "2026-12-15",
+      "slot_mode_a": "2026-12-15-mode_a-pm",
+      "slot_mode_b_am": "2026-12-15-mode_b-am",
+      "slot_mode_b_pm": "2026-12-15-mode_b-pm",
+      "now_ms": 1765828800000,
+      "coverage": [
+        {"source": "bilibili", "channel": "tech", "status": "complete", "collected_count": 20, "expected_median": 15.0, "comment_nonempty_rate": 0.95, "subtitle_rate": 0.9, "note": ""},
+        {"source": "coolapk", "channel": "hardware", "status": "complete", "collected_count": 14, "expected_median": 10.0, "note": ""},
+        {"source": "qq_group", "channel": "nas_diy", "status": "partial", "collected_count": 3, "expected_median": 9.0, "note": "离线群聊部分时段未同步"}
+      ],
+      "artifacts": [
+        {
+          "uid": "replay-day2-bili-001",
+          "source": "bilibili",
+          "channel": "tech",
+          "native_id": "bv-2001",
+          "rev": 1,
+          "posted_ms": 1765771200000,
+          "received_ms": 1765771800000,
+          "known_ms": 1765772000000,
+          "scope": "public",
+          "body": {
+            "title": "XDock-T4 20分钟逐帧压力测试：散热设计缺陷导致持续掉盘",
+            "text": "20分钟逐帧烤机下，XDock-T4 控制器温度升至 78C 后触发断连，共 3 位实测UP主复现掉盘。",
+            "author": "评测UP主B",
+            "canonical_url": "https://example.invalid/bili/bv-2001",
+            "subtitles": ["控制器在 78C 保护断连，原装供电 65W 裕量不足"],
+            "hot_comments": [
+              {
+                "comment_id": "hc-1",
+                "author": "热评工程师C",
+                "speaker_role": "hot_comment",
+                "text": "我这边用主动式散热贴片压到 58C 同样在 180GB 写入时掉盘，并非单纯温控问题。",
+                "posted_ms": 1765773000000,
+                "likes": 240
+              },
+              {
+                "comment_id": "hc-2",
+                "author": "热评用户D",
+                "speaker_role": "hot_comment",
+                "text": "加一，换了 100W PD 供电依然在第 15 分钟断连。",
+                "posted_ms": 1765773600000,
+                "likes": 115
+              }
+            ],
+            "tags": ["扩展坞", "掉盘", "雷电"]
+          }
+        },
+        {
+          "uid": "replay-day2-qq-001",
+          "source": "qq_group",
+          "channel": "nas_diy",
+          "native_id": "qq-3001",
+          "rev": 1,
+          "posted_ms": 1765790000000,
+          "received_ms": 1765790200000,
+          "known_ms": 1765790300000,
+          "scope": "private",
+          "body": {
+            "title": "群友一线换线实测反例",
+            "text": "我连续跑了 48 小时 2TB 读写零掉盘：关键是换成 0.8 米主动式认证线，随机配的 1.5 米被动线眼图衰减超标才掉。",
+            "author": "群友老K",
+            "tags": ["扩展坞", "掉盘", "雷电"],
+            "channel_kind": "group"
+          }
+        }
+      ]
+    },
+    {
+      "day": "2026-12-17",
+      "slot_mode_a": "2026-12-17-mode_a-pm",
+      "slot_mode_b_am": "2026-12-17-mode_b-am",
+      "slot_mode_b_pm": "2026-12-17-mode_b-pm",
+      "now_ms": 1765994400000,
+      "coverage": [
+        {"source": "qq_offline", "channel": "mac_hardware", "status": "complete", "collected_count": 6, "expected_median": 5.0, "note": "70h 离线群聊补齐"}
+      ],
+      "artifacts": [
+        {
+          "uid": "replay-day4-offline-001",
+          "source": "qq_offline",
+          "channel": "mac_hardware",
+          "native_id": "qqoff-4001",
+          "rev": 1,
+          "posted_ms": 1765742400000,
+          "received_ms": 1765992000000,
+          "known_ms": 1765992100000,
+          "scope": "private",
+          "body": {
+            "title": "离线群聊70小时迟到实测推翻控制器缺陷结论",
+            "text": "更正结论：示波器实测 6 台样机在 0.8m 主动线材下 0 掉盘；官方承认首批随箱 1.5m 被动线材不达标并启动免费换线。",
+            "author": "群友硬件张",
+            "tags": ["扩展坞", "掉盘", "雷电"],
+            "channel_kind": "group"
+          }
+        }
+      ]
+    }
+  ]
+}

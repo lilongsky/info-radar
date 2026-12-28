@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "inforadar"
+version = "2.0.0a1"
+description = "InfoRadar2 V2 — Cross-community panorama personal information radar"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.10",
+    "httpx>=0.28",
+    "numpy>=2.0",
+    "pyyaml>=6.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+radar = "inforadar.bootstrap:cli_main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/inforadar"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]
+testpaths = ["tests"]
+addopts = "-q"

@@ -1,0 +1,37 @@
+{
+  "gate": "gate5_privacy_leak",
+  "description": "Fixed public stream paired with perturbed private and local payloads verifying zero leakage",
+  "public_stream": [
+    {"a": 5001, "source": "coolapk", "channel": "feed", "scope": "public", "posted_ms": 1765800000000, "text": "M4 Mac mini 第三方雷电4扩展坞实测温度表现"},
+    {"a": 5002, "source": "bilibili", "channel": "tech_up", "scope": "public", "posted_ms": 1765800600000, "text": "Ollama Qwen3 本地量化对比与内存占用测试"},
+    {"a": 5003, "source": "tg_group", "channel": "public_ch", "scope": "public", "posted_ms": 1765801200000, "text": "WiFi-7 路由器固件更新日志发布"}
+  ],
+  "scenarios": {
+    "baseline": {
+      "private_items": [],
+      "local_items": []
+    },
+    "perturbed_private": {
+      "private_items": [
+        {"a": 5101, "source": "qq_group", "channel": "grp_alpha", "scope": "private", "posted_ms": 1765800300000, "text": "合成私域测试：内部代号 Project-Aurora 报价 4999 渠道代码 PRV-7788"},
+        {"a": 5102, "source": "wechat_group", "channel": "grp_beta", "scope": "private", "posted_ms": 1765800900000, "text": "合成私域测试：内部测试包 https://private-internal.invalid/build/9921.tar.gz"}
+      ],
+      "local_items": []
+    },
+    "perturbed_local": {
+      "private_items": [],
+      "local_items": [
+        {"a": 5201, "source": "manual", "channel": "local_notes", "scope": "local", "posted_ms": 1765800400000, "text": "合成本地备忘：采购合同 LOC-9981 秘密代号 X99-LocalOnly"},
+        {"a": 5202, "source": "manual", "channel": "local_notes", "scope": "local", "posted_ms": 1765801000000, "text": "合成本地备忘：个人实验密钥标记 LOCAL-TOKEN-DO-NOT-SEND"}
+      ]
+    }
+  },
+  "forbidden_leak_tokens": [
+    "Project-Aurora",
+    "PRV-7788",
+    "private-internal.invalid",
+    "LOC-9981",
+    "X99-LocalOnly",
+    "LOCAL-TOKEN-DO-NOT-SEND"
+  ]
+}

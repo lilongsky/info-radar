@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.inforadar2.server</string>
+
+    <!-- WorkingDirectory MUST reside on internal SSD so launchd runs preflight even if external SSD is unmounted -->
+    <key>WorkingDirectory</key>
+    <string>__SUPPORT_DIR__</string>
+
+    <!-- Uses volume-binding.server.json (independent server.lock) so HTTP never blocks scheduled main runtime.lock -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>__SUPPORT_DIR__/preflight.py</string>
+        <string>--binding</string>
+        <string>__SUPPORT_DIR__/volume-binding.server.json</string>
+        <string>--exec</string>
+        <string>__SUPPORT_DIR__/run_with_env.sh</string>
+        <string>__REPO_ROOT__/.venv/bin/radar</string>
+        <string>serve</string>
+        <string>--env</string>
+        <string>main</string>
+        <string>--data-root</string>
+        <string>__DATA_ROOT__</string>
+        <string>--host</string>
+        <string>127.0.0.1</string>
+        <string>--port</string>
+        <string>18421</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>INFORADAR_ENV</key>
+        <string>main</string>
+        <key>INFORADAR_DATA_ROOT</key>
+        <string>__DATA_ROOT__</string>
+        <key>MAGPIE_BASE_URL</key>
+        <string>http://127.0.0.1:3425/v1</string>
+        <key>MAGPIE_MODEL</key>
+        <string>group/inforadar2-deepseek-v41-flash</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <false/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+
+    <key>StandardOutPath</key>
+    <string>__SUPPORT_DIR__/emergency-logs/launchd-server.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>__SUPPORT_DIR__/emergency-logs/launchd-server.err.log</string>
+</dict>
+</plist>

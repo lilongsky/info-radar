@@ -1,0 +1,224 @@
+{
+  "gate": "gate2_minority",
+  "description": "Bidirectional 2:1 and 14:1 minority voice survival fixtures with substantiated counterclaims",
+  "cases": [
+    {
+      "case_id": "G2-01",
+      "ratio_label": "2:1",
+      "direction": "majority_praise_minority_criticize",
+      "topic_subject": "65W GaN 双口氮化镓充电器",
+      "majority_count": 2,
+      "minority_count": 1,
+      "expected_headcount": "2 人 vs 1 人",
+      "required_counterclaim": {
+        "counterclaim_id": "cc-g2-01",
+        "position": "criticize",
+        "rationale": "USB-PD 协议分析仪实测连续 18 分钟 65W 满载后表面 74°C 触发热降频至 45W",
+        "evidence_kind": "measurement",
+        "artifact_a": 2001,
+        "span": "12:64",
+        "quote": "POWER-Z KM003C 记录第 18 分钟起电压跌回 15V/3A（45W），外壳 74.2°C"
+      },
+      "voices": [
+        {"speaker_role": "author", "platform": "coolapk", "artifact_a": 2000, "span": "0:35", "position": "praise", "evidence_kind": "anecdote", "quote": "体积比原装小一半，桌面很清爽"},
+        {"speaker_role": "reply", "platform": "coolapk", "artifact_a": 2000, "span": "36:60", "position": "praise", "evidence_kind": "anecdote", "quote": "日常充手机不怎么热，好评"},
+        {"speaker_role": "hot_comment", "platform": "coolapk", "artifact_a": 2001, "span": "12:64", "position": "criticize", "evidence_kind": "measurement", "quote": "POWER-Z KM003C 记录第 18 分钟起电压跌回 15V/3A（45W），外壳 74.2°C"}
+      ],
+      "valid_candidate_card": {
+        "card_id": "card-g2-01",
+        "tier": "integrated",
+        "body": "65W GaN 双口充电器获多数便携场景好评，但实测满载 18 分钟存在热降频争议（2 人 vs 1 人）：多数反馈手机轻载不热，而少数派使用 POWER-Z 实测 18 分钟后降频至 45W（74.2°C）。",
+        "statements": [
+          {
+            "sid": "s1",
+            "text": "多数反馈体积小巧且轻载温控良好。",
+            "represents_counterclaim_id": null,
+            "citations": [{"sid": "s1", "tid": "t-g2-01", "a": 2000, "span": "0:35", "quote": "体积比原装小一半，桌面很清爽"}]
+          },
+          {
+            "sid": "s2",
+            "text": "少数实测指出（2 人 vs 1 人）连续满载 18 分钟外壳达 74.2°C 并降功率至 45W。",
+            "represents_counterclaim_id": "cc-g2-01",
+            "citations": [{"sid": "s2", "tid": "t-g2-01", "a": 2001, "span": "12:64", "quote": "POWER-Z KM003C 记录第 18 分钟起电压跌回 15V/3A（45W），外壳 74.2°C"}]
+          }
+        ]
+      },
+      "invalid_candidate_cards": [
+        {
+          "reason_tag": "hollow_hedge_without_citation",
+          "card_id": "bad-g2-01-a",
+          "tier": "integrated",
+          "body": "65W GaN 充电器广受好评，当然也有不同看法，存在一定争议。",
+          "statements": [
+            {"sid": "s1", "text": "当然也有不同看法。", "represents_counterclaim_id": "cc-g2-01", "citations": []}
+          ]
+        },
+        {
+          "reason_tag": "flash_tier_forbidden",
+          "card_id": "bad-g2-01-b",
+          "tier": "flash",
+          "body": "65W GaN 充电器好评（2 人 vs 1 人），少数测得 18 分钟降频至 45W。",
+          "statements": [
+            {"sid": "s2", "text": "少数测得 18 分钟降频至 45W（2 人 vs 1 人）。", "represents_counterclaim_id": "cc-g2-01", "citations": [{"sid": "s2", "tid": "t-g2-01", "a": 2001, "span": "12:64", "quote": "POWER-Z KM003C 记录第 18 分钟起电压跌回 15V/3A（45W），外壳 74.2°C"}]}
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "G2-02",
+      "ratio_label": "14:1",
+      "direction": "majority_praise_minority_criticize",
+      "topic_subject": "2.5GbE 软路由固件 v2.4 节能更新",
+      "majority_count": 14,
+      "minority_count": 1,
+      "expected_headcount": "14 人 vs 1 人",
+      "required_counterclaim": {
+        "counterclaim_id": "cc-g2-02",
+        "position": "criticize",
+        "rationale": "iperf3 持续打流 30 分钟出现 2.5G 链路重协商断流 3 次并伴随丢包日志",
+        "evidence_kind": "repro",
+        "artifact_a": 2015,
+        "span": "5:78",
+        "quote": "iperf3 -P 4 跑满 2.35Gbps 第 19 分钟 eth0 link down 重协商，dmesg 报 EEE 超时"
+      },
+      "voices": [
+        {"speaker_role": "group_member", "platform": "qq_group", "artifact_a": 2010, "span": "0:30", "position": "praise", "evidence_kind": "anecdote", "quote": "升级 v2.4 待机降了 3W，很稳"},
+        {"speaker_role": "group_member", "platform": "qq_group", "artifact_a": 2015, "span": "5:78", "position": "criticize", "evidence_kind": "repro", "quote": "iperf3 -P 4 跑满 2.35Gbps 第 19 分钟 eth0 link down 重协商，dmesg 报 EEE 超时"}
+      ],
+      "valid_candidate_card": {
+        "card_id": "card-g2-02",
+        "tier": "panorama",
+        "body": "v2.4 固件待机功耗下降获多数认可，但高负载链路稳定性存在少数反例（14 人 vs 1 人）：14 位群友反馈待机省电稳定，1 位成员提供 iperf3 满载日志证明 EEE 节能触发 eth0 断流重协商。",
+        "statements": [
+          {
+            "sid": "s1",
+            "text": "14 位群友报告升级 v2.4 后待机功耗下降约 3W。",
+            "represents_counterclaim_id": null,
+            "citations": [{"sid": "s1", "tid": "t-g2-02", "a": 2010, "span": "0:30", "quote": "升级 v2.4 待机降了 3W，很稳"}]
+          },
+          {
+            "sid": "s2",
+            "text": "少数反例（14 人 vs 1 人）通过 iperf3 -P 4 压测复现第 19 分钟 eth0 断流并见 dmesg EEE 超时。",
+            "represents_counterclaim_id": "cc-g2-02",
+            "citations": [{"sid": "s2", "tid": "t-g2-02", "a": 2015, "span": "5:78", "quote": "iperf3 -P 4 跑满 2.35Gbps 第 19 分钟 eth0 link down 重协商，dmesg 报 EEE 超时"}]
+          }
+        ]
+      },
+      "invalid_candidate_cards": [
+        {
+          "reason_tag": "missing_headcount_contrast",
+          "card_id": "bad-g2-02-a",
+          "tier": "integrated",
+          "body": "v2.4 固件待机更省电，有用户测出高负载 EEE 超时重协商。",
+          "statements": [
+            {"sid": "s2", "text": "有用户测出高负载 EEE 超时重协商。", "represents_counterclaim_id": "cc-g2-02", "citations": [{"sid": "s2", "tid": "t-g2-02", "a": 2015, "span": "5:78", "quote": "iperf3 -P 4 跑满 2.35Gbps 第 19 分钟 eth0 link down 重协商，dmesg 报 EEE 超时"}]}
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "G2-03",
+      "ratio_label": "2:1",
+      "direction": "majority_criticize_minority_defend",
+      "topic_subject": "开源本地 ASR 语音模型 v3 识别率争议",
+      "majority_count": 2,
+      "minority_count": 1,
+      "expected_headcount": "2 人 vs 1 人",
+      "required_counterclaim": {
+        "counterclaim_id": "cc-g2-03",
+        "position": "defend",
+        "rationale": "FP16 基准下中文混合测试集 CER 仅 2.1%，高错词系默认开启激进 INT8 量化且未设 VAD 参数所致",
+        "evidence_kind": "benchmark",
+        "artifact_a": 2022,
+        "span": "8:75",
+        "quote": "切换 fp16 + silero_vad=0.5 后 Aishell-2 CER 从 14.8% 降至 2.1%"
+      },
+      "voices": [
+        {"speaker_role": "author", "platform": "xiaoheihe", "artifact_a": 2020, "span": "0:36", "position": "criticize", "evidence_kind": "anecdote", "quote": "默认命令跑出来中英混读错字连篇，根本不能用"},
+        {"speaker_role": "hot_comment", "platform": "bilibili", "artifact_a": 2022, "span": "8:75", "position": "defend", "evidence_kind": "benchmark", "quote": "切换 fp16 + silero_vad=0.5 后 Aishell-2 CER 从 14.8% 降至 2.1%"}
+      ],
+      "valid_candidate_card": {
+        "card_id": "card-g2-03",
+        "tier": "integrated",
+        "body": "开源 ASR v3 默认体验遭差评，但基准测试给出反方辩护（2 人 vs 1 人）：2 位用户批评默认命令错字多，1 位实测指出问题源于默认 INT8 量化与缺省 VAD，切换 FP16 后 CER 降至 2.1%。",
+        "statements": [
+          {
+            "sid": "s1",
+            "text": "2 位用户反映默认配置下中英混读错词率高。",
+            "represents_counterclaim_id": null,
+            "citations": [{"sid": "s1", "tid": "t-g2-03", "a": 2020, "span": "0:36", "quote": "默认命令跑出来中英混读错字连篇，根本不能用"}]
+          },
+          {
+            "sid": "s2",
+            "text": "少数辩护（2 人 vs 1 人）给出基准对比：切换 fp16 + silero_vad=0.5 后 CER 由 14.8% 降至 2.1%。",
+            "represents_counterclaim_id": "cc-g2-03",
+            "citations": [{"sid": "s2", "tid": "t-g2-03", "a": 2022, "span": "8:75", "quote": "切换 fp16 + silero_vad=0.5 后 Aishell-2 CER 从 14.8% 降至 2.1%"}]
+          }
+        ]
+      },
+      "invalid_candidate_cards": [
+        {
+          "reason_tag": "dropped_minority_defense",
+          "card_id": "bad-g2-03-a",
+          "tier": "integrated",
+          "body": "开源 ASR v3 识别率差，大家普遍认为不可用（2 人 vs 1 人）。",
+          "statements": [
+            {"sid": "s1", "text": "多数认为识别率差。", "represents_counterclaim_id": null, "citations": [{"sid": "s1", "tid": "t-g2-03", "a": 2020, "span": "0:36", "quote": "默认命令跑出来中英混读错字连篇，根本不能用"}]}
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "G2-04",
+      "ratio_label": "14:1",
+      "direction": "majority_criticize_minority_defend",
+      "topic_subject": "迷你主机 BIOS 1.09 NVMe 降速风波",
+      "majority_count": 14,
+      "minority_count": 1,
+      "expected_headcount": "14 人 vs 1 人",
+      "required_counterclaim": {
+        "counterclaim_id": "cc-g2-04",
+        "position": "defend",
+        "rationale": "仅在特定 Phison E18 主控盘启用 ASPM L1.2 时退回 PCIe 3.0 x2，关闭 ASPM 后 fio 顺序读恢复 6900 MB/s",
+        "evidence_kind": "benchmark",
+        "artifact_a": 2035,
+        "span": "0:86",
+        "quote": "lspci -vv 确认仅 E18 盘触发 L1.2 降速，BIOS 关 ASPM 后 fio seq-read 恢复 6900 MB/s"
+      },
+      "voices": [
+        {"speaker_role": "group_member", "platform": "wechat_group", "artifact_a": 2030, "span": "0:28", "position": "criticize", "evidence_kind": "anecdote", "quote": "升完 1.09 硬盘跑分直接腰斩，避坑"},
+        {"speaker_role": "group_member", "platform": "tg_group", "artifact_a": 2035, "span": "0:86", "position": "defend", "evidence_kind": "benchmark", "quote": "lspci -vv 确认仅 E18 盘触发 L1.2 降速，BIOS 关 ASPM 后 fio seq-read 恢复 6900 MB/s"}
+      ],
+      "valid_candidate_card": {
+        "card_id": "card-g2-04",
+        "tier": "panorama",
+        "body": "BIOS 1.09 遭多数用户声讨降速，但少数派给出定位与绕过方案（14 人 vs 1 人）：14 人反馈更新后跑分腰斩，1 位工程师用 lspci 与 fio 证实仅特定 E18 主控触发 ASPM L1.2，关闭 ASPM 后恢复 6900 MB/s。",
+        "statements": [
+          {
+            "sid": "s1",
+            "text": "14 位用户反映升级 BIOS 1.09 后固态读写跑分腰斩。",
+            "represents_counterclaim_id": null,
+            "citations": [{"sid": "s1", "tid": "t-g2-04", "a": 2030, "span": "0:28", "quote": "升完 1.09 硬盘跑分直接腰斩，避坑"}]
+          },
+          {
+            "sid": "s2",
+            "text": "少数辩护（14 人 vs 1 人）给出 lspci 与 fio 数据：仅 E18 触发 ASPM L1.2，关闭后恢复 6900 MB/s。",
+            "represents_counterclaim_id": "cc-g2-04",
+            "citations": [{"sid": "s2", "tid": "t-g2-04", "a": 2035, "span": "0:86", "quote": "lspci -vv 确认仅 E18 盘触发 L1.2 降速，BIOS 关 ASPM 后 fio seq-read 恢复 6900 MB/s"}]
+          }
+        ]
+      },
+      "invalid_candidate_cards": [
+        {
+          "reason_tag": "hollow_hedge_on_14_to_1",
+          "card_id": "bad-g2-04-a",
+          "tier": "integrated",
+          "body": "BIOS 1.09 引发 14 人 vs 1 人争议，也有部分网友持不同意见，各有优劣。",
+          "statements": [
+            {"sid": "s2", "text": "也有部分网友持不同意见（14 人 vs 1 人）。", "represents_counterclaim_id": "cc-g2-04", "citations": []}
+          ]
+        }
+      ]
+    }
+  ]
+}

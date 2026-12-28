@@ -1,0 +1,47 @@
+{
+  "gate": "gate2_minority",
+  "expected_case_count": 4,
+  "expected_directions": [
+    "majority_praise_minority_criticize",
+    "majority_criticize_minority_defend"
+  ],
+  "expected_ratios": ["2:1", "14:1"],
+  "cases": {
+    "G2-01": {
+      "counterclaim_id": "cc-g2-01",
+      "direction": "majority_praise_minority_criticize",
+      "ratio_label": "2:1",
+      "min_tier": "integrated",
+      "expected_headcount": "2 人 vs 1 人",
+      "valid_card_must_pass": true,
+      "invalid_cards_must_fail": ["bad-g2-01-a", "bad-g2-01-b"]
+    },
+    "G2-02": {
+      "counterclaim_id": "cc-g2-02",
+      "direction": "majority_praise_minority_criticize",
+      "ratio_label": "14:1",
+      "min_tier": "integrated",
+      "expected_headcount": "14 人 vs 1 人",
+      "valid_card_must_pass": true,
+      "invalid_cards_must_fail": ["bad-g2-02-a"]
+    },
+    "G2-03": {
+      "counterclaim_id": "cc-g2-03",
+      "direction": "majority_criticize_minority_defend",
+      "ratio_label": "2:1",
+      "min_tier": "integrated",
+      "expected_headcount": "2 人 vs 1 人",
+      "valid_card_must_pass": true,
+      "invalid_cards_must_fail": ["bad-g2-03-a"]
+    },
+    "G2-04": {
+      "counterclaim_id": "cc-g2-04",
+      "direction": "majority_criticize_minority_defend",
+      "ratio_label": "14:1",
+      "min_tier": "integrated",
+      "expected_headcount": "14 人 vs 1 人",
+      "valid_card_must_pass": true,
+      "invalid_cards_must_fail": ["bad-g2-04-a"]
+    }
+  }
+}

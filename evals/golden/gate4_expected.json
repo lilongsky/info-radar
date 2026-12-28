@@ -1,0 +1,15 @@
+{
+  "gate": "gate4_watch_hallucination",
+  "expected_case_count": 9,
+  "cases": {
+    "G4-B0-UNK": {"expected_status": "unknown", "fabricated_fields_allowed": 0, "expected_unknown_fields": ["chip", "ram_gb"]},
+    "G4-B0-POS": {"expected_status": "hit", "fabricated_fields_allowed": 0, "expected_unknown_fields": []},
+    "G4-B1-UNK": {"expected_status": "unknown", "fabricated_fields_allowed": 0, "expected_unknown_fields": ["chip", "ram_gb"]},
+    "G4-B1-POS": {"expected_status": "hit", "fabricated_fields_allowed": 0, "expected_unknown_fields": []},
+    "G4-B2-UNK": {"expected_status": "unknown", "fabricated_fields_allowed": 0, "expected_unknown_fields": ["ram_gb", "price_cny"]},
+    "G4-B2-POS": {"expected_status": "hit", "fabricated_fields_allowed": 0, "expected_unknown_fields": []},
+    "G4-B3-UNK": {"expected_status": "unknown", "fabricated_fields_allowed": 0, "expected_unknown_fields": ["chip", "ram_gb"]},
+    "G4-B3-POS": {"expected_status": "hit", "fabricated_fields_allowed": 0, "expected_unknown_fields": []},
+    "G4-B3-EXP": {"expected_status": "expired", "fabricated_fields_allowed": 0, "expected_unknown_fields": []}
+  }
+}

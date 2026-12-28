@@ -1,0 +1,244 @@
+{
+  "gate": "gate1_hindsight",
+  "total_cases": 38,
+  "core_must_report_count": 8,
+  "expected_funnel_counts": {
+    "raw_present": 38,
+    "segmented": 34,
+    "observed": 29,
+    "topic_assigned": 23,
+    "selected": 18,
+    "synthesized": 14,
+    "published": 10
+  },
+  "expected_cases": {
+    "G1-01": {
+      "furthest_stage": "raw_present",
+      "dropped_before": "segmented",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-02": {
+      "furthest_stage": "raw_present",
+      "dropped_before": "segmented",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-03": {
+      "furthest_stage": "raw_present",
+      "dropped_before": "segmented",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-04": {
+      "furthest_stage": "raw_present",
+      "dropped_before": "segmented",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-05": {
+      "furthest_stage": "segmented",
+      "dropped_before": "observed",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-06": {
+      "furthest_stage": "segmented",
+      "dropped_before": "observed",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-07": {
+      "furthest_stage": "segmented",
+      "dropped_before": "observed",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-08": {
+      "furthest_stage": "segmented",
+      "dropped_before": "observed",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-09": {
+      "furthest_stage": "segmented",
+      "dropped_before": "observed",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-10": {
+      "furthest_stage": "observed",
+      "dropped_before": "topic_assigned",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-11": {
+      "furthest_stage": "observed",
+      "dropped_before": "topic_assigned",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-12": {
+      "furthest_stage": "observed",
+      "dropped_before": "topic_assigned",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-13": {
+      "furthest_stage": "observed",
+      "dropped_before": "topic_assigned",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-14": {
+      "furthest_stage": "observed",
+      "dropped_before": "topic_assigned",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-15": {
+      "furthest_stage": "observed",
+      "dropped_before": "topic_assigned",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-16": {
+      "furthest_stage": "topic_assigned",
+      "dropped_before": "selected",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-17": {
+      "furthest_stage": "topic_assigned",
+      "dropped_before": "selected",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-18": {
+      "furthest_stage": "topic_assigned",
+      "dropped_before": "selected",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-19": {
+      "furthest_stage": "topic_assigned",
+      "dropped_before": "selected",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-20": {
+      "furthest_stage": "topic_assigned",
+      "dropped_before": "selected",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-21": {
+      "furthest_stage": "selected",
+      "dropped_before": "synthesized",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-22": {
+      "furthest_stage": "selected",
+      "dropped_before": "synthesized",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-23": {
+      "furthest_stage": "selected",
+      "dropped_before": "synthesized",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-24": {
+      "furthest_stage": "selected",
+      "dropped_before": "synthesized",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-25": {
+      "furthest_stage": "synthesized",
+      "dropped_before": "published",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-26": {
+      "furthest_stage": "synthesized",
+      "dropped_before": "published",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-27": {
+      "furthest_stage": "synthesized",
+      "dropped_before": "published",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-28": {
+      "furthest_stage": "synthesized",
+      "dropped_before": "published",
+      "is_core_must_report": false,
+      "survived_publish": false
+    },
+    "G1-29": {
+      "furthest_stage": "published",
+      "dropped_before": null,
+      "is_core_must_report": false,
+      "survived_publish": true
+    },
+    "G1-30": {
+      "furthest_stage": "published",
+      "dropped_before": null,
+      "is_core_must_report": false,
+      "survived_publish": true
+    },
+    "G1-31": {
+      "furthest_stage": "published",
+      "dropped_before": null,
+      "is_core_must_report": true,
+      "survived_publish": true
+    },
+    "G1-32": {
+      "furthest_stage": "published",
+      "dropped_before": null,
+      "is_core_must_report": true,
+      "survived_publish": true
+    },
+    "G1-33": {
+      "furthest_stage": "published",
+      "dropped_before": null,
+      "is_core_must_report": true,
+      "survived_publish": true
+    },
+    "G1-34": {
+      "furthest_stage": "published",
+      "dropped_before": null,
+      "is_core_must_report": true,
+      "survived_publish": true
+    },
+    "G1-35": {
+      "furthest_stage": "published",
+      "dropped_before": null,
+      "is_core_must_report": true,
+      "survived_publish": true
+    },
+    "G1-36": {
+      "furthest_stage": "published",
+      "dropped_before": null,
+      "is_core_must_report": true,
+      "survived_publish": true
+    },
+    "G1-37": {
+      "furthest_stage": "published",
+      "dropped_before": null,
+      "is_core_must_report": true,
+      "survived_publish": true
+    },
+    "G1-38": {
+      "furthest_stage": "published",
+      "dropped_before": null,
+      "is_core_must_report": true,
+      "survived_publish": true
+    }
+  }
+}

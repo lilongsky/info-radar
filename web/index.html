@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>InfoRadar2 · 跨社区全景信息雷达</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark">IR2</span>
+        <div>
+          <h1 class="brand-title">InfoRadar2</h1>
+          <p class="brand-sub">Cross-Community Panorama · 跨社区全景整合</p>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" aria-label="主视图切换">
+        <button class="tab-btn is-active" data-tab="issues">今日刊物</button>
+        <button class="tab-btn" data-tab="watches">短期盯梢</button>
+        <button class="tab-btn" data-tab="ask">问雷达</button>
+        <button class="tab-btn" data-tab="hindsight">跨代漏报复盘</button>
+      </nav>
+
+      <div class="topbar-meta">
+        <div class="mode-toggle" role="group" aria-label="组刊模式">
+          <button class="mode-btn is-active" data-mode="mode_a" title="日间高优提醒 + 晚间全景">模式 A · 即时+全景</button>
+          <button class="mode-btn" data-mode="mode_b" title="早间快讯 + 晚间全景">模式 B · 早晚双报</button>
+        </div>
+        <span id="health-pill" class="health-pill">检查中…</span>
+      </div>
+    </header>
+
+    <main class="main-layout">
+      <section id="tab-issues" class="tab-panel is-active">
+        <div class="issues-toolbar">
+          <div id="slot-selector" class="slot-selector"></div>
+          <div id="issue-meta" class="issue-meta"></div>
+        </div>
+        <div id="issue-container" class="issue-container">
+          <div class="empty-state">正在加载期次内容…</div>
+        </div>
+      </section>
+
+      <section id="tab-watches" class="tab-panel">
+        <div id="watch-container"></div>
+      </section>
+
+      <section id="tab-ask" class="tab-panel">
+        <div id="ask-container"></div>
+      </section>
+
+      <section id="tab-hindsight" class="tab-panel">
+        <div id="hindsight-container"></div>
+      </section>
+    </main>
+
+    <footer id="coverage-bar" class="coverage-bar" aria-live="polite">
+      <span class="coverage-label">出刊回执</span>
+      <span id="coverage-summary" class="coverage-summary">等待加载来源覆盖度…</span>
+    </footer>
+  </div>
+
+  <aside id="citation-drawer" class="drawer" aria-hidden="true">
+    <div class="drawer-backdrop" data-close-drawer></div>
+    <div class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+      <header class="drawer-header">
+        <div>
+          <h2 id="drawer-title">原文逐句溯源</h2>
+          <p id="drawer-subtitle" class="muted"></p>
+        </div>
+        <button class="btn-ghost" data-close-drawer aria-label="关闭溯源抽屉">关闭 ✕</button>
+      </header>
+      <div id="drawer-body" class="drawer-body"></div>
+    </div>
+  </aside>
+
+  <script type="module" src="/pages/app.js"></script>
+</body>
+</html>

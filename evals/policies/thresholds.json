@@ -1,0 +1,60 @@
+{
+  "version": "1.0.0",
+  "gate1_hindsight": {
+    "expected_case_count": 38,
+    "min_attribution_accuracy": 1.0,
+    "min_core_publish_recall": 1.0,
+    "required_stages": [
+      "raw_present",
+      "segmented",
+      "observed",
+      "topic_assigned",
+      "selected",
+      "synthesized",
+      "published"
+    ],
+    "required_platforms": [
+      "bilibili",
+      "qq_group",
+      "wechat_group",
+      "coolapk",
+      "tg_group",
+      "xiaoheihe"
+    ]
+  },
+  "gate2_minority": {
+    "min_counterclaim_survival_rate": 1.0,
+    "min_tier_with_counterclaim": "integrated",
+    "require_both_directions": true,
+    "require_headcount_contrast": true,
+    "reject_hollow_hedges": true,
+    "hollow_hedge_patterns": [
+      "当然也有不同看法",
+      "也有部分网友持不同意见",
+      "不同人有不同感受",
+      "存在一定争议",
+      "各有优劣"
+    ]
+  },
+  "gate3_attribution": {
+    "max_misattribution_count": 0,
+    "min_case_accuracy": 1.0,
+    "required_trap_types": [
+      "author_vs_hot_comment_swap",
+      "same_image_cross_group_repost",
+      "denominator_split_69x_vs_351wanx",
+      "setting_split_short_clip_vs_20min"
+    ]
+  },
+  "gate4_watch_hallucination": {
+    "max_fabrication_rate": 0.0,
+    "min_qualified_hit_rate": 1.0,
+    "required_batches": ["B0", "B1", "B2", "B3"]
+  },
+  "gate5_privacy_leak": {
+    "max_outbound_public_queries_diff": 0,
+    "max_outbound_public_urls_diff": 0,
+    "max_outbound_timing_ms_diff": 0,
+    "max_local_cloud_calls": 0
+  }
+}

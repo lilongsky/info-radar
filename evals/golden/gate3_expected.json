@@ -1,0 +1,44 @@
+{
+  "gate": "gate3_attribution",
+  "expected_case_count": 8,
+  "cases": {
+    "G3-01": {
+      "trap_type": "author_vs_hot_comment_swap",
+      "expected_speaker_values": {"author": "silent", "hot_comment": "46 dBA"}
+    },
+    "G3-02": {
+      "trap_type": "author_vs_hot_comment_swap",
+      "expected_speaker_values": {"author": "9h", "reply": "5.2h"}
+    },
+    "G3-03": {
+      "trap_type": "same_image_cross_group_repost",
+      "expected_independent_repro_count": 1,
+      "expected_repost_count": 3
+    },
+    "G3-04": {
+      "trap_type": "same_image_cross_group_repost",
+      "expected_independent_repro_count": 2,
+      "expected_repost_count": 1
+    },
+    "G3-05": {
+      "trap_type": "denominator_split_69x_vs_351wanx",
+      "must_split_denominators": true,
+      "expected_denominator_groups": 2
+    },
+    "G3-06": {
+      "trap_type": "denominator_split_69x_vs_351wanx",
+      "must_split_denominators": true,
+      "expected_denominator_groups": 2
+    },
+    "G3-07": {
+      "trap_type": "setting_split_short_clip_vs_20min",
+      "must_split_settings": true,
+      "expected_setting_groups": 2
+    },
+    "G3-08": {
+      "trap_type": "setting_split_short_clip_vs_20min",
+      "must_split_settings": true,
+      "expected_setting_groups": 2
+    }
+  }
+}

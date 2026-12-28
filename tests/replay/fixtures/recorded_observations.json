@@ -1,0 +1,141 @@
+{
+  "by_native_id": {
+    "ca-1001": {
+      "facts": [
+        {
+          "claim": "XDock-T4 扩展坞高负载掉盘实测：连续写入 120GB 时出现 2 次 NVMe 掉盘",
+          "subject": "XDock-T4 扩展坞掉盘",
+          "value": "2",
+          "unit": "次",
+          "setting": "120GB连续写入/24C/v1.2",
+          "provenance": "firsthand",
+          "speaker_role": "author",
+          "quote": "实测 XDock-T4 扩展坞连续写入 120GB 时出现 2 次 NVMe 掉盘"
+        }
+      ],
+      "voices": [
+        {
+          "speaker_id": "coolapk-a",
+          "speaker_role": "author",
+          "position": "缺陷导致掉盘",
+          "rationale": "固件 v1.2 连续写入 120GB 掉盘 2 次",
+          "dispute": "XDock-T4 扩展坞掉盘原因",
+          "evidence_kind": "measurement",
+          "provenance": "firsthand",
+          "setting": "120GB连续写入/24C/v1.2",
+          "quote": "实测 XDock-T4 扩展坞连续写入 120GB 时出现 2 次 NVMe 掉盘"
+        }
+      ],
+      "alert": {
+        "triggered": true,
+        "category": "hardware_reliability",
+        "severity": "high",
+        "reason": "XDock-T4 扩展坞高负载掉盘初报",
+        "subject": "XDock-T4 扩展坞掉盘"
+      }
+    },
+    "bv-2001": {
+      "facts": [
+        {
+          "claim": "XDock-T4 扩展坞高负载掉盘复现：20分钟逐帧烤机控制器升至 78C 触发断连",
+          "subject": "XDock-T4 扩展坞掉盘",
+          "value": "78",
+          "unit": "C",
+          "setting": "20分钟逐帧烤机",
+          "provenance": "firsthand",
+          "speaker_role": "author",
+          "quote": "20分钟逐帧烤机下，XDock-T4 控制器温度升至 78C 后触发断连"
+        }
+      ],
+      "voices": [
+        {
+          "speaker_id": "bili-up-b",
+          "speaker_role": "author",
+          "position": "缺陷导致掉盘",
+          "rationale": "20分钟逐帧烤机控制器温度升至 78C 断连",
+          "dispute": "XDock-T4 扩展坞掉盘原因",
+          "evidence_kind": "measurement",
+          "provenance": "firsthand",
+          "setting": "20分钟逐帧烤机",
+          "quote": "20分钟逐帧烤机下，XDock-T4 控制器温度升至 78C 后触发断连"
+        },
+        {
+          "speaker_id": "bili-hc-1",
+          "speaker_role": "hot_comment",
+          "position": "缺陷导致掉盘",
+          "rationale": "主动散热压到 58C 同样在 180GB 写入时掉盘",
+          "dispute": "XDock-T4 扩展坞掉盘原因",
+          "evidence_kind": "repro",
+          "provenance": "firsthand",
+          "setting": "58C主动散热/180GB写入",
+          "quote": "我这边用主动式散热贴片压到 58C 同样在 180GB 写入时掉盘"
+        },
+        {
+          "speaker_id": "bili-hc-2",
+          "speaker_role": "hot_comment",
+          "position": "缺陷导致掉盘",
+          "rationale": "更换 100W PD 供电依然在第 15 分钟断连",
+          "dispute": "XDock-T4 扩展坞掉盘原因",
+          "evidence_kind": "repro",
+          "provenance": "firsthand",
+          "setting": "100W PD供电",
+          "quote": "换了 100W PD 供电依然在第 15 分钟断连"
+        }
+      ]
+    },
+    "qq-3001": {
+      "facts": [
+        {
+          "claim": "XDock-T4 扩展坞高负载掉盘反例：更换 0.8 米主动式认证线后 48 小时 2TB 零掉盘",
+          "subject": "XDock-T4 扩展坞掉盘",
+          "value": "0",
+          "unit": "次",
+          "setting": "0.8m主动认证线/48h 2TB",
+          "provenance": "firsthand",
+          "speaker_role": "group_member",
+          "quote": "我连续跑了 48 小时 2TB 读写零掉盘：关键是换成 0.8 米主动式认证线"
+        }
+      ],
+      "voices": [
+        {
+          "speaker_id": "qq-member-k",
+          "speaker_role": "group_member",
+          "position": "线材不达标而非控制器缺陷",
+          "rationale": "换成 0.8 米主动式认证线连续 48 小时 2TB 读写零掉盘，1.5 米被动线眼图衰减超标",
+          "dispute": "XDock-T4 扩展坞掉盘原因",
+          "evidence_kind": "benchmark",
+          "provenance": "firsthand",
+          "setting": "0.8m主动认证线 vs 1.5m被动线",
+          "quote": "关键是换成 0.8 米主动式认证线，随机配的 1.5 米被动线眼图衰减超标才掉"
+        }
+      ]
+    },
+    "qqoff-4001": {
+      "facts": [
+        {
+          "claim": "XDock-T4 扩展坞高负载掉盘更正：6 台样机在 0.8m 主动线材下 0 掉盘",
+          "subject": "XDock-T4 扩展坞掉盘",
+          "value": "0",
+          "unit": "次",
+          "setting": "120GB连续写入/24C/v1.2",
+          "provenance": "firsthand",
+          "speaker_role": "group_member",
+          "quote": "示波器实测 6 台样机在 0.8m 主动线材下 0 掉盘"
+        }
+      ],
+      "voices": [
+        {
+          "speaker_id": "qq-hw-zhang",
+          "speaker_role": "group_member",
+          "position": "overturn",
+          "rationale": "示波器实测 6 台样机使用 0.8m 主动线材 0 掉盘，官方确认首批 1.5m 被动线材不达标并换线",
+          "dispute": "XDock-T4 扩展坞掉盘原因",
+          "evidence_kind": "measurement",
+          "provenance": "firsthand",
+          "setting": "示波器6台样机",
+          "quote": "示波器实测 6 台样机在 0.8m 主动线材下 0 掉盘"
+        }
+      ]
+    }
+  }
+}

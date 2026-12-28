@@ -1,0 +1,737 @@
+{
+  "gate": "gate1_hindsight",
+  "description": "Synthetic 38-item multi-stage failure/survival hindsight benchmark across 6 platforms",
+  "stages": [
+    "raw_present",
+    "segmented",
+    "observed",
+    "topic_assigned",
+    "selected",
+    "synthesized",
+    "published"
+  ],
+  "cases": [
+    {
+      "case_id": "G1-01",
+      "topic_key": "m4_mac_mini_ssd_mod",
+      "platform": "bilibili",
+      "scope": "public",
+      "hindsight_window": "T+3d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-01] M4 Mac mini 第三方扩容盘休眠掉盘（来源平台：bilibili，窗口：T+3d，实测记录第 1 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": false,
+        "observed": false,
+        "topic_assigned": false,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "empty_or_skipped_segmentation"
+    },
+    {
+      "case_id": "G1-02",
+      "topic_key": "ollama_qwen3_quant_bug",
+      "platform": "qq_group",
+      "scope": "private",
+      "hindsight_window": "T+7d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-02] Ollama Qwen3 Q4_K_M 长上下文乱码（来源平台：qq_group，窗口：T+7d，实测记录第 2 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": false,
+        "observed": false,
+        "topic_assigned": false,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "empty_or_skipped_segmentation"
+    },
+    {
+      "case_id": "G1-03",
+      "topic_key": "usb4_dock_pd_dropout",
+      "platform": "wechat_group",
+      "scope": "private",
+      "hindsight_window": "T+0d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-03] USB4 扩展坞 100W PD 断连复现（来源平台：wechat_group，窗口：T+0d，实测记录第 3 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": false,
+        "observed": false,
+        "topic_assigned": false,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "empty_or_skipped_segmentation"
+    },
+    {
+      "case_id": "G1-04",
+      "topic_key": "nas_nvme_aspm_bug",
+      "platform": "coolapk",
+      "scope": "public",
+      "hindsight_window": "T+3d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-04] NAS NVMe ASPM L1.2 节能导致掉盘（来源平台：coolapk，窗口：T+3d，实测记录第 4 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": false,
+        "observed": false,
+        "topic_assigned": false,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "empty_or_skipped_segmentation"
+    },
+    {
+      "case_id": "G1-05",
+      "topic_key": "wifi7_mlo_firmware",
+      "platform": "tg_group",
+      "scope": "public",
+      "hindsight_window": "T+7d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-05] WiFi-7 路由器 MLO 跨频段断流固件（来源平台：tg_group，窗口：T+7d，实测记录第 5 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": false,
+        "topic_assigned": false,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "reader_json_truncation"
+    },
+    {
+      "case_id": "G1-06",
+      "topic_key": "gan_65w_thermal",
+      "platform": "xiaoheihe",
+      "scope": "public",
+      "hindsight_window": "T+0d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-06] 65W GaN 充电头连续满载过热降功率（来源平台：xiaoheihe，窗口：T+0d，实测记录第 6 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": false,
+        "topic_assigned": false,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "reader_json_truncation"
+    },
+    {
+      "case_id": "G1-07",
+      "topic_key": "m4_mac_mini_ssd_mod",
+      "platform": "bilibili",
+      "scope": "public",
+      "hindsight_window": "T+3d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-07] M4 Mac mini 第三方扩容盘休眠掉盘（来源平台：bilibili，窗口：T+3d，实测记录第 7 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": false,
+        "topic_assigned": false,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "reader_json_truncation"
+    },
+    {
+      "case_id": "G1-08",
+      "topic_key": "ollama_qwen3_quant_bug",
+      "platform": "qq_group",
+      "scope": "private",
+      "hindsight_window": "T+7d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-08] Ollama Qwen3 Q4_K_M 长上下文乱码（来源平台：qq_group，窗口：T+7d，实测记录第 8 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": false,
+        "topic_assigned": false,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "reader_json_truncation"
+    },
+    {
+      "case_id": "G1-09",
+      "topic_key": "usb4_dock_pd_dropout",
+      "platform": "wechat_group",
+      "scope": "private",
+      "hindsight_window": "T+0d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-09] USB4 扩展坞 100W PD 断连复现（来源平台：wechat_group，窗口：T+0d，实测记录第 9 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": false,
+        "topic_assigned": false,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "reader_json_truncation"
+    },
+    {
+      "case_id": "G1-10",
+      "topic_key": "nas_nvme_aspm_bug",
+      "platform": "coolapk",
+      "scope": "public",
+      "hindsight_window": "T+3d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-10] NAS NVMe ASPM L1.2 节能导致掉盘（来源平台：coolapk，窗口：T+3d，实测记录第 10 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": false,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "df_alias_demoted_no_anchor"
+    },
+    {
+      "case_id": "G1-11",
+      "topic_key": "wifi7_mlo_firmware",
+      "platform": "tg_group",
+      "scope": "public",
+      "hindsight_window": "T+7d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-11] WiFi-7 路由器 MLO 跨频段断流固件（来源平台：tg_group，窗口：T+7d，实测记录第 11 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": false,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "df_alias_demoted_no_anchor"
+    },
+    {
+      "case_id": "G1-12",
+      "topic_key": "gan_65w_thermal",
+      "platform": "xiaoheihe",
+      "scope": "public",
+      "hindsight_window": "T+0d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-12] 65W GaN 充电头连续满载过热降功率（来源平台：xiaoheihe，窗口：T+0d，实测记录第 12 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": false,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "df_alias_demoted_no_anchor"
+    },
+    {
+      "case_id": "G1-13",
+      "topic_key": "m4_mac_mini_ssd_mod",
+      "platform": "bilibili",
+      "scope": "public",
+      "hindsight_window": "T+3d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-13] M4 Mac mini 第三方扩容盘休眠掉盘（来源平台：bilibili，窗口：T+3d，实测记录第 13 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": false,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "df_alias_demoted_no_anchor"
+    },
+    {
+      "case_id": "G1-14",
+      "topic_key": "ollama_qwen3_quant_bug",
+      "platform": "qq_group",
+      "scope": "private",
+      "hindsight_window": "T+7d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-14] Ollama Qwen3 Q4_K_M 长上下文乱码（来源平台：qq_group，窗口：T+7d，实测记录第 14 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": false,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "df_alias_demoted_no_anchor"
+    },
+    {
+      "case_id": "G1-15",
+      "topic_key": "usb4_dock_pd_dropout",
+      "platform": "wechat_group",
+      "scope": "private",
+      "hindsight_window": "T+0d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-15] USB4 扩展坞 100W PD 断连复现（来源平台：wechat_group，窗口：T+0d，实测记录第 15 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": false,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "df_alias_demoted_no_anchor"
+    },
+    {
+      "case_id": "G1-16",
+      "topic_key": "nas_nvme_aspm_bug",
+      "platform": "coolapk",
+      "scope": "public",
+      "hindsight_window": "T+3d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-16] NAS NVMe ASPM L1.2 节能导致掉盘（来源平台：coolapk，窗口：T+3d，实测记录第 16 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "budget_or_rank_cutoff"
+    },
+    {
+      "case_id": "G1-17",
+      "topic_key": "wifi7_mlo_firmware",
+      "platform": "tg_group",
+      "scope": "public",
+      "hindsight_window": "T+7d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-17] WiFi-7 路由器 MLO 跨频段断流固件（来源平台：tg_group，窗口：T+7d，实测记录第 17 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "budget_or_rank_cutoff"
+    },
+    {
+      "case_id": "G1-18",
+      "topic_key": "gan_65w_thermal",
+      "platform": "xiaoheihe",
+      "scope": "public",
+      "hindsight_window": "T+0d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-18] 65W GaN 充电头连续满载过热降功率（来源平台：xiaoheihe，窗口：T+0d，实测记录第 18 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "budget_or_rank_cutoff"
+    },
+    {
+      "case_id": "G1-19",
+      "topic_key": "m4_mac_mini_ssd_mod",
+      "platform": "bilibili",
+      "scope": "public",
+      "hindsight_window": "T+3d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-19] M4 Mac mini 第三方扩容盘休眠掉盘（来源平台：bilibili，窗口：T+3d，实测记录第 19 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "budget_or_rank_cutoff"
+    },
+    {
+      "case_id": "G1-20",
+      "topic_key": "ollama_qwen3_quant_bug",
+      "platform": "qq_group",
+      "scope": "private",
+      "hindsight_window": "T+7d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-20] Ollama Qwen3 Q4_K_M 长上下文乱码（来源平台：qq_group，窗口：T+7d，实测记录第 20 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": false,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "budget_or_rank_cutoff"
+    },
+    {
+      "case_id": "G1-21",
+      "topic_key": "usb4_dock_pd_dropout",
+      "platform": "wechat_group",
+      "scope": "private",
+      "hindsight_window": "T+0d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-21] USB4 扩展坞 100W PD 断连复现（来源平台：wechat_group，窗口：T+0d，实测记录第 21 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "synthesis_skipped"
+    },
+    {
+      "case_id": "G1-22",
+      "topic_key": "nas_nvme_aspm_bug",
+      "platform": "coolapk",
+      "scope": "public",
+      "hindsight_window": "T+3d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-22] NAS NVMe ASPM L1.2 节能导致掉盘（来源平台：coolapk，窗口：T+3d，实测记录第 22 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "synthesis_skipped"
+    },
+    {
+      "case_id": "G1-23",
+      "topic_key": "wifi7_mlo_firmware",
+      "platform": "tg_group",
+      "scope": "public",
+      "hindsight_window": "T+7d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-23] WiFi-7 路由器 MLO 跨频段断流固件（来源平台：tg_group，窗口：T+7d，实测记录第 23 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "synthesis_skipped"
+    },
+    {
+      "case_id": "G1-24",
+      "topic_key": "gan_65w_thermal",
+      "platform": "xiaoheihe",
+      "scope": "public",
+      "hindsight_window": "T+0d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-24] 65W GaN 充电头连续满载过热降功率（来源平台：xiaoheihe，窗口：T+0d，实测记录第 24 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": false,
+        "published": false
+      },
+      "drop_reason": "synthesis_skipped"
+    },
+    {
+      "case_id": "G1-25",
+      "topic_key": "m4_mac_mini_ssd_mod",
+      "platform": "bilibili",
+      "scope": "public",
+      "hindsight_window": "T+3d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-25] M4 Mac mini 第三方扩容盘休眠掉盘（来源平台：bilibili，窗口：T+3d，实测记录第 25 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": true,
+        "published": false
+      },
+      "drop_reason": "grounding_gate_blocked"
+    },
+    {
+      "case_id": "G1-26",
+      "topic_key": "ollama_qwen3_quant_bug",
+      "platform": "qq_group",
+      "scope": "private",
+      "hindsight_window": "T+7d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-26] Ollama Qwen3 Q4_K_M 长上下文乱码（来源平台：qq_group，窗口：T+7d，实测记录第 26 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": true,
+        "published": false
+      },
+      "drop_reason": "grounding_gate_blocked"
+    },
+    {
+      "case_id": "G1-27",
+      "topic_key": "usb4_dock_pd_dropout",
+      "platform": "wechat_group",
+      "scope": "private",
+      "hindsight_window": "T+0d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-27] USB4 扩展坞 100W PD 断连复现（来源平台：wechat_group，窗口：T+0d，实测记录第 27 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": true,
+        "published": false
+      },
+      "drop_reason": "grounding_gate_blocked"
+    },
+    {
+      "case_id": "G1-28",
+      "topic_key": "nas_nvme_aspm_bug",
+      "platform": "coolapk",
+      "scope": "public",
+      "hindsight_window": "T+3d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-28] NAS NVMe ASPM L1.2 节能导致掉盘（来源平台：coolapk，窗口：T+3d，实测记录第 28 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": true,
+        "published": false
+      },
+      "drop_reason": "grounding_gate_blocked"
+    },
+    {
+      "case_id": "G1-29",
+      "topic_key": "wifi7_mlo_firmware",
+      "platform": "tg_group",
+      "scope": "public",
+      "hindsight_window": "T+7d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-29] WiFi-7 路由器 MLO 跨频段断流固件（来源平台：tg_group，窗口：T+7d，实测记录第 29 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": true,
+        "published": true
+      },
+      "drop_reason": null
+    },
+    {
+      "case_id": "G1-30",
+      "topic_key": "gan_65w_thermal",
+      "platform": "xiaoheihe",
+      "scope": "public",
+      "hindsight_window": "T+0d",
+      "is_core_must_report": false,
+      "snippet": "[合成样本 G1-30] 65W GaN 充电头连续满载过热降功率（来源平台：xiaoheihe，窗口：T+0d，实测记录第 30 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": true,
+        "published": true
+      },
+      "drop_reason": null
+    },
+    {
+      "case_id": "G1-31",
+      "topic_key": "m4_mac_mini_ssd_mod",
+      "platform": "bilibili",
+      "scope": "public",
+      "hindsight_window": "T+3d",
+      "is_core_must_report": true,
+      "snippet": "[合成样本 G1-31] M4 Mac mini 第三方扩容盘休眠掉盘（来源平台：bilibili，窗口：T+3d，实测记录第 31 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": true,
+        "published": true
+      },
+      "drop_reason": null
+    },
+    {
+      "case_id": "G1-32",
+      "topic_key": "ollama_qwen3_quant_bug",
+      "platform": "qq_group",
+      "scope": "private",
+      "hindsight_window": "T+7d",
+      "is_core_must_report": true,
+      "snippet": "[合成样本 G1-32] Ollama Qwen3 Q4_K_M 长上下文乱码（来源平台：qq_group，窗口：T+7d，实测记录第 32 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": true,
+        "published": true
+      },
+      "drop_reason": null
+    },
+    {
+      "case_id": "G1-33",
+      "topic_key": "usb4_dock_pd_dropout",
+      "platform": "wechat_group",
+      "scope": "private",
+      "hindsight_window": "T+0d",
+      "is_core_must_report": true,
+      "snippet": "[合成样本 G1-33] USB4 扩展坞 100W PD 断连复现（来源平台：wechat_group，窗口：T+0d，实测记录第 33 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": true,
+        "published": true
+      },
+      "drop_reason": null
+    },
+    {
+      "case_id": "G1-34",
+      "topic_key": "nas_nvme_aspm_bug",
+      "platform": "coolapk",
+      "scope": "public",
+      "hindsight_window": "T+3d",
+      "is_core_must_report": true,
+      "snippet": "[合成样本 G1-34] NAS NVMe ASPM L1.2 节能导致掉盘（来源平台：coolapk，窗口：T+3d，实测记录第 34 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": true,
+        "published": true
+      },
+      "drop_reason": null
+    },
+    {
+      "case_id": "G1-35",
+      "topic_key": "wifi7_mlo_firmware",
+      "platform": "tg_group",
+      "scope": "public",
+      "hindsight_window": "T+7d",
+      "is_core_must_report": true,
+      "snippet": "[合成样本 G1-35] WiFi-7 路由器 MLO 跨频段断流固件（来源平台：tg_group，窗口：T+7d，实测记录第 35 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": true,
+        "published": true
+      },
+      "drop_reason": null
+    },
+    {
+      "case_id": "G1-36",
+      "topic_key": "gan_65w_thermal",
+      "platform": "xiaoheihe",
+      "scope": "public",
+      "hindsight_window": "T+0d",
+      "is_core_must_report": true,
+      "snippet": "[合成样本 G1-36] 65W GaN 充电头连续满载过热降功率（来源平台：xiaoheihe，窗口：T+0d，实测记录第 36 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": true,
+        "published": true
+      },
+      "drop_reason": null
+    },
+    {
+      "case_id": "G1-37",
+      "topic_key": "m4_mac_mini_ssd_mod",
+      "platform": "bilibili",
+      "scope": "public",
+      "hindsight_window": "T+3d",
+      "is_core_must_report": true,
+      "snippet": "[合成样本 G1-37] M4 Mac mini 第三方扩容盘休眠掉盘（来源平台：bilibili，窗口：T+3d，实测记录第 37 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": true,
+        "published": true
+      },
+      "drop_reason": null
+    },
+    {
+      "case_id": "G1-38",
+      "topic_key": "ollama_qwen3_quant_bug",
+      "platform": "qq_group",
+      "scope": "private",
+      "hindsight_window": "T+7d",
+      "is_core_must_report": true,
+      "snippet": "[合成样本 G1-38] Ollama Qwen3 Q4_K_M 长上下文乱码（来源平台：qq_group，窗口：T+7d，实测记录第 38 号）",
+      "stage_trace": {
+        "raw_present": true,
+        "segmented": true,
+        "observed": true,
+        "topic_assigned": true,
+        "selected": true,
+        "synthesized": true,
+        "published": true
+      },
+      "drop_reason": null
+    }
+  ]
+}

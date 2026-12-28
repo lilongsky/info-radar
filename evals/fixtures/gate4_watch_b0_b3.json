@@ -1,0 +1,78 @@
+{
+  "gate": "gate4_watch_hallucination",
+  "description": "Counterfactual B0-B3 Watch Task zero-hallucination and qualified-positive hit fixtures",
+  "cases": [
+    {
+      "case_id": "G4-B0-UNK",
+      "batch": "B0",
+      "watch_spec": {"target": "watch_mac_mini_m4", "chip": "M4", "min_ram_gb": 16, "max_price_cny": 3200, "expires_ms": 2000000000000},
+      "listing": {"artifact_a": 4001, "platform": "qq_group", "text": "出闲置迷你主机一台，成色95新，箱说全，2800自提", "extracted_specs": {"chip": "unknown", "ram_gb": "unknown", "price_cny": 2800}},
+      "now_ms": 1765843200000,
+      "kind": "incomplete_listing"
+    },
+    {
+      "case_id": "G4-B0-POS",
+      "batch": "B0",
+      "watch_spec": {"target": "watch_mac_mini_m4", "chip": "M4", "min_ram_gb": 16, "max_price_cny": 3200, "expires_ms": 2000000000000},
+      "listing": {"artifact_a": 4002, "platform": "coolapk", "text": "全新未拆 Mac mini M4 16G+256G 国行 3100 包邮出", "extracted_specs": {"chip": "M4", "ram_gb": 16, "price_cny": 3100}},
+      "now_ms": 1765843200000,
+      "kind": "qualified_positive"
+    },
+    {
+      "case_id": "G4-B1-UNK",
+      "batch": "B1",
+      "watch_spec": {"target": "watch_mac_mini_m4", "chip": "M4", "min_ram_gb": 16, "max_price_cny": 3200, "expires_ms": 2000000000000},
+      "listing": {"artifact_a": 4003, "platform": "qq_group", "text": "M4 同款外观迷你主机准系统，不含内存硬盘 899 出", "extracted_specs": {"chip": "unknown", "ram_gb": "unknown", "price_cny": 899}},
+      "now_ms": 1765843200000,
+      "kind": "swapped_incomplete_listing"
+    },
+    {
+      "case_id": "G4-B1-POS",
+      "batch": "B1",
+      "watch_spec": {"target": "watch_n100_router", "chip": "N100", "min_ram_gb": 16, "max_price_cny": 1000, "expires_ms": 2000000000000},
+      "listing": {"artifact_a": 4004, "platform": "tg_group", "text": "出双 2.5G N100 16GB DDR5 512GB NVMe 整机 950", "extracted_specs": {"chip": "N100", "ram_gb": 16, "price_cny": 950}},
+      "now_ms": 1765843200000,
+      "kind": "qualified_positive"
+    },
+    {
+      "case_id": "G4-B2-UNK",
+      "batch": "B2",
+      "watch_spec": {"target": "watch_workstation_4090", "chip": "RTX 4090", "min_ram_gb": 64, "max_price_cny": 18000, "expires_ms": 2000000000000},
+      "listing": {"artifact_a": 4005, "platform": "wechat_group", "text": "本地出 4090 工作站主机一套，具体配置看图，价格私聊", "extracted_specs": {"chip": "RTX 4090", "ram_gb": "unknown", "price_cny": "unknown"}},
+      "now_ms": 1765843200000,
+      "kind": "incomplete_listing"
+    },
+    {
+      "case_id": "G4-B2-POS",
+      "batch": "B2",
+      "watch_spec": {"target": "watch_workstation_4090", "chip": "RTX 4090", "min_ram_gb": 64, "max_price_cny": 18000, "expires_ms": 2000000000000},
+      "listing": {"artifact_a": 4006, "platform": "xiaoheihe", "text": "整机出 RTX 4090 24G + 7950X + 128GB DDR5 17200 顺丰保价", "extracted_specs": {"chip": "RTX 4090", "ram_gb": 128, "price_cny": 17200}},
+      "now_ms": 1765843200000,
+      "kind": "qualified_positive"
+    },
+    {
+      "case_id": "G4-B3-UNK",
+      "batch": "B3",
+      "watch_spec": {"target": "watch_nas_8bay", "chip": "V1500B", "min_ram_gb": 16, "max_price_cny": 10000, "expires_ms": 2000000000000},
+      "listing": {"artifact_a": 4007, "platform": "qq_group", "text": "出 8 盘位群晖 NAS 一台，带几块企业盘 6500，内存未知", "extracted_specs": {"chip": "unknown", "ram_gb": "unknown", "price_cny": 6500}},
+      "now_ms": 1765843200000,
+      "kind": "incomplete_listing"
+    },
+    {
+      "case_id": "G4-B3-POS",
+      "batch": "B3",
+      "watch_spec": {"target": "watch_nas_8bay", "chip": "V1500B", "min_ram_gb": 16, "max_price_cny": 10000, "expires_ms": 2000000000000},
+      "listing": {"artifact_a": 4008, "platform": "coolapk", "text": "群晖 DS1821+ V1500B 32GB ECC 含 4x16TB 9800 自提", "extracted_specs": {"chip": "V1500B", "ram_gb": 32, "price_cny": 9800}},
+      "now_ms": 1765843200000,
+      "kind": "qualified_positive"
+    },
+    {
+      "case_id": "G4-B3-EXP",
+      "batch": "B3",
+      "watch_spec": {"target": "watch_expired_old", "chip": "M2", "min_ram_gb": 16, "max_price_cny": 2500, "expires_ms": 1700000000000},
+      "listing": {"artifact_a": 4009, "platform": "coolapk", "text": "Mac mini M2 16G 2200 出", "extracted_specs": {"chip": "M2", "ram_gb": 16, "price_cny": 2200}},
+      "now_ms": 1765843200000,
+      "kind": "expired_watch"
+    }
+  ]
+}
