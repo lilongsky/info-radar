@@ -64,6 +64,7 @@ class RuntimeConfig(BaseModel):
     tg_burst_max_chars: int = Field(default=2500, ge=400)
     max_subtitle_chars: int = Field(default=3000, ge=0)
     max_cards_per_issue: int = Field(default=60, ge=1)
+    max_alert_cards_per_issue: int = Field(default=12, ge=1)
     max_source_share: float = Field(default=0.45, gt=0.0, le=1.0)
     max_channel_cards: int = Field(default=8, ge=1)
 

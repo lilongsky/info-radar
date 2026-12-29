@@ -838,6 +838,28 @@ def test_mode_a_alert_wakeup_cross_midnight_and_mode_b_isolation(tmp_path: Path)
         res_comb = run_cycle(_make_rt(day2_now_ms - 2 * 3_600_000, modes=("mode_a", "mode_b")), deterministic_only=True, respect_schedule=True)
         assert not res_comb.get("skipped_redundant_cycle")
         assert all("-mode_a-alert" in pid for pid in res_comb["published_issues"]) and res_comb["published_issues"]
+
+        # 11) selection.py preserves all mandatory items (Invariant #5) and ranks critical ahead of high.
+        many_cands = [
+            TopicSelectionCandidate(
+                tid=f"t-m-{i}", sources=("rss",), channels=("sec",), community_count=1, obs_count=1,
+                has_alert=True, alert_severity="critical" if i >= 8 else "high", latest_ms=1000 + i,
+            )
+            for i in range(10)
+        ]
+        picked_m = select_topics_for_issue(many_cands, RuntimeConfig(env="shadow", max_cards_per_issue=4))
+        assert len(picked_m) == 10 and picked_m[:2] == ("t-m-9", "t-m-8")
+
+        # 12) max_alert_cards_per_issue caps daytime alert cards and quenches subsequent wakeup loops.
+        capped_rt = _make_rt(day2_now_ms + 20_000)
+        capped_rt.config = RuntimeConfig(
+            env="shadow", cadence_modes=("mode_a",), tz_offset_hours=8,
+            digest_am_hour=8, digest_pm_hour=22, max_alert_cards_per_issue=2,
+        )
+        _seed_alert("a-cap1", "o-cap1", "CapVuln-One", "严重漏洞 CapVuln-One", day2_now_ms + 19_000)
+        _seed_alert("a-cap2", "o-cap2", "CapVuln-Two", "严重漏洞 CapVuln-Two", day2_now_ms + 19_500)
+        res_cap = run_cycle(capped_rt, deterministic_only=True, respect_schedule=True)
+        assert res_cap["skipped_redundant_cycle"] is True and res_cap["published_issues"] == []
     finally:
         r_conn.close()
         d_conn.close()

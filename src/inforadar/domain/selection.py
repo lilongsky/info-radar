@@ -94,7 +94,8 @@ def select_topics_for_issue(
     max_cards = max(1, int(config.max_cards_per_issue))
     score_key = lambda c: (-score_topic_candidate(c), -c.latest_ms, c.tid)
     scored = sorted(candidates, key=score_key)
-    mandatory = [c for c in scored if is_critical_alert(c) or c.has_watch_match]
+    mandatory_key = lambda c: (not c.has_watch_match, c.alert_severity.strip().lower() != "critical", -score_topic_candidate(c), -c.latest_ms, c.tid)
+    mandatory = sorted((c for c in scored if is_critical_alert(c) or c.has_watch_match), key=mandatory_key)
     ordinary = [c for c in scored if not (is_critical_alert(c) or c.has_watch_match)]
     remaining_slots = max(0, max_cards - len(mandatory))
     if remaining_slots == 0 or not ordinary:

@@ -151,6 +151,8 @@ def _has_unissued_critical_alert(rt: AppRuntime, slot_day: str, existing_summari
         and (full := (item if hasattr(item, "cards") else rt.radar_store.get_issue(item if isinstance(item, str) else item.id))) is not None
     ]
     today_tids, by_tid, by_art = extract_alert_history(alert_issues, slot_day, int(getattr(rt.config, "tz_offset_hours", 0)))
+    if len(today_tids) >= max(1, int(getattr(rt.config, "max_alert_cards_per_issue", 12))):
+        return False
     seg_art_fn = getattr(rt.derived_store, "get_segment_artifact_map", None)
     seg_to_art = seg_art_fn(list(crit_by_seg)) if callable(seg_art_fn) else {}
     pending_segs = {sid: o for sid, o in crit_by_seg.items() if not ((a := seg_to_art.get(sid, 0)) > 0 and o.created_ms <= by_art.get(a, -1))}

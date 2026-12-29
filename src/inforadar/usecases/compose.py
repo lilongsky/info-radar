@@ -293,6 +293,7 @@ def compose_issues_for_modes(
     degradation = "deterministic_light" if (deterministic_only or synthesizer is None) else "full"
     tz_off = int(getattr(config, "tz_offset_hours", 0))
     alerted_today_tids, prior_alert_at_by_tid, prior_alert_at_by_art = extract_alert_history(alert_issues, day_label, tz_off)
+    alert_cap = max(0, int(getattr(config, "max_alert_cards_per_issue", 12)) - len(alerted_today_tids))
     min_alert_ms = max(0, now_ms - 86_400_000)
     modes = set(config.cadence_modes)
     def _want_digest(slot: str) -> bool:
@@ -305,18 +306,15 @@ def compose_issues_for_modes(
     for b in bundles:
         used_topics.append(b.topic)
         seg_to_art = {s.segment_id: s.artifact_a for s in b.segments if s.artifact_a}
-        needs_alert = CadenceMode.MODE_A.value in modes and topic_needs_alert(
-            b.topic.tid, b.observations, alerted_today_tids, prior_alert_at_by_tid,
-            min_created_ms=min_alert_ms, prior_alert_at_by_art=prior_alert_at_by_art, seg_to_art=seg_to_art,
-        )
+        needs_alert = CadenceMode.MODE_A.value in modes and topic_needs_alert(b.topic.tid, b.observations, alerted_today_tids, prior_alert_at_by_tid, min_created_ms=min_alert_ms, prior_alert_at_by_art=prior_alert_at_by_art, seg_to_art=seg_to_art)
         is_cross_day = len(b.communities) >= 2 or any(any(c.tid == b.topic.tid for c in iss.cards) for iss in prior_issues)
-        if want_any_pm:
-            corr_card = _check_prior_overturns(b, prior_issues, coverage)
-            if corr_card is not None:
-                panorama_cards.append(corr_card)
+        if want_any_pm and (corr_card := _check_prior_overturns(b, prior_issues, coverage)) is not None:
+            panorama_cards.append(corr_card)
         prepared.append((b, select_card_tier(b.disputes, b.required_counterclaims, b.observations, is_cross_day, False), is_cross_day, needs_alert))
+    alert_idx_set = set([i for i, (_b, _t, _cd, na) in enumerate(prepared) if na][:alert_cap])
+    pm_idx_set = set(range(min(len(prepared), max(1, int(config.max_cards_per_issue))))) if want_any_pm else set()
     workers = max(1, int(config.cloud_gateway_concurrency))
-    need_synth_idx = [i for i, (_b, _t, _cd, needs_alert) in enumerate(prepared) if want_any_pm or needs_alert]
+    need_synth_idx = sorted(pm_idx_set | alert_idx_set)
     full_cards_map: dict[int, Card] = {}
     if need_synth_idx:
         if not deterministic_only and synthesizer is not None and workers > 1 and len(need_synth_idx) > 1:
@@ -330,12 +328,12 @@ def compose_issues_for_modes(
             for i in need_synth_idx:
                 b, t, cd, _ = prepared[i]
                 full_cards_map[i] = _synthesize_and_gate_card(b, t, coverage, config, synthesizer, cd, deterministic_only)
-    for i, (b, _tier, _cd, needs_alert) in enumerate(prepared):
-        if want_any_pm and i in full_cards_map:
+    for i, (b, _tier, _cd, _na) in enumerate(prepared):
+        if i in pm_idx_set and i in full_cards_map:
             panorama_cards.append(full_cards_map[i])
         if want_b_am:
             flash_cards.append(_synthesize_and_gate_card(b, CardTier.INTEGRATED if b.required_counterclaims else CardTier.FLASH, coverage, config, synthesizer, False, True))
-        if needs_alert and i in full_cards_map:
+        if i in alert_idx_set and i in full_cards_map:
             alert_cards.append(full_cards_map[i])
     issues: list[tuple[list[Topic], Issue]] = []
     if CadenceMode.MODE_A.value in modes and alert_cards:

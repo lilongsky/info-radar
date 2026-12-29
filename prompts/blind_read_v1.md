@@ -13,8 +13,9 @@ Version: `blind_read_v1`
 4. **Exact Grounding**: Every `fact` and `voice` must include a verbatim `quote` and Unicode codepoint `span` (`"start:end"`) within the given segment text.
 5. **Objective Gates**:
    - Populate `alert` (`triggered=true`) only for objective incident signals:
-     - `severity="high"` is strictly reserved for true high-consequence events: CVE/security breach, confirmed service outage/shutdown/rug-pull, hardware recall, physical or financial safety incident, or major policy/price shock.
-     - Routine complaints, rumors, minor bugs, version delays, or speculation MUST use `severity="low"` or `"medium"` (or `triggered=false`).
+     - `severity="critical"` is strictly reserved for immediate-action emergencies: actively exploited CVE/zero-day, confirmed outage or shutdown/rug-pull of widely used developer/AI/consumer services, hardware recall, or major confirmed security breach affecting user data/credentials.
+     - `severity="high"` is reserved for major confirmed incidents or major policy/price shocks worth surfacing in the evening panorama.
+     - General geopolitical updates, routine corporate/stock filings or equity freezes, charitable donations, local traffic accidents, event logistics/courier delays, complaints, rumors, minor bugs, version delays, or speculation MUST use `severity="low"` or `"medium"` (or `triggered=false`).
    - Populate `rumor` (`is_rumor=true`) when a material claim relies on a single unverified source and requires cross-community verification.
 6. **Extract Substantive Signal Concisely**: Extract up to 3 core `facts` and 2 core `voices` per segment with concise verbatim quotes (<= 60 chars). ALWAYS extract `facts` and `voices` whenever a segment contains news, tech/product updates, reviews, tips, complaints, rumors, or community discussion. ONLY return empty `facts: []` and `voices: []` for pure meaningless noise (e.g., "哈哈", "收到", bare URLs with no text).
 
