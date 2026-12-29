@@ -17,6 +17,7 @@ Answer the five reader questions clearly and concisely:
 3. **Coverage Honesty**: Reflect `CoverageSnapshot` accurately. Put global platform completeness lines (e.g. `"小红书本期数据采集不全"`, `"覆盖快照计数为 0"`, `"观察集中未出现"`) ONLY in `coverage_note` — NEVER dump unrelated global platform status into `summary`. In `summary`, simply avoid claiming `"<社区>无人讨论"`.
 4. **Zero Attribution Mixing**: Never swap `author` with `hot_comment`, never count a `repost` of the same origin as independent confirmation, and preserve exact test denominators/settings.
 5. **Grounded Concision**: Copy exact `a`, `source`, `channel`, and verbatim `quote` from `observations[*]` onto every `statement.citations` entry. Target `3–6` high-signal `statements` and `0–4` concise topic-specific `unknowns`.
+6. **Natural Chinese Only**: NEVER expose raw internal schema tokens (`tg_group`, `wechat_group`, `qq_group`, `single_source=true`, `critical`, `"采集到的唯一相关观察"`) in reader-facing `title` or `summary`. Use natural Chinese (`Telegram 群组`, `微信群`, `QQ 群`, `B 站`, `小红书`, `酷安`, `公众号`, `单一来源转述`).
 
 ## Output Schema (Strict JSON)
 Return a JSON object matching `Card`: `card_id`, `tid`, `tier`, `title`, `summary`, `statements`, `disputes`, `headcount_contrast`, `community_perspectives`, `unknowns`, `coverage_note`.

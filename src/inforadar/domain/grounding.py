@@ -127,6 +127,7 @@ def _check_provenance_and_numbers(
     card: Card,
     facts: Sequence[Fact],
     voices: Sequence[Voice],
+    canonical_texts_by_a: Mapping[int, str] | None = None,
 ) -> list[str]:
     errs: list[str] = []
     for stmt in card.statements:
@@ -144,8 +145,15 @@ def _check_provenance_and_numbers(
                 known_nums.update(re.findall(r"\d+(?:\.\d+)?", f.value))
             if f.setting:
                 known_nums.update(re.findall(r"\d+(?:\.\d+)?", f.setting))
+            if f.claim:
+                known_nums.update(re.findall(r"\d+(?:\.\d+)?", f.claim))
+            if f.quote:
+                known_nums.update(re.findall(r"\d+(?:\.\d+)?", f.quote))
         for v in voices:
-            known_nums.update(re.findall(r"\d+(?:\.\d+)?", v.quote + " " + v.rationale))
+            known_nums.update(re.findall(r"\d+(?:\.\d+)?", v.quote + " " + v.rationale + " " + v.position))
+        for raw_text in (canonical_texts_by_a or {}).values():
+            if raw_text:
+                known_nums.update(re.findall(r"\d+(?:\.\d+)?", raw_text))
         for cc in card.required_counterclaims:
             known_nums.update({str(cc.majority_count), str(cc.supporter_count)})
         for stmt in card.statements:
@@ -181,7 +189,7 @@ def verify_card_grounding(
         errors.append("card has zero grounded citations")
 
     errors.extend(_check_coverage_honesty(card, coverage))
-    errors.extend(_check_provenance_and_numbers(card, facts, voices))
+    errors.extend(_check_provenance_and_numbers(card, facts, voices, canonical_texts_by_a))
 
     missing_cc: list[str] = []
     missing_headcount = False

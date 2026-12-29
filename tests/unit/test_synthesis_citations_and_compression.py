@@ -288,3 +288,62 @@ def test_empty_dispute_collision_and_summary_punctuation_polish() -> None:
         seg_meta_by_id=build_seg_meta_by_id(base_b), canonical_texts_by_a=base_b.canonical_texts_by_a,
     )
     assert llm_card is not None and llm_card.summary.endswith("。")
+
+
+def test_grounding_numbers_from_claim_and_canonical_plus_no_semicolon_period_and_bad_a_keep() -> None:
+    from inforadar.contracts.config import RuntimeConfig
+    base_b = _make_bundle()
+    full_text = base_b.canonical_texts_by_a[42] + " CVE-2026-4321 已在 iOS 18.7.13 修复。"
+    art = base_b.artifacts_by_a[42]
+    obs = base_b.observations[0].model_copy(update={
+        "facts": (
+            Fact(claim="第一条结论自带句号。", subject="M5", value="22", provenance=Provenance.FIRSTHAND, speaker_role=SpeakerRole.AUTHOR, quote="苹果 M5 实测单核提升 22%"),
+            Fact(claim="漏洞 CVE-2026-4321 已确认影响旧版本。", subject="M5", provenance=Provenance.FIRSTHAND, speaker_role=SpeakerRole.AUTHOR, quote=""),
+        ),
+    })
+    b = TopicBundle(
+        topic=base_b.topic, observations=(obs,), segments=base_b.segments,
+        artifacts_by_a={42: art}, canonical_texts_by_a={42: full_text},
+        communities=base_b.communities, disputes=(), required_counterclaims=(),
+    )
+    # Numbers present in fact.claim / canonical_texts_by_a pass grounding; hallucinated 9999 fails
+    ok_card = Card(
+        card_id="c-ok", tid=b.topic.tid, tier=CardTier.INTEGRATED, title="CVE修复",
+        summary="修复 CVE-2026-4321 并更新 iOS 18.7.13。",
+        statements=(Statement(sid="s1", text="CVE-2026-4321 已在 iOS 18.7.13 修复。", citations=(EvidenceCitation(sid="s1", tid=b.topic.tid, a=42, span="0:10", quote=full_text[:10]),)),),
+        char_count=30,
+    )
+    assert verify_card_grounding(ok_card, _cov(), b.artifacts_by_a, b.canonical_texts_by_a, obs.facts, obs.voices).passed
+    bad_card = ok_card.model_copy(update={"statements": (Statement(sid="s1", text="编造了 99999 美元损失。", citations=ok_card.statements[0].citations),)})
+    assert not verify_card_grounding(bad_card, _cov(), b.artifacts_by_a, b.canonical_texts_by_a, obs.facts, obs.voices).passed
+
+    # Zero `。；` in deterministic card and no false `昨日发布` prefix
+    det_same_day = _build_deterministic_card(b, CardTier.INTEGRATED, _cov(), is_cross_day=False)
+    assert "。；" not in det_same_day.summary and "昨日发布" not in det_same_day.summary
+    det_cross = _build_deterministic_card(b, CardTier.INTEGRATED, _cov(), is_cross_day=True)
+    assert det_cross.summary.startswith("跨日追踪 · 各社区最新进展：")
+
+    # Dropping one bogus artifact_a (had_bad_a=True) keeps grounded LLM card when valid citation remains
+    class _MixedCiteSynth:
+        def synthesize(self, *args: Any, **kwargs: Any) -> Card:
+            return Card(
+                card_id="c-llm-keep", tid=b.topic.tid, tier=CardTier.PANORAMA, title="LLM保留标题",
+                summary="保留高质量 LLM 摘要。",
+                statements=(
+                    Statement(
+                        sid="s1", text="单核提升 22%。",
+                        citations=(
+                            EvidenceCitation(sid="s1", tid=b.topic.tid, a=9999, span="0:5", quote="幻觉引用"),
+                            EvidenceCitation(sid="s1", tid=b.topic.tid, a=42, span="0:10", quote=full_text[:10]),
+                        ),
+                    ),
+                ),
+                char_count=13,
+            )
+
+        def compress(self, card: Card, target_chars: int) -> Card:
+            return card
+
+    out_card = _synthesize_and_gate_card(b, CardTier.INTEGRATED, _cov(), RuntimeConfig(env="shadow"), _MixedCiteSynth(), False, False)
+    assert out_card.card_id == "c-llm-keep" and out_card.title == "LLM保留标题"
+    assert [c.a for c in out_card.statements[0].citations] == [42]

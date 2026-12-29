@@ -81,6 +81,7 @@
   padding: 18px 20px; box-shadow: var(--shadow-card); margin-top: 14px;
 }
 .ask-list-item { font-size: 14px; line-height: 1.62; color: var(--ink); }
+.funnel-table .badge { white-space: nowrap; }
 
 /* Platform config responsive grid */
 .cfg-section { background: var(--bg); gap: 12px; }

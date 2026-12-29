@@ -109,12 +109,12 @@ def _build_deterministic_card(
         contrast = f"{cc.majority_count} 人 vs {cc.supporter_count} 人"
         quote = cc.citations[0].quote if cc.citations else cc.rationale
         statements.append(Statement(sid=f"s-{cc.id}", text=f"少数主张（{contrast}）：{cc.rationale}；原话：「{quote}」", represents_counterclaim_id=cc.id, citations=cc.citations))
-    prefix = "昨日发布 · 今日补齐各社区实测分歧：" if is_cross_day else ""
+    prefix = "跨日追踪 · 各社区最新进展：" if is_cross_day else ""
     cc0 = bundle.required_counterclaims[0] if bundle.required_counterclaims else None
     headcount = f"{cc0.majority_count} 人 vs {cc0.supporter_count} 人" if cc0 else ""
     parts = [prefix + bundle.topic.subject]
-    if facts_text:
-        parts.append("；".join(facts_text[:3]))
+    if (cleaned_facts := [t.strip().rstrip("。； ") for t in facts_text[:3] if t and t.strip().rstrip("。； ")]):
+        parts.append("；".join(cleaned_facts))
     if headcount and cc0 is not None:
         parts.append(f"少数反方（{headcount}）：{cc0.rationale}")
     cleaned_parts = [p.strip().rstrip("。； ") for p in parts if p and p.strip().rstrip("。； ")]
@@ -173,28 +173,27 @@ def _synthesize_and_gate_card(
         return _build_deterministic_card(bundle, tier, coverage, is_cross_day, is_local=bundle_local)
 
     card = _synth()
-    if needs_compression(len(card.summary), target_chars, config.compression_trigger_ratio):
+    eff_target = max(target_chars, config.card_target_chars.get(card.tier.value, target_chars))
+    if needs_compression(len(card.summary), eff_target, config.compression_trigger_ratio):
         if synthesizer is not None and not det_only:
             try:
-                comp = synthesizer.compress(card, target_chars)
-                if validate_single_pass_compression(card, comp, 1, target_chars)[0]:
-                    card = comp
+                comp = synthesizer.compress(card, eff_target)
+                card = comp if validate_single_pass_compression(card, comp, 1, eff_target)[0] else card
             except Exception:
-                card = compress_card_deterministic(card, target_chars, config.compression_trigger_ratio)
+                card = compress_card_deterministic(card, eff_target, config.compression_trigger_ratio)
         else:
-            card = compress_card_deterministic(card, target_chars, config.compression_trigger_ratio)
-
+            card = compress_card_deterministic(card, eff_target, config.compression_trigger_ratio)
+    det_fb = lambda: _sanitize_card_citations(_build_deterministic_card(bundle, tier, coverage, is_cross_day, is_local=bundle_local), valid_as)[0]  # noqa: E731
+    card, _ = _sanitize_card_citations(card, valid_as)
+    card = hydrate_card_citations(card, bundle, coverage, facts, voices, build_deterministic_fn=det_fb)
     gate = verify_card_grounding(card, coverage, bundle.artifacts_by_a, bundle.canonical_texts_by_a, facts, voices)
     if not gate.passed and synthesizer is not None and not det_only:
-        card = _synth()
+        card, _ = _sanitize_card_citations(_synth(), valid_as)
+        card = hydrate_card_citations(card, bundle, coverage, facts, voices, build_deterministic_fn=det_fb)
         gate = verify_card_grounding(card, coverage, bundle.artifacts_by_a, bundle.canonical_texts_by_a, facts, voices)
-    card, had_bad_a = _sanitize_card_citations(card, valid_as)
-    card = hydrate_card_citations(card, bundle, coverage, facts, voices, build_deterministic_fn=lambda: _sanitize_card_citations(_build_deterministic_card(bundle, tier, coverage, is_cross_day, is_local=bundle_local), valid_as)[0])
-    if (not gate.passed or had_bad_a) and not det_only:
-        card, _ = _sanitize_card_citations(_build_deterministic_card(bundle, tier, coverage, is_cross_day, is_local=bundle_local), valid_as)
-    if not gate.passed and bundle.required_counterclaims:
-        card = inject_missing_counterclaims(card)
-    return card
+    if not gate.passed and not det_only:
+        card = det_fb()
+    return inject_missing_counterclaims(card) if (not gate.passed and bundle.required_counterclaims) else card
 
 
 def _check_prior_overturns(bundle: TopicBundle, prior_issues: Sequence[Issue], coverage: CoverageSnapshot) -> Card | None:
@@ -302,10 +301,11 @@ def compose_issues_for_modes(
         used_topics.append(b.topic)
         seg_to_art = {s.segment_id: s.artifact_a for s in b.segments if s.artifact_a}
         needs_alert = alerts_on and CadenceMode.MODE_A.value in modes and topic_needs_alert(b.topic.tid, b.observations, alerted_today_tids, prior_alert_at_by_tid, min_created_ms=min_alert_ms, prior_alert_at_by_art=prior_alert_at_by_art, seg_to_art=seg_to_art)
-        is_cross_day = len(b.communities) >= 2 or any(any(c.tid == b.topic.tid for c in iss.cards) for iss in prior_issues)
+        appeared_earlier_day = any(not iss.id.startswith(day_label) and any(c.tid == b.topic.tid for c in iss.cards) for iss in prior_issues)
+        is_cross_day = len(b.communities) >= 2 or appeared_earlier_day
         if want_any_pm and (corr_card := _check_prior_overturns(b, prior_issues, coverage)) is not None:
             panorama_cards.append(corr_card)
-        prepared.append((b, select_card_tier(b.disputes, b.required_counterclaims, b.observations, is_cross_day, False), is_cross_day, needs_alert))
+        prepared.append((b, select_card_tier(b.disputes, b.required_counterclaims, b.observations, is_cross_day, False), appeared_earlier_day, needs_alert))
     alert_idx_set = set([i for i, (_b, _t, _cd, na) in enumerate(prepared) if na][:alert_cap])
     pm_idx_set = set(range(min(len(prepared), max(1, int(config.max_cards_per_issue))))) if want_any_pm else set()
     workers = max(1, int(config.cloud_gateway_concurrency))
