@@ -189,8 +189,10 @@ class RssCollector:
         new_seen = list(prev_seen)
         high_ms = last_seen_ms
         artifacts: list[ArtifactEnvelope] = []
-        entries = list(getattr(parsed, "entries", ()) or ())[: min(_MAX_ENTRIES_PER_FEED, per_feed_limit)]
+        entries = list(getattr(parsed, "entries", ()) or ())[:_MAX_ENTRIES_PER_FEED]
         for entry in entries:
+            if len(artifacts) >= per_feed_limit:
+                break
             if not isinstance(entry, Mapping):
                 continue
             title_raw = entry.get("title")

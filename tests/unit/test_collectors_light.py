@@ -486,3 +486,59 @@ def test_apple_mail_emlx_reader_and_custom_ca_strict_flag(tmp_path: Path, monkey
     ).collect(limit=20)
     assert len(res_with_junk.artifacts) == 2
 
+
+def test_dropzone_defer_archive_mail_fifo_and_rss_backlog(tmp_path: Path) -> None:
+    # 1. Dropzone defer_archive=True keeps files in pending/ until on_commit runs.
+    dz = tmp_path / "dropzone"
+    pending = dz / "pending"
+    pending.mkdir(parents=True)
+    drop_file = pending / "commit_test.json"
+    drop_file.write_text(json.dumps({"source": "qq_group", "channel_id": "g1", "message_id": "m1", "content": "hi"}), encoding="utf-8")
+    hb_file = pending / "qq_heartbeat.json"
+    hb_file.write_text(json.dumps({"source": "qq_group", "status": "ok"}), encoding="utf-8")
+
+    dz_res = DropzoneCollector(tmp_path, store=FakeSourceStore()).collect(defer_archive=True)
+    assert len(dz_res.artifacts) == 1
+    assert len(dz_res.on_commit) == 2
+    assert drop_file.exists() and hb_file.exists()
+    for cb in dz_res.on_commit:
+        cb()
+    assert not drop_file.exists() and (dz / "processed" / "commit_test.json").exists()
+    assert not hb_file.exists() and (dz / "processed" / "qq_heartbeat.json").exists()
+
+    # 2. Mail FIFO seen_ids preserves new 5-digit IDs alongside 550+ 4-digit IDs.
+    mail_root = tmp_path / "MailFifo"
+    inbox_dir = mail_root / "V10" / "acct" / "INBOX.mbox" / "Data" / "Messages"
+    inbox_dir.mkdir(parents=True)
+    m = email.message.EmailMessage()
+    m["Subject"] = "新邮件"
+    m["From"] = "a@example.com"
+    m["Date"] = "Tue, 29 Dec 2026 04:00:00 +0000"
+    m.set_content("正文")
+    raw = m.as_bytes()
+    (inbox_dir / "10000.emlx").write_bytes(f"{len(raw)}\n".encode("ascii") + raw)
+    mail_store = FakeSourceStore()
+    prior_ids = [f"apple_mail:V10:{i}" for i in range(2000, 2600)]
+    mail_store.set_collector_kv("cursor:email:apple_mail:inbox", json.dumps(prior_ids))
+    mail_res = MailCollector(
+        mail_store, env={"APPLE_MAIL_ENABLED": "1", "APPLE_MAIL_ROOT": str(mail_root)}
+    ).collect(limit=10)
+    saved_ids = json.loads(mail_res.cursor_updates["cursor:email:apple_mail:inbox"])
+    assert "apple_mail:V10:10000" in saved_ids
+    assert saved_ids[-1] == "apple_mail:V10:10000"
+    assert len(saved_ids) == 601
+
+    # 3. RSS scans past already-seen top entry to fetch unseen backlog when limit=1.
+    rss_store = FakeSourceStore()
+    rss_store.upsert_source_feed(
+        SourceFeedRecord(id="rss-bg", source="rss", feed_key="bg", name="bg", url="https://example.org/feed.xml")
+    )
+    rss_store.set_collector_kv("cursor:rss:rss:bg", json.dumps({"last_seen_ms": 0, "seen_ids": ["id-new"]}))
+    xml = """<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>T</title>
+      <item><guid>id-new</guid><title>已读</title><link>https://example.org/1</link></item>
+      <item><guid>id-old</guid><title>未读补抓</title><link>https://example.org/2</link></item>
+    </channel></rss>""".encode("utf-8")
+    rss_res = RssCollector(rss_store, transport=httpx.MockTransport(lambda r: httpx.Response(200, content=xml))).collect(limit=1)
+    assert len(rss_res.artifacts) == 1
+    assert rss_res.artifacts[0].native_id == "id-old"
+

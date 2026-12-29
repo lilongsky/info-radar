@@ -6,7 +6,7 @@ import hashlib
 import json
 import stat
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -192,7 +192,10 @@ class DropzoneCollector:
         except (TypeError, ValueError):
             return 0
 
-    def _handle_heartbeat(self, path: Path, processed: Path, failed: Path, cursor_updates: dict[str, str]) -> bool:
+    def _handle_heartbeat(
+        self, path: Path, processed: Path, failed: Path,
+        cursor_updates: dict[str, str], on_commit: list[Callable[[], None]], *, defer_archive: bool,
+    ) -> bool:
         try:
             with path.open("rb") as stream:
                 raw = stream.read(MAX_HEARTBEAT_BYTES + 1)
@@ -203,7 +206,10 @@ class DropzoneCollector:
                 raise ValueError("Heartbeat must be a JSON object")
             src = clean_text(payload.get("source") or "radar_sync")
             cursor_updates[f"heartbeat:dropzone:{src}"] = json.dumps(dict(payload), ensure_ascii=False)
-            path.rename(_archive_destination(processed, path))
+            if defer_archive:
+                on_commit.append(lambda p=path, d=processed: p.rename(_archive_destination(d, p)) if p.exists() else None)
+            else:
+                path.rename(_archive_destination(processed, path))
             return True
         except (ValueError, OSError, RecursionError):
             try:
@@ -213,15 +219,9 @@ class DropzoneCollector:
             return False
 
     def _process_file(
-        self,
-        path: Path,
-        *,
-        processed: Path,
-        failed: Path,
-        media_root: Path,
-        remaining: int,
-        known_ms: int,
-        cursor_updates: dict[str, str],
+        self, path: Path, *, processed: Path, failed: Path, media_root: Path,
+        remaining: int, known_ms: int, cursor_updates: dict[str, str],
+        on_commit: list[Callable[[], None]], defer_archive: bool,
     ) -> tuple[list[ArtifactEnvelope], int, int, int, list[str]]:
         """Process one drop file respecting remaining limit; returns (artifacts, processed_f, failed_f, skipped_bl, errs)."""
         with path.open("rb") as stream:
@@ -289,20 +289,24 @@ class DropzoneCollector:
             return items, 0, failed_f, skipped_bl, errs
         if not items and skipped_bl == 0 and start_idx == 0:
             raise ValueError("No valid records found")
-        path.rename(_archive_destination(processed, path))
+        if defer_archive:
+            on_commit.append(lambda p=path, d=processed: p.rename(_archive_destination(d, p)) if p.exists() else None)
+        else:
+            path.rename(_archive_destination(processed, path))
         return items, 1, failed_f, skipped_bl, errs
 
-    def collect(self, *, limit: int = 2000) -> CollectResult:
-        """Process dropzone files, emit ArtifactEnvelopes, and archive only completed files."""
+    def collect(self, *, limit: int = 2000, defer_archive: bool = False) -> CollectResult:
+        """Process dropzone files, emit ArtifactEnvelopes, and archive only completed/committed files."""
         pending, processed, failed, media_root = self._ensure_dirs()
         known_ms = now_ms()
         artifacts: list[ArtifactEnvelope] = []
         errors: list[str] = []
         cursor_updates: dict[str, str] = {}
+        on_commit: list[Callable[[], None]] = []
         processed_files = failed_files = heartbeats = skipped_bl = 0
         for path in _iter_candidate_files(self._root, pending):
             if path.name.endswith(HEARTBEAT_SUFFIX):
-                if self._handle_heartbeat(path, processed, failed, cursor_updates):
+                if self._handle_heartbeat(path, processed, failed, cursor_updates, on_commit, defer_archive=defer_archive):
                     heartbeats += 1
                     processed_files += 1
                 else:
@@ -316,6 +320,7 @@ class DropzoneCollector:
                 batch, pf, ff, sb, f_errs = self._process_file(
                     path, processed=processed, failed=failed, media_root=media_root,
                     remaining=remaining, known_ms=known_ms, cursor_updates=cursor_updates,
+                    on_commit=on_commit, defer_archive=defer_archive,
                 )
                 artifacts.extend(batch)
                 processed_files += pf
@@ -333,6 +338,6 @@ class DropzoneCollector:
                 errors.append(f"{path.name}: {type(exc).__name__}")
         return CollectResult(
             source=SOURCE, artifacts=tuple(artifacts[:limit]), fetched_count=len(artifacts),
-            errors=tuple(errors), cursor_updates=cursor_updates,
+            errors=tuple(errors), cursor_updates=cursor_updates, on_commit=on_commit,
             meta={"processed_files": processed_files, "failed_files": failed_files, "heartbeats": heartbeats, "skipped_blacklisted": skipped_bl},
         )

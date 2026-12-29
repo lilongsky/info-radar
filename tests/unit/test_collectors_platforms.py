@@ -37,6 +37,7 @@ from inforadar.adapters.sources.telegram_collector import (
     RawTelegramMessage,
     TelegramCollector,
     _compute_uid,
+    _message_url,
     cursor_key,
     group_tg_bursts,
 )
@@ -322,22 +323,35 @@ def test_telegram_burst_start_anchor_entities_and_uid_parity() -> None:
 
 
 def test_telegram_collector_reverse_deferred_cursor_and_error_isolation(tmp_path: Path) -> None:
+    # Message URL uses Telethon resolve_id (no leading zero on 9-digit PeerChannel, None for PeerChat)
+    ch_9digit = TelegramChannelRecord(account_id="a1", channel_id="-1000123456789", title="Nine", kind="channel", enabled=True)
+    ch_basic = TelegramChannelRecord(account_id="a1", channel_id="-1002", title="BasicChat", kind="group", enabled=True)
+    ch_pub = TelegramChannelRecord(account_id="a1", channel_id="-1000123456789", username="technews", title="Pub", kind="channel", enabled=True)
+    assert _message_url(ch_9digit, 42) == "https://t.me/c/123456789/42"
+    assert _message_url(ch_basic, 42) is None
+    assert _message_url(ch_pub, 42) == "https://t.me/technews/42"
+
     store = _MemStore()
     store.upsert_platform_account(PlatformAccountRecord(account_id="a1", platform="telegram", label="main", enabled=True))
     store.upsert_telegram_channel(TelegramChannelRecord(account_id="a1", channel_id="-1001", title="Grp1", kind="group", enabled=True))
     store.upsert_telegram_channel(TelegramChannelRecord(account_id="a1", channel_id="-1002", title="FailGrp", kind="group", enabled=True))
     store.upsert_telegram_channel(TelegramChannelRecord(account_id="a1", channel_id="-1003", title="Blocked", kind="group", enabled=True))
+    store.upsert_telegram_channel(TelegramChannelRecord(account_id="a1", channel_id="-1004", title="FreshGrp", kind="group", enabled=True))
     store.upsert_channel_rule(ChannelRuleRecord(source="tg_group", channel_id="-1003", rule_kind="blacklist"))
     store.set_collector_kv(cursor_key("a1", "-1001"), "10")
 
+    seen_reverse: dict[int, bool] = {}
     class _FakeCollectorClient:
         async def connect(self): pass
         async def disconnect(self): pass
         async def get_messages(self, peer, limit=100, min_id=0, reverse=False):
-            assert reverse is True  # #7 oldest-first!
             cid = getattr(peer, "channel_id", getattr(peer, "chat_id", peer))
+            seen_reverse[cid] = reverse
+            assert reverse == (min_id > 0)  # min_id==0 -> newest-first, min_id>0 -> oldest-first
             if cid == 1002 or peer == -1002:
                 raise RuntimeError("channel temporarily broken")
+            if cid == 1004 or peer == -1004:
+                return [SimpleNamespace(id=500, message="latest", date=datetime(2026, 12, 29, tzinfo=timezone.utc), sender_id=6, sender=SimpleNamespace(first_name="B"))]
             return [
                 SimpleNamespace(id=11, message="hello", date=datetime(2026, 1, 1, tzinfo=timezone.utc), sender_id=5, sender=SimpleNamespace(first_name="A")),
                 SimpleNamespace(id=12, message="world", date=datetime(2026, 1, 1, 0, 2, tzinfo=timezone.utc), sender_id=5, sender=SimpleNamespace(first_name="A")),
@@ -345,8 +359,9 @@ def test_telegram_collector_reverse_deferred_cursor_and_error_isolation(tmp_path
 
     col = TelegramCollector(store, data_dir=tmp_path, api_id="1", api_hash="h", client_factory=lambda *_: _FakeCollectorClient())
     res = col.collect(limit=50)
-    assert len(res.artifacts) == 1 and res.artifacts[0].native_id == "burst:-1001:11:12"
-    assert res.cursor_updates == {cursor_key("a1", "-1001"): "12"}
+    assert seen_reverse[1001] is True and seen_reverse[1004] is False
+    assert [a.native_id for a in res.artifacts] == ["burst:-1001:11:12", "500"]
+    assert res.cursor_updates == {cursor_key("a1", "-1001"): "12", cursor_key("a1", "-1004"): "500"}
     assert store.get_collector_kv(cursor_key("a1", "-1001")) == "10"  # NOT written prematurely (#8)!
     assert any("-1002" in e for e in res.errors)  # Per-channel error isolated (#7)!
 
@@ -390,7 +405,11 @@ def test_xhs_mcp_validation_screening_and_deferred_cursor(tmp_path: Path) -> Non
 
     store = _MemStore()
     col = XhsCollector(store, client=client)
-    col.save_config(XhsConfig(collect_home_feed=True, keywords=(), min_click_score=0.5))
+    col.save_config(XhsConfig(collect_home_feed=True, keywords=("mac mini", "ai"), min_click_score=0.5))
+    # Partial PUT must merge with existing config rather than wiping keywords
+    merged_cfg = col.save_config({"enabled": False})
+    assert merged_cfg.enabled is False and merged_cfg.keywords == ("mac mini", "ai")
+    col.save_config({"enabled": True, "keywords": []})
     res = col.collect()
     assert [a.native_id for a in res.artifacts] == ["n1"] and res.artifacts[0].scope == ArtifactScope.PUBLIC
     assert len(store.xhs_logs) == 2 and store.xhs_logs[0].clicked is True and store.xhs_logs[1].bucket == "reject"

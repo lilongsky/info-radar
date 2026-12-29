@@ -134,12 +134,12 @@ def _load_imap_cursor(raw: str | None, epoch: int) -> int:
     return 0
 
 
-def _load_seen_ids(raw: str | None) -> set[str]:
+def _load_seen_ids(raw: str | None) -> list[str]:
     try:
         loaded = json.loads(raw) if raw else None
-        return {str(x) for x in loaded} if isinstance(loaded, list) else set()
+        return list(dict.fromkeys(str(x) for x in loaded)) if isinstance(loaded, list) else []
     except ValueError:
-        return set()
+        return []
 
 
 def _parse_uidvalidity(resp_data: Any) -> int:
@@ -256,7 +256,8 @@ class MailCollector:
         except ValueError:
             lookback_hours = 48.0
         cutoff = time.time() - lookback_hours * 3600
-        seen_ids = _load_seen_ids(self._store.get_collector_kv(_APPLE_MAIL_CURSOR_KEY))
+        seen_list = _load_seen_ids(self._store.get_collector_kv(_APPLE_MAIL_CURSOR_KEY))
+        seen_set = set(seen_list)
         candidates: list[tuple[float, Path]] = []
         for dirpath, dirnames, filenames in os.walk(vdir):
             if _excluded_mbox(Path(dirpath).relative_to(vdir).parts, include_junk=include_junk):
@@ -276,11 +277,11 @@ class MailCollector:
             if len(artifacts) >= limit:
                 break
             native_id = f"apple_mail:{version}:{path.name.split('.', 1)[0]}"
-            if native_id in seen_ids:
+            if native_id in seen_set:
                 continue
             fetched += 1
             msg = _parse_emlx_bytes(path.read_bytes())
-            seen_ids.add(native_id)
+            seen_set.add(native_id); seen_list.append(native_id)
             folder_lbl = next((pt[:-5] for pt in reversed(path.relative_to(vdir).parts) if pt.lower().endswith(".mbox")), "INBOX")
             art, a_cnt = self._emit_and_extract(
                 channel="apple_mail/INBOX", folder=folder_lbl, native_id=native_id, account_id="apple_mail",
@@ -289,7 +290,7 @@ class MailCollector:
                 known_ms=known_ms, kind="apple_mail",
             )
             artifacts.append(art); actions_saved += a_cnt
-        return artifacts, fetched, actions_saved, ({_APPLE_MAIL_CURSOR_KEY: json.dumps(sorted(seen_ids)[-500:])} if artifacts else {})
+        return artifacts, fetched, actions_saved, ({_APPLE_MAIL_CURSOR_KEY: json.dumps(list(dict.fromkeys(seen_list))[-2000:])} if artifacts else {})
 
     def _collect_apple_mail(self, *, limit: int, known_ms: int) -> tuple[list[ArtifactEnvelope], int, int, dict[str, str]]:
         if self._osascript_runner is None:
@@ -297,7 +298,8 @@ class MailCollector:
         output = self._osascript_runner(_APPLE_MAIL_SCRIPT.replace("__LIMIT__", str(max(1, min(limit, 100)))), self._timeout)
         if not output.strip():
             return [], 0, 0, {}
-        seen_ids = _load_seen_ids(self._store.get_collector_kv(_APPLE_MAIL_CURSOR_KEY))
+        seen_list = _load_seen_ids(self._store.get_collector_kv(_APPLE_MAIL_CURSOR_KEY))
+        seen_set = set(seen_list)
         artifacts: list[ArtifactEnvelope] = []; actions_saved = fetched = 0
         for chunk in output.split("\n<<<MSG_END>>>\n"):
             parts = chunk.split("|||", 4)
@@ -305,16 +307,16 @@ class MailCollector:
                 continue
             _, subject, sender, date_str, body = (p.strip() for p in parts)
             fetched += 1; native_id = f"apple_mail:{msg_id}"
-            if native_id in seen_ids:
+            if native_id in seen_set:
                 continue
-            seen_ids.add(native_id)
+            seen_set.add(native_id); seen_list.append(native_id)
             art, a_cnt = self._emit_and_extract(
                 channel="apple_mail/INBOX", folder="INBOX", native_id=native_id, account_id="apple_mail",
                 subject=subject, sender=sender, body=body,
                 received_ms=_parse_email_date_ms(date_str, known_ms), known_ms=known_ms, kind="apple_mail",
             )
             artifacts.append(art); actions_saved += a_cnt
-        return artifacts, fetched, actions_saved, ({_APPLE_MAIL_CURSOR_KEY: json.dumps(sorted(seen_ids)[-500:])} if artifacts else {})
+        return artifacts, fetched, actions_saved, ({_APPLE_MAIL_CURSOR_KEY: json.dumps(list(dict.fromkeys(seen_list))[-2000:])} if artifacts else {})
 
     def collect(self, *, limit: int = 100) -> CollectResult:
         """Collect read-only IMAP accounts and Apple Mail (.emlx) with deferred cursors."""

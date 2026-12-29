@@ -61,15 +61,13 @@ _EMAIL_SOURCES = frozenset({"email", "mail", "apple_mail", "imap"})
 
 
 def _commit_cursor_updates(source_config_store: Any, raw: Any) -> None:
-    if source_config_store is None:
-        return
-    updates = getattr(raw, "cursor_updates", None)
-    if not isinstance(updates, Mapping) or not updates:
-        return
-    setter = getattr(source_config_store, "set_collector_kv", None)
-    if callable(setter):
-        for k, v in updates.items():
-            setter(str(k), str(v))
+    if source_config_store is not None and isinstance(updates := getattr(raw, "cursor_updates", None), Mapping) and updates:
+        if callable(setter := getattr(source_config_store, "set_collector_kv", None)):
+            for k, v in updates.items():
+                setter(str(k), str(v))
+    for cb in getattr(raw, "on_commit", None) or ():
+        if callable(cb):
+            cb()
 
 
 def _resolve_truthful_status(raw_status: Any, errs: Sequence[str], ingested: int) -> CoverageStatus:
@@ -116,7 +114,13 @@ def _run_one_collector(
                 "revision_count": 0, "duration_ms": max(0, clock.now_ms() - start_ms), "note": rep.coverage.note,
             }
     if callable(collect_fn):
-        raw = collect_fn(limit=limit)
+        kwargs: dict[str, Any] = {"limit": limit}
+        try:
+            if "defer_archive" in inspect.signature(collect_fn).parameters:
+                kwargs["defer_archive"] = True
+        except (TypeError, ValueError):
+            pass
+        raw = collect_fn(**kwargs)
         if inspect.isawaitable(raw):
             raw = asyncio.run(raw)
         if hasattr(raw, "artifacts") and not isinstance(raw, Mapping):
@@ -258,7 +262,7 @@ def _build_direct_envelope(
     url = str(item.get("url") or "").strip() or None
     if not text and not title and not url:
         raise ValueError("each ingest item requires at least one of title, text, content, note, or url")
-    scope = ArtifactScope.LOCAL if source.lower() in _EMAIL_SOURCES else _coerce_scope(item.get("scope"), default_scope)
+    scope = ArtifactScope.LOCAL if (source.lower() in _EMAIL_SOURCES or default_scope == ArtifactScope.LOCAL) else _coerce_scope(item.get("scope"), default_scope)
     raw_native = str(item.get("native_id") or "").strip() or hashlib.sha256(f"{source}|{channel}|{url or ''}|{title or ''}|{text}".encode("utf-8")).hexdigest()[:24]
     rev = int(item.get("rev", 1))
     if rev <= 0:
@@ -294,6 +298,9 @@ def ingest_direct_payload(
     now_ms = clock.now_ms()
     default_source = "shortcut" if is_shortcut else "manual_ingest"
     default_channel = "shortcut" if is_shortcut else "direct"
+    batch_source = str(payload.get("source") or default_source).strip()
+    batch_channel = str(payload.get("channel") or default_channel).strip()
+    batch_scope = ArtifactScope.LOCAL if batch_source.lower() in _EMAIL_SOURCES else _coerce_scope(payload.get("scope"), ArtifactScope.PRIVATE)
     raw_items = payload.get("items")
     if raw_items is not None:
         if not isinstance(raw_items, list) or not raw_items:
@@ -306,11 +313,11 @@ def ingest_direct_payload(
     if any(not isinstance(it, Mapping) for it in item_dicts):
         raise ValueError("every ingest item must be a JSON object")
     envelopes = [
-        _build_direct_envelope(it, now_ms=now_ms, default_source=default_source, default_channel=default_channel, default_scope=ArtifactScope.PRIVATE)
+        _build_direct_envelope(it, now_ms=now_ms, default_source=batch_source, default_channel=batch_channel, default_scope=batch_scope)
         for it in item_dicts
     ]
     stream = "shortcut_ingest" if is_shortcut else "direct_ingest"
-    rep = ingest_artifacts_direct(envelopes, radar_store, ops_store, clock, config, stream=stream, source_name=default_source)
+    rep = ingest_artifacts_direct(envelopes, radar_store, ops_store, clock, config, stream=stream, source_name=batch_source)
     return {"stream": rep.stream, "ingested_count": rep.ingested_count, "uids": [e.uid for e in envelopes]}
 
 

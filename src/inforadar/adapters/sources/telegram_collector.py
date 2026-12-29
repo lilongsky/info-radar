@@ -181,8 +181,14 @@ def _extract_sender(msg: Any) -> tuple[str, str]:
 def _message_url(channel: TelegramChannelRecord, msg_id: int) -> str | None:
     if channel.username:
         return f"https://t.me/{channel.username}/{msg_id}"
-    if channel.channel_id.startswith("-100") and channel.channel_id[4:].isdigit():
-        return f"https://t.me/c/{channel.channel_id[4:]}/{msg_id}"
+    if re.fullmatch(r"-?\d+", channel.channel_id):
+        try:
+            from telethon import utils
+            real_id, peer_cls = utils.resolve_id(int(channel.channel_id))
+            if peer_cls.__name__ == "PeerChannel":
+                return f"https://t.me/c/{real_id}/{msg_id}"
+        except Exception:
+            return None
     return None
 
 
@@ -287,7 +293,7 @@ class TelegramCollector:
                 raw_cursor = self._store.get_collector_kv(ck)
                 min_id = int(raw_cursor) if raw_cursor and raw_cursor.isdigit() else 0
                 try:
-                    raw_msgs = await client.get_messages(_resolve_peer_arg(ch.channel_id), limit=max(1, left), min_id=min_id, reverse=True)
+                    raw_msgs = await client.get_messages(_resolve_peer_arg(ch.channel_id), limit=max(1, left), min_id=min_id, reverse=(min_id > 0))
                 except Exception as exc:
                     if errors is not None:
                         errors.append(f"{acct}:{ch.channel_id}:{type(exc).__name__}")

@@ -239,11 +239,12 @@ class XhsCollector:
             return XhsConfig()
 
     def save_config(self, config: XhsConfig | Mapping[str, Any]) -> XhsConfig:
-        payload = dict(config) if isinstance(config, Mapping) else config.model_dump()
+        incoming = dict(config) if isinstance(config, Mapping) else config.model_dump()
+        merged = {**self.get_config().model_dump(), **incoming}
         for k in ("keywords", "blocked_topics"):
-            if isinstance(payload.get(k), list):
-                payload[k] = tuple(str(v).strip() for v in payload[k] if str(v).strip())
-        validated = XhsConfig.model_validate(payload)
+            if isinstance(merged.get(k), list):
+                merged[k] = tuple(str(v).strip() for v in merged[k] if str(v).strip())
+        validated = XhsConfig.model_validate(merged)
         self._store.set_collector_kv(CONFIG_KV_KEY, validated.model_dump_json(), updated_at=_now_iso())
         return validated
 

@@ -36,6 +36,8 @@
         <string>main</string>
         <key>INFORADAR_DATA_ROOT</key>
         <string>__DATA_ROOT__</string>
+        <key>INFORADAR_NATIVE_COLLECT</key>
+        <string>1</string>
         <key>MAGPIE_BASE_URL</key>
         <string>http://127.0.0.1:3425/v1</string>
         <key>MAGPIE_MODEL</key>

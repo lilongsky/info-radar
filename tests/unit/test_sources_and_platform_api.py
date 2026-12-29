@@ -451,3 +451,86 @@ def test_codex_audit_fixes_p0_to_p2(env_rt: Any, tmp_path: Path) -> None:
     env_rt.xhs_service = SimpleNamespace(get_status=lambda: {"ok": False})
     xs = _req(env_rt, "GET", "/api/xiaohongshu/status")[1]
     assert xs["ok"] is False and xs["logged_in"] is False
+
+
+def test_gemini_carbon_review_fixes(env_rt: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    # #1 (P0 Gate 5): batch items inherit top-level source/channel/scope and force LOCAL for email
+    st, batch = _req(env_rt, "POST", "/api/ingest", {
+        "source": "email", "channel": "bank",
+        "items": [{"text": "statement", "scope": "public"}, {"text": "receipt"}],
+    })
+    assert st == 201 and len(batch["uids"]) == 2
+    for uid in batch["uids"]:
+        art = env_rt.radar_store.get_artifact_by_uid(uid)
+        assert art is not None and art.source == "email" and art.channel == "bank" and art.scope == ArtifactScope.LOCAL
+    st_loc, batch_loc = _req(env_rt, "POST", "/api/ingest", {
+        "source": "manual", "scope": "local",
+        "items": [{"text": "private note", "scope": "public"}],
+    })
+    assert st_loc == 201 and env_rt.radar_store.get_artifact_by_uid(batch_loc["uids"][0]).scope == ArtifactScope.LOCAL
+
+    # #2 (P1): defer_archive=True passed & on_commit invoked ONLY after persistence succeeds
+    committed: list[str] = []
+    seen_defer: list[bool] = []
+
+    @dataclass
+    class _ArchiveRes:
+        source: str
+        artifacts: tuple[ArtifactEnvelope, ...] = ()
+        fetched_count: int = 1
+        errors: tuple[str, ...] = ()
+        cursor_updates: dict[str, str] = field(default_factory=dict)
+        on_commit: list[Any] = field(default_factory=list)
+
+    class _DropCollector:
+        def collect(self, *, limit: int = 200, defer_archive: bool = False) -> _ArchiveRes:
+            seen_defer.append(defer_archive)
+            return _ArchiveRes(source="dropzone", artifacts=(_make_art("dz1", source="dropzone"),), on_commit=[lambda: committed.append("archived")])
+
+    run_native_collectors({"dropzone": _DropCollector()}, radar_store=env_rt.radar_store, ops_store=env_rt.ops_store, clock=env_rt.clock, config=env_rt.config)
+    assert seen_defer == [True] and committed == ["archived"]
+
+    class _BrokenStore:
+        def ingest_batch_with_checkpoint(self, **kw: Any) -> Any:
+            raise RuntimeError("write failed")
+
+    committed.clear()
+    run_native_collectors({"dropzone": _DropCollector()}, radar_store=_BrokenStore(), ops_store=env_rt.ops_store, clock=env_rt.clock, config=env_rt.config)
+    assert committed == []
+
+    # #3 (P1): feed_key derived safely without query tokens & embedded creds rejected
+    assert _req(env_rt, "POST", "/api/sources/feeds", {"source": "rss", "url": "https://user:pass@feed.example/rss"})[0] == 400
+    st_f, feed_res = _req(env_rt, "POST", "/api/sources/feeds", {"source": "rss", "url": "https://feed.example/sub?token=SECRET_123"})
+    assert st_f == 201 and "SECRET_123" not in feed_res["feed"]["feed_key"] and "SECRET_123" not in feed_res["feed"]["id"]
+    assert feed_res["feed"]["feed_key"].startswith("rss:feed.example:")
+
+    # #4 (P2): start_manual_sync honors INFORADAR_NATIVE_COLLECT=1 without V1 DB
+    from inforadar.entrypoints.jobs_ops import get_sync_state, reset_sync_state, start_manual_sync
+    import time
+    reset_sync_state()
+    monkeypatch.setenv("INFORADAR_NATIVE_COLLECT", "1")
+    monkeypatch.setenv("INFORADAR_V1_DB", "/nonexistent/v1.db")
+    monkeypatch.setattr("inforadar.entrypoints.jobs.run_cycle", lambda *_a, **_kw: {"published_issues": []})
+    bridge_hits: list[str] = []
+    env_rt.bridge_v1_fn = lambda *_a: bridge_hits.append("hit")
+    env_rt.wal_checkpoint_fn = None
+    env_rt.native_collectors = {"rss": env_rt.native_collectors["rss"]}
+    st_s, _ = start_manual_sync(env_rt, respect_schedule=True, force_publish=False)
+    assert st_s == 202
+    for _ in range(100):
+        cur = get_sync_state()
+        if not cur["running"]:
+            break
+        time.sleep(0.02)
+    cur = get_sync_state()
+    reset_sync_state()
+    assert cur["running"] is False and cur["last_error"] is None
+    assert "native_collect" in cur["last_result"] and bridge_hits == []
+
+    # #5 (P2): PUT /api/xiaohongshu/config maps ValidationError/ValueError -> 400 and uses xiaohongshu:config fallback
+    env_rt.xhs_service = SimpleNamespace(save_config=lambda _p: (_ for _ in ()).throw(ValueError("bad keywords")))
+    assert _req(env_rt, "PUT", "/api/xiaohongshu/config", {"keywords": "oops"})[0] == 400
+    env_rt.xhs_service = SimpleNamespace()
+    env_rt.native_collectors = {}
+    assert _req(env_rt, "PUT", "/api/xiaohongshu/config", {"enabled": False})[0] == 200
+    assert env_rt.source_config_store.get_collector_kv("xiaohongshu:config") is not None

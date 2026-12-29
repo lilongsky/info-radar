@@ -99,13 +99,14 @@ def _find_radar_cli() -> str | None:
     return str(sibling) if sibling.is_file() and os.access(sibling, os.X_OK) else None
 
 
-def _run_sync_worker(rt: Any, flock_fd: int, v1_db: str, respect_schedule: bool, force_publish: bool) -> None:
+def _run_sync_worker(rt: Any, flock_fd: int, v1_db: str, respect_schedule: bool, force_publish: bool, native_mode: bool = False) -> None:
     try:
         local_day = local_day_str(rt.clock.now_ms(), int(getattr(rt.config, "tz_offset_hours", 0)))
         bridge_mod = getattr(rt.bridge_v1_fn, "__module__", "")
         radar_bin = _find_radar_cli() if bridge_mod.startswith("inforadar.bootstrap") else None
         if radar_bin and (Path(rt.data_root) / "radar.sqlite").is_file():
-            cmd = [radar_bin, "sync-and-cycle", "--env", str(rt.env), "--data-root", str(rt.data_root), "--v1-db", v1_db, "--since-days", "2", "--limit", "5000"]
+            cmd = [radar_bin, "sync-and-cycle", "--env", str(rt.env), "--data-root", str(rt.data_root)]
+            cmd.extend(["--native"] if native_mode else ["--v1-db", v1_db, "--since-days", "2", "--limit", "5000"])
             if force_publish:
                 cmd.extend(["--day", local_day])
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, check=False)
@@ -116,7 +117,11 @@ def _run_sync_worker(rt: Any, flock_fd: int, v1_db: str, respect_schedule: bool,
             from inforadar.entrypoints.jobs import run_cycle
             write_lock = getattr(rt, "write_lock", None) or threading.RLock()
             with write_lock:
-                res = {"bridge": rt.bridge_v1_fn(v1_db, 2, 5000)}
+                if native_mode:
+                    from inforadar.usecases.collect_native import run_native_collectors
+                    res = {"native_collect": run_native_collectors(getattr(rt, "native_collectors", None) or {}, radar_store=rt.radar_store, ops_store=rt.ops_store, clock=rt.clock, config=rt.config, source_config_store=getattr(rt, "source_config_store", None))}
+                else:
+                    res = {"bridge": rt.bridge_v1_fn(v1_db, 2, 5000)}
                 res["cycle"] = run_cycle(rt, day_label=(local_day if force_publish else None), respect_schedule=respect_schedule)
                 if rt.wal_checkpoint_fn is not None:
                     res["wal_checkpoint"] = list(rt.wal_checkpoint_fn())
@@ -134,8 +139,9 @@ def _run_sync_worker(rt: Any, flock_fd: int, v1_db: str, respect_schedule: bool,
 
 def start_manual_sync(rt: Any, *, respect_schedule: bool, force_publish: bool) -> tuple[int, dict[str, Any]]:
     """Start single-flight, flock-guarded manual sync; isolate production sync via subprocess."""
-    v1_db = os.environ.get("INFORADAR_V1_DB") or str(Path.home() / "info-radar" / "data" / "radar.db")
-    if not Path(v1_db).is_file():
+    native_mode = os.environ.get("INFORADAR_NATIVE_COLLECT", "").strip() == "1"
+    v1_db = "" if native_mode else (os.environ.get("INFORADAR_V1_DB") or str(Path.home() / "info-radar" / "data" / "radar.db"))
+    if not native_mode and not Path(v1_db).is_file():
         return 400, {"error": "v1_db_not_found"}
     with _SYNC_LOCK:
         if _SYNC_STATE["running"]:
@@ -145,7 +151,7 @@ def start_manual_sync(rt: Any, *, respect_schedule: bool, force_publish: bool) -
             return 200, {"already_running": True, "reason": "scheduled_sync_in_progress", **_SYNC_STATE}
         _SYNC_STATE.update({"running": True, "last_started_ms": rt.clock.now_ms(), "last_error": None})
         snapshot = {"started": True, **_SYNC_STATE}
-    threading.Thread(target=_run_sync_worker, args=(rt, flock_fd, v1_db, respect_schedule, force_publish), daemon=True, name="radar-manual-sync").start()
+    threading.Thread(target=_run_sync_worker, args=(rt, flock_fd, v1_db, respect_schedule, force_publish, native_mode), daemon=True, name="radar-manual-sync").start()
     return 202, snapshot
 
 

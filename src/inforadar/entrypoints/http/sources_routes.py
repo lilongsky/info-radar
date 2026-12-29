@@ -9,7 +9,7 @@ import os
 import time
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from pydantic import ValidationError
 
@@ -85,12 +85,27 @@ def _parse_limit(raw: str | None, default: int, max_val: int) -> int:
         return default
 
 
+def _derive_safe_feed_key(source: str, name: str, url: str) -> str:
+    if name:
+        return name
+    if url:
+        host = (urlsplit(url).hostname or "feed").lower()
+        return f"{source}:{host}:{hashlib.sha256(url.encode('utf-8')).hexdigest()[:8]}"
+    return ""
+
+
 def _build_feed_record(payload: dict[str, Any], existing: SourceFeedRecord | None = None) -> SourceFeedRecord:
     source = str(payload.get("source") if "source" in payload else (existing.source if existing else "")).strip()
     if not source:
         raise ValueError("source is required")
+    name = str(payload.get("name") if "name" in payload else (existing.name if existing else "")).strip()
+    url = str(payload.get("url") if "url" in payload else (existing.url if existing else "")).strip()
+    if url:
+        parsed_url = urlsplit(url)
+        if parsed_url.username is not None or parsed_url.password is not None or "@" in parsed_url.netloc:
+            raise ValueError("url must not contain embedded credentials")
     feed_key = str(
-        payload.get("feed_key") if "feed_key" in payload else (existing.feed_key if existing else payload.get("url") or payload.get("name") or "")
+        payload.get("feed_key") if "feed_key" in payload else (existing.feed_key if existing else _derive_safe_feed_key(source, name, url))
     ).strip()
     if not feed_key:
         raise ValueError("feed_key (or url/name) is required")
@@ -110,19 +125,7 @@ def _build_feed_record(payload: dict[str, Any], existing: SourceFeedRecord | Non
         penv = cfg_raw["password_env"]
         if not isinstance(penv, str) or not penv.strip().startswith(_SAFE_PASSWORD_ENV_PREFIXES):
             raise ValueError("config_json.password_env must start with EMAIL_, MAIL_, IMAP_, or INFORADAR_MAIL_")
-    name = str(payload.get("name") if "name" in payload else (existing.name if existing else "")).strip()
-    url = str(payload.get("url") if "url" in payload else (existing.url if existing else "")).strip()
-    return SourceFeedRecord(
-        id=raw_id,
-        source=source,
-        feed_key=feed_key,
-        name=name,
-        url=url,
-        enabled=enabled_raw,
-        tier=tier,  # type: ignore[arg-type]
-        config_json=dict(cfg_raw),
-        updated_at=_iso_now(),
-    )
+    return SourceFeedRecord(id=raw_id, source=source, feed_key=feed_key, name=name, url=url, enabled=enabled_raw, tier=tier, config_json=dict(cfg_raw), updated_at=_iso_now())  # type: ignore[arg-type]
 
 
 def _handle_feeds(method: str, path: str, qs: dict[str, list[str]], body_bytes: bytes, rt: Any) -> tuple[int, dict[str, Any]]:

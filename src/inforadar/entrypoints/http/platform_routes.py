@@ -311,7 +311,7 @@ def _handle_xiaohongshu(method: str, path: str, qs: dict[str, list[str]], body_b
         try:
             return 200, {"config": _normalize_payload(_call_service(svc, ("get_config",)))}
         except RuntimeError:
-            raw = store.get_collector_kv("xhs:config") if store is not None else None
+            raw = store.get_collector_kv("xiaohongshu:config") if store is not None else None
             return 200, {"config": json.loads(raw) if raw else {}}
     if path == "/api/xiaohongshu/config" and method == "PUT":
         payload, err = _parse_json_object(body_bytes)
@@ -319,10 +319,12 @@ def _handle_xiaohongshu(method: str, path: str, qs: dict[str, list[str]], body_b
             return 400, {"error": err or "invalid JSON"}
         try:
             return 200, {"config": _normalize_payload(_call_service(svc, ("update_config", "save_config", "set_config"), payload))}
+        except (ValueError, ValidationError) as exc:
+            return 400, {"error": str(exc)[:200]}
         except RuntimeError:
             if store is None:
                 return 503, {"error": "source_config_store not available"}
-            store.set_collector_kv("xhs:config", json.dumps(payload, ensure_ascii=False), updated_at=_iso_now())
+            store.set_collector_kv("xiaohongshu:config", json.dumps(payload, ensure_ascii=False), updated_at=_iso_now())
             return 200, {"config": payload}
     if method == "GET" and path == "/api/xiaohongshu/screen-logs":
         if store is None:

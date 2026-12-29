@@ -9,7 +9,7 @@ import os
 import re
 import ssl
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -39,6 +39,7 @@ class CollectResult:
     errors: tuple[str, ...] = ()
     meta: dict[str, Any] = field(default_factory=dict)
     cursor_updates: dict[str, str] = field(default_factory=dict)
+    on_commit: list[Callable[[], None]] = field(default_factory=list)
 
 
 class NativeCollectorProtocol(Protocol):
