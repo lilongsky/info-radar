@@ -1,8 +1,8 @@
 import { sourcesApi } from '../api/sources_client.js';
 import { badge, clearNode, el, formatMs, sourceLabel } from '../ui/components.js';
 
-const FEED_SOURCE_OPTS = [['rss', 'RSS / RSSHub'], ['wechat_mp', '公众号 (we-mp-rss)'], ['xiaoheihe', '小黑盒'], ['email', '邮件账户 / 订阅'], ['custom', '自定义']];
-const COLLECT_SOURCES = [['', '全部来源'], ['rss', 'RSS / 公众号'], ['xiaoheihe', '小黑盒'], ['mail', '邮件'], ['dropzone', 'QQ / 微信同步'], ['bilibili', 'B 站'], ['telegram', 'Telegram'], ['xiaohongshu', '小红书']];
+const FEED_SOURCE_OPTS = [['rss', 'RSS / RSSHub'], ['wechat_mp', '公众号 (we-mp-rss)'], ['coolapk', '酷安 (Coolapk)'], ['xiaoheihe', '小黑盒'], ['email', '邮件账户 / 订阅'], ['custom', '自定义']];
+const COLLECT_SOURCES = [['', '全部来源'], ['rss', 'RSS / 公众号 / 酷安'], ['xiaoheihe', '小黑盒'], ['mail', '邮件'], ['dropzone', 'QQ / 微信同步'], ['bilibili', 'B 站'], ['telegram', 'Telegram'], ['xiaohongshu', '小红书']];
 const TIER_OPTS = [['high', '高优'], ['normal', '常规'], ['muted', '静音']];
 const fmtSrc = (s) => (s === 'mail' || s === 'email' ? '邮件' : sourceLabel(s || '未知来源'));
 
@@ -50,6 +50,8 @@ function buildOpsGroup(root, cleanupFns) {
 
   const stEl = el('span', { className: 'settings-status' });
   const mpBadge = el('span', { className: 'src-pill', textContent: 'we-mp-rss 检查中…' });
+  const mpAdminWrap = el('span', { style: 'display:inline-flex;align-items:center;gap:6px;' });
+  const mpRefreshBtn = el('button', { type: 'button', className: 'src-mini-btn', textContent: '刷新状态' });
   const collectSel = el('select', { className: 'settings-select', 'aria-label': '选择采集源' }, COLLECT_SOURCES.map(([v, t]) => el('option', { value: v, textContent: t })));
   const runBtn = el('button', { type: 'button', className: 'btn-primary', textContent: '立即采集' });
   const dryRunBtn = el('button', { type: 'button', className: 'btn-ghost', textContent: 'V1 导入预检' });
@@ -58,12 +60,22 @@ function buildOpsGroup(root, cleanupFns) {
   const statusList = el('div', { className: 'src-list' }, [el('div', { className: 'src-empty', textContent: '正在读取采集状态…' })]);
 
   async function loadMpHealth() {
+    clearNode(mpAdminWrap);
     try {
       const h = await sourcesApi.getWechatMpHealth();
       const ok = Boolean(h.ok || h.healthy || h.reachable);
-      mpBadge.textContent = ok ? 'we-mp-rss 在线' : 'we-mp-rss 离线'; mpBadge.className = `src-pill ${ok ? 'is-ok' : 'is-warn'}`;
+      const ver = h.version ? ` v${String(h.version).replace(/^v/i, '')}` : '';
+      mpBadge.textContent = (ok ? 'we-mp-rss 在线' : 'we-mp-rss 离线') + ver; mpBadge.className = `src-pill ${ok ? 'is-ok' : 'is-warn'}`;
+      const rawUrl = String(h.admin_url || '').trim();
+      try {
+        const u = rawUrl ? new URL(rawUrl) : null;
+        if (u && (u.protocol === 'http:' || u.protocol === 'https:')) {
+          mpAdminWrap.appendChild(el('a', { href: u.href, target: '_blank', rel: 'noopener noreferrer', className: 'btn-ghost', style: 'min-height:28px;padding:3px 10px;font-size:12px;text-decoration:none;', textContent: '打开公众号后台 ↗' }));
+        }
+      } catch { /* ignore invalid admin_url */ }
     } catch { mpBadge.textContent = 'we-mp-rss 状态不可用'; mpBadge.className = 'src-pill is-err'; }
   }
+  mpRefreshBtn.addEventListener('click', loadMpHealth);
   function extractItems(st) {
     const lr = st.last_result;
     if (lr && typeof lr === 'object' && lr.sources && typeof lr.sources === 'object') {
@@ -134,7 +146,7 @@ function buildOpsGroup(root, cleanupFns) {
   return {
     node: el('section', { className: 'settings-group' }, [
       el('h3', { className: 'settings-group-title', textContent: '原生采集控制台与 V1 配置导入' }),
-      el('div', { className: 'settings-card' }, [el('div', { className: 'src-health-bar' }, [mpBadge, collectSel, runBtn, dryRunBtn, applyImportBtn]), importBox, statusList, el('div', { className: 'settings-actions' }, [stEl])]),
+      el('div', { className: 'settings-card' }, [el('div', { className: 'src-health-bar' }, [mpBadge, mpRefreshBtn, mpAdminWrap, collectSel, runBtn, dryRunBtn, applyImportBtn]), importBox, statusList, el('div', { className: 'settings-actions' }, [stEl])]),
     ]),
     load: () => Promise.all([loadMpHealth(), pollCollect()]),
   };
@@ -148,7 +160,7 @@ function buildFeedsGroup() {
   const addTier = el('select', { className: 'settings-select', 'aria-label': '优先级' }, TIER_OPTS.map(([v, t]) => el('option', { value: v, textContent: t })));
   addTier.value = 'normal';
   const addName = el('input', { type: 'text', className: 'settings-input', placeholder: '显示名称（必填）', required: true });
-  const addUrl = el('input', { type: 'text', className: 'settings-input', placeholder: '订阅地址（仅保存域名摘要作键名）' });
+  const addUrl = el('input', { type: 'text', className: 'settings-input', placeholder: '订阅地址（URL）' });
   const mailKind = el('select', { className: 'settings-select', 'aria-label': '邮件采集方式' }, [el('option', { value: 'imap', textContent: 'IMAP 只读' }), el('option', { value: 'apple_mail', textContent: 'Apple Mail 只读' })]);
   const mailHost = el('input', { type: 'text', className: 'settings-input', placeholder: 'IMAP 主机（如 imap.example.com）' });
   const mailPort = el('input', { type: 'number', className: 'settings-input', value: '993', min: '1', max: '65535', placeholder: '端口 993' });

@@ -19,21 +19,21 @@ from inforadar.domain.delta import build_correction_card, compute_cross_day_delt
 from inforadar.domain.effort import choose_synthesize_effort
 from inforadar.domain.grounding import inject_missing_counterclaims, verify_card_grounding
 from inforadar.domain.selection import parse_v1_constitution_to_intents
-from inforadar.domain.synthesis import (
-    compress_card_deterministic, needs_compression, select_card_tier, validate_single_pass_compression,
-)
+from inforadar.domain.synthesis import compress_card_deterministic, needs_compression, select_card_tier, validate_single_pass_compression
 from inforadar.ports.clock import ClockPort
 from inforadar.ports.reader import CardSynthesizerPort
 from inforadar.ports.store import DerivedStorePort, RadarStorePort
+from inforadar.usecases.compose_citations import build_seg_meta_by_id, hydrate_card_citations
 from inforadar.usecases.compose_overview import build_issue_digest_text, resolve_pm_digest_slot
-from inforadar.usecases.compose_sweep import (
-    TopicBundle,
-    select_and_sweep_topics,
-    sweep_topic_full_voices,  # noqa: F401
-)
+from inforadar.usecases.compose_sweep import TopicBundle, select_and_sweep_topics, sweep_topic_full_voices  # noqa: F401
 from inforadar.usecases.publish import build_one_line_receipt_issue
 
-_CRITICAL_SEVERITIES = frozenset({"high", "critical"})
+_CRITICAL_SEVERITIES, _TERMINAL_PUNCT = frozenset({"high", "critical"}), "。！？；…）)」\"'"
+
+
+def _ensure_terminal_punct(text: str) -> str:
+    s = text.strip()
+    return s if (not s or s[-1] in _TERMINAL_PUNCT) else f"{s}。"
 
 
 def is_critical_alert_obs(obs: Observation) -> bool:
@@ -101,14 +101,9 @@ def _build_deterministic_card(
         seg = seg_by_id.get(obs.segment_id)
         art_a = seg.artifact_a if seg and seg.artifact_a else 0
         for idx, fact in enumerate(obs.facts):
-            cit = EvidenceCitation(
-                sid=f"s-{obs.obs_id}-f{idx}", tid=tid, a=art_a,
-                span=fact.span or (f"{seg.span_start}:{seg.span_end}" if seg else "0:1"),
-                quote=fact.quote or fact.claim, speaker_role=fact.speaker_role.value,
-                source=seg.source if seg else "", channel=seg.channel if seg else "",
-                provenance=fact.provenance.value,
-            ) if art_a > 0 else None
-            statements.append(Statement(sid=f"s-{obs.obs_id}-f{idx}", text=f"{fact.claim}" + (f"（条件：{fact.setting}）" if fact.setting else ""), citations=(cit,) if cit is not None else ()))
+            if len(statements) < 8:
+                cit = EvidenceCitation(sid=f"s-{obs.obs_id}-f{idx}", tid=tid, a=art_a, span=fact.span or (f"{seg.span_start}:{seg.span_end}" if seg else "0:1"), quote=fact.quote or fact.claim, speaker_role=fact.speaker_role.value, source=seg.source if seg else "", channel=seg.channel if seg else "", provenance=fact.provenance.value) if art_a > 0 else None
+                statements.append(Statement(sid=f"s-{obs.obs_id}-f{idx}", text=f"{fact.claim}" + (f"（条件：{fact.setting}）" if fact.setting else ""), citations=(cit,) if cit is not None else ()))
             facts_text.append(fact.claim)
     for cc in bundle.required_counterclaims:
         contrast = f"{cc.majority_count} 人 vs {cc.supporter_count} 人"
@@ -122,8 +117,10 @@ def _build_deterministic_card(
         parts.append("；".join(facts_text[:3]))
     if headcount and cc0 is not None:
         parts.append(f"少数反方（{headcount}）：{cc0.rationale}")
-    summary = "。".join(p for p in parts if p)
-    unknowns = tuple(dict.fromkeys([*(u for o in bundle.observations for u in o.unknowns), *(["local_scope_cloud_blocked"] if is_local else [])]))
+    cleaned_parts = [p.strip().rstrip("。； ") for p in parts if p and p.strip().rstrip("。； ")]
+    summary = _ensure_terminal_punct("。".join(cleaned_parts))
+    dedup_unk = [u for u in dict.fromkeys(u for o in bundle.observations for u in o.unknowns) if u != "local_scope_cloud_blocked"][:5]
+    unknowns = tuple([*dedup_unk, *(["local_scope_cloud_blocked"] if is_local else [])])
     card_id = f"card-local-{tid}-{tier.value}" if is_local else f"card-{tid}-{tier.value}"
     return Card(
         card_id=card_id, tid=tid, tier=tier, title=bundle.topic.subject,
@@ -152,12 +149,10 @@ def _synthesize_and_gate_card(
     facts: list[Fact] = [f for o in bundle.observations for f in o.facts]
     voices: list[Voice] = [v for o in bundle.observations for v in o.voices]
     valid_as = set(bundle.artifacts_by_a.keys())
-    bundle_local = (
-        bundle.topic.tid.startswith("top-local-")
-        or any(s.scope == ArtifactScope.LOCAL for s in bundle.segments)
-        or any(o.reader_model.startswith("local-") or "local_scope_cloud_blocked" in o.unknowns for o in bundle.observations)
-    )
+    bundle_local = bundle.topic.tid.startswith("top-local-") or any(s.scope == ArtifactScope.LOCAL for s in bundle.segments) or any(o.reader_model.startswith("local-") or "local_scope_cloud_blocked" in o.unknowns for o in bundle.observations)
     det_only = deterministic_only or bundle_local
+
+    seg_meta_by_id = build_seg_meta_by_id(bundle)
 
     def _synth() -> Card:
         if synthesizer is not None and not det_only:
@@ -166,6 +161,10 @@ def _synthesize_and_gate_card(
                 kwargs: dict[str, object] = {}
                 if "valid_artifact_as" in params:
                     kwargs["valid_artifact_as"] = valid_as
+                if "seg_meta_by_id" in params:
+                    kwargs["seg_meta_by_id"] = seg_meta_by_id
+                if "canonical_texts_by_a" in params:
+                    kwargs["canonical_texts_by_a"] = bundle.canonical_texts_by_a
                 if "effort" in params and bool(getattr(config, "dynamic_effort_enabled", True)):
                     kwargs["effort"] = choose_synthesize_effort(tier.value, len(bundle.disputes), bool(bundle.required_counterclaims), len(bundle.communities))
                 return synthesizer.synthesize(bundle.topic, bundle.observations, bundle.disputes, bundle.required_counterclaims, coverage, tier, target_chars, **kwargs)
@@ -190,6 +189,7 @@ def _synthesize_and_gate_card(
         card = _synth()
         gate = verify_card_grounding(card, coverage, bundle.artifacts_by_a, bundle.canonical_texts_by_a, facts, voices)
     card, had_bad_a = _sanitize_card_citations(card, valid_as)
+    card = hydrate_card_citations(card, bundle, coverage, facts, voices, build_deterministic_fn=lambda: _sanitize_card_citations(_build_deterministic_card(bundle, tier, coverage, is_cross_day, is_local=bundle_local), valid_as)[0])
     if (not gate.passed or had_bad_a) and not det_only:
         card, _ = _sanitize_card_citations(_build_deterministic_card(bundle, tier, coverage, is_cross_day, is_local=bundle_local), valid_as)
     if not gate.passed and bundle.required_counterclaims:

@@ -20,6 +20,7 @@ from inforadar.contracts.coverage import CoverageStatus, SourceCoverage
 from inforadar.contracts.sources import V1SourceImportReport
 from inforadar.ports.clock import ClockPort
 from inforadar.ports.store import OpsStorePort, RadarStorePort
+from inforadar.usecases.collect_health import record_artifact_source_health
 from inforadar.usecases.ingest import ingest_artifacts_direct, ingest_from_source
 
 _COLLECT_LOCK = threading.Lock()
@@ -35,8 +36,7 @@ _COLLECT_STATE: dict[str, Any] = dict(_COLLECT_EMPTY)
 def reset_collect_state() -> None:
     """Reset module-level native collect state (intended for unit tests)."""
     with _COLLECT_LOCK:
-        _COLLECT_STATE.clear()
-        _COLLECT_STATE.update(_COLLECT_EMPTY)
+        _COLLECT_STATE.clear(); _COLLECT_STATE.update(_COLLECT_EMPTY)
 
 
 def get_collect_state(available_sources: Sequence[str] = ()) -> dict[str, Any]:
@@ -64,13 +64,10 @@ _EMAIL_SOURCES = frozenset({"email", "mail", "apple_mail", "imap"})
 
 
 def _commit_cursor_updates(source_config_store: Any, raw: Any) -> None:
-    if source_config_store is not None and isinstance(updates := getattr(raw, "cursor_updates", None), Mapping) and updates:
-        if callable(setter := getattr(source_config_store, "set_collector_kv", None)):
-            for k, v in updates.items():
-                setter(str(k), str(v))
+    if source_config_store is not None and isinstance(updates := getattr(raw, "cursor_updates", None), Mapping) and updates and callable(setter := getattr(source_config_store, "set_collector_kv", None)):
+        for k, v in updates.items(): setter(str(k), str(v))
     for cb in getattr(raw, "on_commit", None) or ():
-        if callable(cb):
-            cb()
+        if callable(cb): cb()
 
 
 def _resolve_truthful_status(raw_status: Any, errs: Sequence[str], ingested: int) -> CoverageStatus:
@@ -79,7 +76,7 @@ def _resolve_truthful_status(raw_status: Any, errs: Sequence[str], ingested: int
     s = str(raw_status or "").strip().lower()
     if s in {"error", "unavailable"}:
         return CoverageStatus.UNAVAILABLE
-    return CoverageStatus.DEGRADED if s == "degraded" else (CoverageStatus.PARTIAL if s == "partial" else (CoverageStatus.COMPLETE if ingested > 0 else CoverageStatus.PARTIAL))
+    return CoverageStatus.DEGRADED if s == "degraded" else (CoverageStatus.PARTIAL if s == "partial" else CoverageStatus.COMPLETE)
 
 
 def _is_legacy_source(collector: Any) -> bool:
@@ -122,9 +119,11 @@ def _ingest_native_raw(
     ops_store: OpsStorePort, clock: ClockPort, config: RuntimeConfig, source_config_store: Any,
 ) -> dict[str, Any]:
     """Commit fetched artifacts, cursors, on_commit hooks, and health on the calling thread."""
-    stream = f"native:{name}"
+    stream, now_ms = f"native:{name}", clock.now_ms()
     if kind == "collect_all":
-        rep = ingest_artifacts_direct(tuple(raw or ()), radar_store, ops_store, clock, config, stream=stream, source_name=name)
+        items = tuple(raw or ())
+        rep = ingest_artifacts_direct(items, radar_store, ops_store, clock, config, stream=stream, source_name=name)
+        record_artifact_source_health(name, items, rep.coverage.status, rep.coverage.note, ops_store, now_ms, source_config_store=source_config_store)
         return {"source": name, "status": rep.coverage.status.value, "ingested_count": rep.ingested_count, "revision_count": 0, "duration_ms": duration_ms, "note": rep.coverage.note}
     if hasattr(raw, "artifacts") and not isinstance(raw, Mapping):
         items = tuple(getattr(raw, "artifacts") or ())
@@ -132,12 +131,14 @@ def _ingest_native_raw(
         ingested = ingest_artifacts_direct(items, radar_store, ops_store, clock, config, stream=stream, source_name=name).ingested_count if items else 0
         _commit_cursor_updates(source_config_store, raw)
         st_enum = _resolve_truthful_status(getattr(raw, "status", None), errs, ingested)
-        note = "; ".join(errs)[:200] if errs else ("本窗口无新增入库条目" if ingested == 0 else "")
+        note = "; ".join(errs)[:200] if errs else ("采样正常（本窗口无新增）" if ingested == 0 else "")
         if not items or st_enum != CoverageStatus.COMPLETE:
-            ops_store.record_source_health(SourceCoverage(source=name, channel="*", status=st_enum, collected_count=ingested, note=note), clock.now_ms())
+            ops_store.record_source_health(SourceCoverage(source=name, channel="*", status=st_enum, collected_count=ingested, note=note, recorded_ms=now_ms), now_ms)
+        record_artifact_source_health(name, items, st_enum, note, ops_store, now_ms, source_config_store=source_config_store)
         return {"source": name, "status": st_enum.value, "ingested_count": ingested, "fetched_count": int(getattr(raw, "fetched_count", len(items)) or 0), "errors": list(errs), "duration_ms": duration_ms, "note": note}
     if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
         rep = ingest_artifacts_direct(raw, radar_store, ops_store, clock, config, stream=stream, source_name=name)
+        record_artifact_source_health(name, raw, rep.coverage.status, rep.coverage.note, ops_store, now_ms, source_config_store=source_config_store)
         return {"source": name, "status": rep.coverage.status.value, "ingested_count": rep.ingested_count, "revision_count": 0, "duration_ms": duration_ms, "note": rep.coverage.note}
     if isinstance(raw, Mapping):
         items = raw.get("artifacts") or ()
@@ -145,9 +146,10 @@ def _ingest_native_raw(
         ingested = ingest_artifacts_direct(items, radar_store, ops_store, clock, config, stream=stream, source_name=name).ingested_count if items else int(raw.get("ingested_count", 0))
         _commit_cursor_updates(source_config_store, SimpleNamespace(cursor_updates=raw.get("cursor_updates")) if "cursor_updates" in raw else None)
         st_enum = _resolve_truthful_status(raw.get("status"), errs, ingested)
-        note = str(raw.get("note", "") or ("; ".join(errs)))[:200]
+        note = str(raw.get("note", "") or ("; ".join(errs)))[:200] or ("采样正常（本窗口无新增）" if ingested == 0 and not errs else "")
         if not items or st_enum != CoverageStatus.COMPLETE:
-            ops_store.record_source_health(SourceCoverage(source=name, channel="*", status=st_enum, collected_count=int(raw.get("collected_count", ingested)), note=note), clock.now_ms())
+            ops_store.record_source_health(SourceCoverage(source=name, channel="*", status=st_enum, collected_count=int(raw.get("collected_count", ingested)), note=note, recorded_ms=now_ms), now_ms)
+        record_artifact_source_health(name, items, st_enum, note, ops_store, now_ms, source_config_store=source_config_store)
         return {"source": name, "status": st_enum.value, "ingested_count": ingested, "duration_ms": duration_ms, "note": note}
     raise TypeError(f"collector '{name}' returned unsupported result type: {type(raw).__name__}")
 
@@ -238,9 +240,7 @@ def start_native_collect_async(
 
     def _worker() -> None:
         def _mark_active(src_name: str) -> None:
-            with _COLLECT_LOCK:
-                _COLLECT_STATE["active_source"] = src_name
-
+            with _COLLECT_LOCK: _COLLECT_STATE["active_source"] = src_name
         try:
             with write_lock if write_lock is not None else _NULL_LOCK:
                 res = run_native_collectors(collectors, radar_store=radar_store, ops_store=ops_store, clock=clock, config=config, source=source, limit=limit, on_source_start=_mark_active, source_config_store=source_config_store)

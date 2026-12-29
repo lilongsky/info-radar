@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import Any, TypeVar
 
 T = TypeVar("T")
 
 _HOUR_MS = 3_600_000
+TG_CONFIG_KV_KEY = "telegram:config"
 
 
 def _env_int(name: str, default: int, *, min_value: int = 1) -> int:
@@ -22,28 +24,78 @@ def _env_int(name: str, default: int, *, min_value: int = 1) -> int:
         return default
 
 
+def _clamp_int(val: Any, lo: int, hi: int, name: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be an integer")
+    try:
+        return max(lo, min(hi, int(val)))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be an integer") from exc
+
+
 @dataclass(frozen=True, slots=True)
 class TelegramPacingConfig:
-    """Resolved per-run pacing limits read from environment variables."""
+    """Resolved per-run pacing limits read from collector_kv over environment defaults."""
 
     initial_limit_per_channel: int
     initial_lookback_hours: int
     limit_per_channel: int
     channel_concurrency: int
+    channels_per_run: int = 0
 
     @property
     def initial_lookback_ms(self) -> int:
         return self.initial_lookback_hours * _HOUR_MS
 
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "initial_limit_per_channel": self.initial_limit_per_channel,
+            "initial_lookback_hours": self.initial_lookback_hours,
+            "limit_per_channel": self.limit_per_channel,
+            "channel_concurrency": self.channel_concurrency,
+            "channels_per_run": self.channels_per_run,
+        }
 
-def load_pacing_config() -> TelegramPacingConfig:
-    """Read TG pacing tunables from os.environ with safe defaults."""
-    return TelegramPacingConfig(
+
+def load_pacing_config(store: Any = None) -> TelegramPacingConfig:
+    """Merge persisted `telegram:config` KV overrides over os.environ defaults."""
+    base = TelegramPacingConfig(
         initial_limit_per_channel=_env_int("TG_INITIAL_LIMIT_PER_CHANNEL", 20),
         initial_lookback_hours=_env_int("TG_INITIAL_LOOKBACK_HOURS", 48, min_value=0),
         limit_per_channel=_env_int("TG_LIMIT_PER_CHANNEL", 30),
         channel_concurrency=_env_int("TG_CHANNEL_CONCURRENCY", 3),
+        channels_per_run=_env_int("TG_CHANNELS_PER_RUN", 0, min_value=0),
     )
+    getter = getattr(store, "get_collector_kv", None)
+    if not callable(getter):
+        return base
+    raw = getter(TG_CONFIG_KV_KEY)
+    if not raw:
+        return base
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, Mapping):
+            return base
+        return _merge_pacing(base, data)
+    except (ValueError, TypeError):
+        return base
+
+
+def _merge_pacing(base: TelegramPacingConfig, payload: Mapping[str, Any]) -> TelegramPacingConfig:
+    return TelegramPacingConfig(
+        initial_limit_per_channel=_clamp_int(payload["initial_limit_per_channel"], 1, 200, "initial_limit_per_channel") if "initial_limit_per_channel" in payload else base.initial_limit_per_channel,
+        initial_lookback_hours=_clamp_int(payload["initial_lookback_hours"], 0, 720, "initial_lookback_hours") if "initial_lookback_hours" in payload else base.initial_lookback_hours,
+        limit_per_channel=_clamp_int(payload["limit_per_channel"], 1, 200, "limit_per_channel") if "limit_per_channel" in payload else base.limit_per_channel,
+        channel_concurrency=_clamp_int(payload["channel_concurrency"], 1, 10, "channel_concurrency") if "channel_concurrency" in payload else base.channel_concurrency,
+        channels_per_run=_clamp_int(payload["channels_per_run"], 0, 500, "channels_per_run") if "channels_per_run" in payload else base.channels_per_run,
+    )
+
+
+def save_pacing_config(store: Any, payload: Mapping[str, Any]) -> TelegramPacingConfig:
+    """Validate and persist Telegram pacing config to `collector_kv`."""
+    updated = _merge_pacing(load_pacing_config(store), payload)
+    store.set_collector_kv(TG_CONFIG_KV_KEY, json.dumps(updated.to_dict(), ensure_ascii=False))
+    return updated
 
 
 def rr_cursor_key(account_id: str) -> str:

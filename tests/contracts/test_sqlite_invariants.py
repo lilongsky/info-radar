@@ -246,7 +246,7 @@ def test_atomic_ingest_ops_store_and_explicit_erase(tmp_path: Path) -> None:
         # Source health, sentinel, and alert_state round-trips
         cov = SourceCoverage(source="bilibili", status=CoverageStatus.PARTIAL, collected_count=12, expected_median=30.0)
         ops.record_source_health(cov, 2500)
-        assert ops.list_source_health("bilibili", 2000) == (cov,)
+        assert ops.list_source_health("bilibili", 2000) == (cov.model_copy(update={"recorded_ms": 2500}),)
         ops.set_alert_state("disk_lost", "firing", 2600)
         assert ops.get_alert_state("disk_lost") == ("firing", 2600)
 

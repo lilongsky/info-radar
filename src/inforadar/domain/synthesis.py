@@ -21,6 +21,16 @@ _SUBSTANTIATED_KINDS = frozenset(
 )
 _NUMBER_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?(?:\s*(?:%|°C|℃|W|V|A|G|GB|TB|ms|s|x|倍|万x|dBA|Hz|Mbps|Gbps|小时|分钟|元|人))?")
 _FILLER_CLAUSES_RE = re.compile(r"(?:众所周知|值得一提的是|总而言之|从某种意义上来说|总体来看)[，,、]?\s*")
+_TOKEN_ALNUM_RE = re.compile(r"[a-z0-9]{2,}")
+_TOKEN_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]{2,}")
+
+
+def _position_tokens(text: str) -> set[str]:
+    low = text.lower()
+    tokens: set[str] = set(_TOKEN_ALNUM_RE.findall(low))
+    for run in _TOKEN_CJK_RE.findall(low):
+        tokens.update(run[i : i + 2] for i in range(len(run) - 1))
+    return tokens
 
 
 def _is_substantiated(voice: Voice) -> bool:
@@ -60,10 +70,26 @@ def build_dispute_matrix(
 ) -> tuple[DisputeEntry, ...]:
     """Aggregate deduplicated Voices into a Dispute x Community matrix with counterclaims."""
     by_dispute: dict[str, list[tuple[Observation, Voice]]] = defaultdict(list)
+    unkeyed_clusters: list[tuple[set[str], str, list[tuple[Observation, Voice]]]] = []
     for obs in observations:
         for voice in obs.voices:
-            key = voice.dispute.strip() or "stance"
-            by_dispute[key].append((obs, voice))
+            raw_key = voice.dispute.strip()
+            if raw_key:
+                by_dispute[raw_key].append((obs, voice))
+                continue
+            toks = _position_tokens(voice.position)
+            placed = False
+            if toks:
+                for cluster_toks, _ckey, cluster_items in unkeyed_clusters:
+                    if len(toks & cluster_toks) >= 2:
+                        cluster_toks.update(toks)
+                        cluster_items.append((obs, voice))
+                        placed = True
+                        break
+            if not placed:
+                unkeyed_clusters.append((set(toks), f"stance:{len(unkeyed_clusters) + 1}", [(obs, voice)]))
+    for _toks, ckey, citems in unkeyed_clusters:
+        by_dispute["stance" if len(unkeyed_clusters) == 1 else ckey].extend(citems)
 
     entries: list[DisputeEntry] = []
     for dispute_idx, (dispute_key, items) in enumerate(by_dispute.items()):

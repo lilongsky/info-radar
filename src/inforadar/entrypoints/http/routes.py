@@ -12,8 +12,10 @@ from urllib.parse import parse_qs, unquote
 
 from inforadar.contracts.artifact import StorageTier
 from inforadar.contracts.intent import IntentKind
+from inforadar.entrypoints.http.channel_labels import ChannelLabelResolver, clean_channel_id, handle_hindsight_request
 from inforadar.entrypoints.http.dossiers_routes import dispatch_dossiers_route
 from inforadar.entrypoints.http.dream_routes import dispatch_dream_route
+from inforadar.entrypoints.http.platform_config_routes import dispatch_platform_config_route
 from inforadar.entrypoints.http.platform_routes import dispatch_platform_route
 from inforadar.entrypoints.http.settings_routes import count_issues, count_vector_shards, daily_spend_micro, dispatch_settings_route, handle_card_probe, resolve_ask_options
 from inforadar.entrypoints.http.sources_routes import dispatch_sources_route
@@ -105,7 +107,7 @@ def _issue_detail_dict(issue: Any, rt: AppRuntime) -> dict[str, Any]:
     raw["mode"] = issue.recipe.mode.value
     probes = load_issue_probes(rt.data_root, issue.id)
     tz_offset_ms = int(getattr(rt.config, "tz_offset_hours", 0)) * 3_600_000
-    art_cache: dict[int, Any] = {}
+    resolver, art_cache = ChannelLabelResolver(rt), {}
     for card in raw.get("cards", []):
         hc = card.get("headcount_contrast") or ""
         if hc:
@@ -119,15 +121,14 @@ def _issue_detail_dict(issue: Any, rt: AppRuntime) -> dict[str, Any]:
                 if not isinstance(art_a, int) or art_a <= 0:
                     continue
                 if art_a not in art_cache:
-                    try:
-                        art_cache[art_a] = rt.radar_store.get_artifact(art_a)
-                    except Exception:
-                        art_cache[art_a] = None
+                    try: art_cache[art_a] = rt.radar_store.get_artifact(art_a)
+                    except Exception: art_cache[art_a] = None
                 art = art_cache[art_a]
                 if art is None:
                     continue
-                cit["source"] = art.source
-                cit["channel"] = art.channel
+                cit["source"], cit["channel"] = art.source, clean_channel_id(art.channel)
+                tag0 = art.body.tags[0] if (art.body is not None and art.body.tags) else ""
+                cit["channel_name"] = resolver.resolve(art.source, art.channel, sample_tag=tag0)
                 if getattr(art, "posted_ms", None) is not None:
                     t = time.gmtime((int(art.posted_ms) + tz_offset_ms) / 1000.0)
                     days_seen.add(f"{t.tm_year:04d}-{t.tm_mon:02d}-{t.tm_mday:02d}")
@@ -161,7 +162,7 @@ def _handle_citations(rt: AppRuntime, path: str) -> tuple[int, dict[str, Any]]:
                     quote_by_key[(c.sid, c.a, c.span)] = {
                         "quote": c.quote, "speaker_role": c.speaker_role, "provenance": c.provenance,
                     }
-    enriched: list[dict[str, Any]] = []
+    enriched, resolver = [], ChannelLabelResolver(rt)
     for cit in cits:
         text, meta = _artifact_display_text(rt, cit.a)
         extra = quote_by_key.get((cit.sid, cit.a, cit.span), {})
@@ -171,13 +172,13 @@ def _handle_citations(rt: AppRuntime, path: str) -> tuple[int, dict[str, Any]]:
         if quote and quote in text:
             idx = text.find(quote)
             span_start, span_end = idx, idx + len(quote)
+        src = cit.source or meta.get("source", "")
+        ch_raw = cit.channel or meta.get("channel", "")
         enriched.append({
-            "sid": cit.sid, "tid": cit.tid, "a": cit.a, "span": cit.span,
-            "span_start": span_start, "span_end": span_end, "quote": quote, "text": text or quote,
-            "source": cit.source or meta.get("source", ""), "channel": cit.channel or meta.get("channel", ""),
-            "scope": meta.get("scope", ""), "posted_ms": meta.get("posted_ms"),
-            "speaker_role": cit.speaker_role or extra.get("speaker_role", ""),
-            "provenance": cit.provenance or extra.get("provenance", ""),
+            "sid": cit.sid, "tid": cit.tid, "a": cit.a, "span": cit.span, "span_start": span_start, "span_end": span_end,
+            "quote": quote, "text": text or quote, "source": src, "channel": clean_channel_id(ch_raw),
+            "channel_name": resolver.resolve(src, ch_raw), "scope": meta.get("scope", ""), "posted_ms": meta.get("posted_ms"),
+            "speaker_role": cit.speaker_role or extra.get("speaker_role", ""), "provenance": cit.provenance or extra.get("provenance", ""),
         })
     return 200, {"issue_id": issue_id, "card_id": card_id, "citations": enriched}
 
@@ -199,10 +200,11 @@ def _handle_ask(rt: AppRuntime, body_bytes: bytes) -> tuple[int, dict[str, Any]]
         hybrid_search=rt.hybrid_search, synthesizer=rt.synthesizer,
         limit=limit, now_ms=rt.clock.now_ms(), effort_mode=effort_mode,
     )
+    resolver = ChannelLabelResolver(rt)
     return 200, {
         "query": ans.query, "answer": ans.answer, "degraded": ans.degraded, "used_llm": ans.used_llm, "effort_used": ans.effort_used,
         "vector_enabled": ans.vector_enabled, "local_evidence_protected": ans.local_evidence_protected, "suggested_watch_query": ans.suggested_watch_query,
-        "hits": [{"kind": h.kind, "ref_id": h.ref_id, "source": h.source, "channel": h.channel, "scope": h.scope, "posted_ms": h.posted_ms, "snippet": h.snippet, "score": h.score, "artifact_a": h.artifact_a, "issue_id": h.issue_id, "card_id": h.card_id} for h in ans.hits],
+        "hits": [{"kind": h.kind, "ref_id": h.ref_id, "source": h.source, "channel": clean_channel_id(h.channel), "channel_name": resolver.resolve(h.source, h.channel), "scope": h.scope, "posted_ms": h.posted_ms, "snippet": h.snippet, "score": h.score, "artifact_a": h.artifact_a, "issue_id": h.issue_id, "card_id": h.card_id} for h in ans.hits],
     }
 
 
@@ -251,7 +253,7 @@ def handle_api_request(
 ) -> tuple[int, dict[str, Any]]:
     """Dispatch `/api/*` request and return (http_status, json_payload)."""
     qs, upper_method = parse_qs(query_string), method.upper()
-    for d in (dispatch_settings_route(upper_method, path, query_string, body_bytes, rt), dispatch_sources_route(upper_method, path, query_string, body_bytes, rt, headers=headers), dispatch_dossiers_route(upper_method, path, query_string, body_bytes, rt), dispatch_dream_route(upper_method, path, query_string, body_bytes, rt), dispatch_platform_route(upper_method, path, query_string, body_bytes, rt)):
+    for d in (dispatch_settings_route(upper_method, path, query_string, body_bytes, rt), dispatch_sources_route(upper_method, path, query_string, body_bytes, rt, headers=headers), dispatch_dossiers_route(upper_method, path, query_string, body_bytes, rt), dispatch_dream_route(upper_method, path, query_string, body_bytes, rt), dispatch_platform_config_route(upper_method, path, query_string, body_bytes, rt), dispatch_platform_route(upper_method, path, query_string, body_bytes, rt)):
         if d is not None:
             return d
     if upper_method == "GET" and path == "/api/bootstrap":
@@ -277,12 +279,14 @@ def handle_api_request(
         text, meta = _artifact_display_text(rt, art_a)
         segs = rt.derived_store.get_segments_for_artifact(art_a)
         obs_list = rt.derived_store.list_observations_for_segments([s.segment_id for s in segs])
+        src = meta.get("source", art.source)
+        ch_raw = meta.get("channel", art.channel)
+        tag0 = art.body.tags[0] if (art.body is not None and art.body.tags) else ""
         return 200, {
-            "a": art.a, "uid": art.uid, "source": meta.get("source", art.source),
-            "channel": meta.get("channel", art.channel), "scope": meta.get("scope", art.scope.value),
+            "a": art.a, "uid": art.uid, "source": src, "channel": clean_channel_id(ch_raw),
+            "channel_name": ChannelLabelResolver(rt).resolve(src, ch_raw, sample_tag=tag0), "scope": meta.get("scope", art.scope.value),
             "storage": meta.get("storage", art.storage.value), "posted_ms": meta.get("posted_ms", art.posted_ms),
-            "text": text, "segments": [s.model_dump(mode="json") for s in segs],
-            "observations": [o.model_dump(mode="json") for o in obs_list],
+            "text": text, "segments": [s.model_dump(mode="json") for s in segs], "observations": [o.model_dump(mode="json") for o in obs_list],
         }
 
     if upper_method == "GET" and path == "/api/issues":
@@ -331,8 +335,6 @@ def handle_api_request(
     if upper_method == "POST" and path == "/api/ask":
         return _handle_ask(rt, body_bytes)
     if upper_method == "GET" and path == "/api/hindsight":
-        cached = Path(rt.data_root) / "reports" / "hindsight_baseline.json"
-        if cached.is_file():
-            return 200, json.loads(cached.read_text(encoding="utf-8"))
-        return 200, rt.hindsight_fn(None, 7, 500, None)
+        latest = _list_summaries(rt, limit=1)
+        return handle_hindsight_request(rt, qs, int(latest[0]["at_ms"]) if latest else 0, count_issues(rt))
     return 404, {"error": f"unknown endpoint: {method} {path}"}

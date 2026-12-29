@@ -1,4 +1,4 @@
-/* Issue Overview Card & Topics Dossiers View (Apple HIG Light/Dark) */
+/* Issue Overview Card, Topics Dossiers & Polish Tokens (Apple HIG Light/Dark) */
 
 .issue-overview-card {
   background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--accent);
@@ -9,6 +9,10 @@
 .overview-title { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; color: var(--ink); }
 .overview-headline { margin: 0; font-size: 14px; color: var(--muted); line-height: 1.55; }
 .overview-highlights { margin: 0; padding-left: 18px; display: grid; gap: 6px; font-size: 14px; line-height: 1.58; color: var(--ink); }
+.overview-drift-notice {
+  margin: 0; padding: 8px 12px; border-radius: 10px;
+  background: var(--warn-soft); color: var(--warn); font-size: 12px; line-height: 1.5;
+}
 
 .overview-sources-drawer { border: 1px solid var(--border); border-radius: 12px; background: var(--bg); padding: 8px 12px; }
 .overview-sources-drawer summary {
@@ -41,6 +45,56 @@
   font-size: 12px; color: var(--muted); line-height: 1.45;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
+
+/* Issue filter controls */
+.filter-search, .filter-source {
+  min-height: 34px; padding: 5px 11px; border-radius: 9px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--ink);
+  font-size: 13px; font-family: inherit;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.filter-search { min-width: 210px; }
+.filter-source { max-width: 200px; cursor: pointer; }
+.filter-search:focus-visible, .filter-source:focus-visible { outline: none; box-shadow: var(--focus-ring); border-color: var(--accent); }
+
+/* Citation drawer & probe panel polish */
+.citation-source-head { font-size: 13px; font-weight: 600; color: var(--ink); letter-spacing: -0.01em; }
+.citation-tech-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 6px 12px; font-size: 12px; font-family: var(--font-mono);
+  padding: 6px 2px 2px; border-top: 1px solid var(--border); word-break: break-all;
+}
+.probe-body { display: grid; gap: 8px; padding-top: 4px; }
+.probe-section-label { font-size: 12px; font-weight: 600; color: var(--muted); }
+.probe-meta-item { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.probe-meta-time { font-size: 12px; color: var(--muted); margin-left: auto; font-variant-numeric: tabular-nums; }
+.probe-source-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.probe-hit-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+
+/* Ask panel polish */
+.ask-box {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 16px 18px; box-shadow: var(--shadow-card); display: grid; gap: 12px;
+}
+.ask-result {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 18px 20px; box-shadow: var(--shadow-card); margin-top: 14px;
+}
+.ask-list-item { font-size: 14px; line-height: 1.62; color: var(--ink); }
+
+/* Platform config responsive grid */
+.cfg-section { background: var(--bg); gap: 12px; }
+.cfg-switches { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; }
+.cfg-switch-item {
+  display: inline-flex; align-items: center; gap: 8px;
+  font-size: 13px; color: var(--ink); cursor: pointer; white-space: nowrap;
+}
+.cfg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px 14px; align-items: end; }
+.cfg-grid-2 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.cfg-field { display: grid; gap: 4px; min-width: 0; }
+.cfg-field .settings-input { width: 100%; min-width: 0; }
+.cfg-field-label { font-size: 12px; font-weight: 500; color: var(--muted); }
+.cfg-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 
 /* Topics Dossiers Panel */
 .topics-stack { display: grid; gap: 16px; }
@@ -108,7 +162,9 @@
 
 @media (max-width: 720px) {
   .overview-sources-grid { grid-template-columns: 1fr; }
-  .topics-search { width: 100%; flex: 1 1 100%; }
+  .filter-search, .filter-source, .topics-search { width: 100%; max-width: none; flex: 1 1 100%; }
+  .cfg-grid, .cfg-grid-2 { grid-template-columns: 1fr 1fr; }
+  .citation-tech-grid { grid-template-columns: 1fr; }
   .topics-header { padding: 14px; }
   .topic-card { padding: 14px; }
 }

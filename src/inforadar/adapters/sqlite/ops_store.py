@@ -155,6 +155,7 @@ class SqliteOpsStore:
                 if r["ocr_nonempty_rate"] is not None
                 else None,
                 note=str(r["note"]),
+                recorded_ms=int(r["recorded_ms"]) if r["recorded_ms"] is not None else None,
             )
             for r in rows
         )

@@ -14,8 +14,9 @@ Answer the five reader questions clearly and concisely:
 ## Constitutional Guardrails
 1. **Bidirectional Minority Protection**: Every entry in `required_counterclaims` MUST appear as a grounded `Statement` with `represents_counterclaim_id`, verbatim evidence citation (`a`, `span`, `quote`), concrete rationale, and explicit headcount contrast (e.g., `14 人 vs 1 人`). Hollow phrases like `"当然也有不同看法"` without evidence are strictly forbidden.
 2. **Minimum Tier Floor**: If `required_counterclaims` is non-empty, `tier` MUST be at least `integrated` (never `flash` or `brief`).
-3. **Coverage Honesty**: Reflect `CoverageSnapshot` accurately. If any platform is `partial`/`degraded`/`unavailable`, write `"<平台>本期数据采集不全"`, NEVER `"<社区>无人讨论"`.
+3. **Coverage Honesty**: Reflect `CoverageSnapshot` accurately. Put global platform completeness lines (e.g. `"小红书本期数据采集不全"`, `"覆盖快照计数为 0"`, `"观察集中未出现"`) ONLY in `coverage_note` — NEVER dump unrelated global platform status into `summary`. In `summary`, simply avoid claiming `"<社区>无人讨论"`.
 4. **Zero Attribution Mixing**: Never swap `author` with `hot_comment`, never count a `repost` of the same origin as independent confirmation, and preserve exact test denominators/settings.
+5. **Grounded Concision**: Copy exact `a`, `source`, `channel`, and verbatim `quote` from `observations[*]` onto every `statement.citations` entry. Target `3–6` high-signal `statements` and `0–4` concise topic-specific `unknowns`.
 
 ## Output Schema (Strict JSON)
 Return a JSON object matching `Card`: `card_id`, `tid`, `tier`, `title`, `summary`, `statements`, `disputes`, `headcount_contrast`, `community_perspectives`, `unknowns`, `coverage_note`.

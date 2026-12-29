@@ -141,14 +141,22 @@ def compute_v2_funnel(
     limit: int = 1000,
 ) -> FunnelSummary:
     """Compute the 7-stage survival funnel for V2 strictly via store ports (zero SQL)."""
-    artifacts = radar_store.list_artifacts(since_known_ms=since_ms, limit=limit)
-    topics = radar_store.list_topics(limit=500)
-    issues = radar_store.list_issues(limit=100)
+    recent_fn = getattr(radar_store, "list_recent_artifacts", None)
+    artifacts = recent_fn(since_known_ms=since_ms, limit=limit) if callable(recent_fn) else radar_store.list_artifacts(since_known_ms=since_ms, limit=limit)
+    topics = radar_store.list_topics(limit=10000)
+    issues = radar_store.list_issues(limit=200)
 
     obs_to_topics: dict[str, set[str]] = defaultdict(set)
-    for topic in topics:
-        for _seg, obs in derived_store.get_topic_observations(topic.tid):
-            obs_to_topics[obs.obs_id].add(topic.tid)
+    obs_only_fn = getattr(derived_store, "list_topic_observations_only", None)
+    if callable(obs_only_fn) and topics:
+        topic_obs_map = obs_only_fn([t.tid for t in topics])
+        for tid, obs_tuple in topic_obs_map.items():
+            for obs in obs_tuple:
+                obs_to_topics[obs.obs_id].add(tid)
+    else:
+        for topic in topics:
+            for _seg, obs in derived_store.get_topic_observations(topic.tid):
+                obs_to_topics[obs.obs_id].add(topic.tid)
 
     card_tids: set[str] = set()
     published_tids: set[str] = set()
@@ -191,23 +199,39 @@ def trace_hot_topics_t0(
         if key:
             v1_groups[key].append(rec)
 
-    topics = radar_store.list_topics(limit=500)
-    issues = radar_store.list_issues(limit=100)
+    topics = radar_store.list_topics(limit=10000)
+    issues = radar_store.list_issues(limit=200)
     published_tids = {card.tid for issue in issues for card in issue.cards}
 
     v2_by_subject: dict[str, dict[str, int]] = {}
-    for topic in topics:
-        members = derived_store.get_topic_observations(topic.tid)
-        if not members:
-            continue
-        t0_cutoff = topic.opened_ms + DAY_MS
-        t0_count = sum(1 for seg, _obs in members if seg.posted_ms is not None and seg.posted_ms <= t0_cutoff)
-        v2_by_subject[topic.subject] = {
-            "tid": topic.tid,
-            "v2_total_obs": len(members),
-            "v2_t0_obs": t0_count,
-            "v2_published": 1 if topic.tid in published_tids else 0,
-        }
+    obs_only_fn = getattr(derived_store, "list_topic_observations_only", None)
+    if callable(obs_only_fn) and topics:
+        topic_obs_map = obs_only_fn([t.tid for t in topics])
+        for topic in topics:
+            obs_tuple = topic_obs_map.get(topic.tid, ())
+            if not obs_tuple:
+                continue
+            t0_cutoff = topic.opened_ms + DAY_MS
+            t0_count = sum(1 for obs in obs_tuple if obs.created_ms <= t0_cutoff)
+            v2_by_subject[topic.subject] = {
+                "tid": topic.tid,
+                "v2_total_obs": len(obs_tuple),
+                "v2_t0_obs": t0_count,
+                "v2_published": 1 if topic.tid in published_tids else 0,
+            }
+    else:
+        for topic in topics:
+            members = derived_store.get_topic_observations(topic.tid)
+            if not members:
+                continue
+            t0_cutoff = topic.opened_ms + DAY_MS
+            t0_count = sum(1 for seg, _obs in members if seg.posted_ms is not None and seg.posted_ms <= t0_cutoff)
+            v2_by_subject[topic.subject] = {
+                "tid": topic.tid,
+                "v2_total_obs": len(members),
+                "v2_t0_obs": t0_count,
+                "v2_published": 1 if topic.tid in published_tids else 0,
+            }
 
     traceback: list[dict[str, object]] = []
     seen_subjects: set[str] = set()

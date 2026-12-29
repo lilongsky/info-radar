@@ -87,6 +87,9 @@ export const sourcesApi = {
   getChannelRules(params = {}) {
     return requestJson(`/api/channels/rules${buildQuery(params)}`);
   },
+  getChannelWatermarks(params = {}) {
+    return requestJson(`/api/channels/watermarks${buildQuery(params)}`);
+  },
   upsertChannelRule(payload) {
     return requestJson('/api/channels/rules', { method: 'POST', body: payload });
   },
@@ -159,6 +162,21 @@ export const sourcesApi = {
       body: { tier },
     });
   },
+  setBilibiliGroupTier(groupName, tier) {
+    return requestJson('/api/bilibili/follows/group-tier', {
+      method: 'POST',
+      body: { group_name: groupName, tier },
+    });
+  },
+  getBilibiliDiscoveryConfig() {
+    return requestJson('/api/bilibili/discovery/config');
+  },
+  saveBilibiliDiscoveryConfig(payload) {
+    return requestJson('/api/bilibili/discovery/config', { method: 'PUT', body: payload });
+  },
+  searchBilibiliDiscovery(params = {}) {
+    return requestJson(`/api/bilibili/discovery${buildQuery(params)}`);
+  },
 
   // Telegram
   getTelegramAccounts() {
@@ -230,6 +248,15 @@ export const sourcesApi = {
       { method: 'PUT', body: payload },
     );
   },
+  getTelegramConfig() {
+    return requestJson('/api/telegram/config');
+  },
+  saveTelegramConfig(payload) {
+    return requestJson('/api/telegram/config', { method: 'PUT', body: payload });
+  },
+  batchUpdateTelegramChannels(payload) {
+    return requestJson('/api/telegram/channels/batch', { method: 'POST', timeoutMs: 30000, body: payload });
+  },
 
   // Xiaohongshu
   getXhsStatus() {
@@ -238,7 +265,14 @@ export const sourcesApi = {
   getXhsQr() {
     return requestJson('/api/xiaohongshu/qr');
   },
-  getXhsLogs(limit = 40) {
-    return requestJson(`/api/xiaohongshu/screen-logs${buildQuery({ limit })}`);
+  getXhsConfig() {
+    return requestJson('/api/xiaohongshu/config');
+  },
+  saveXhsConfig(payload) {
+    return requestJson('/api/xiaohongshu/config', { method: 'PUT', body: payload });
+  },
+  getXhsLogs(arg = 40) {
+    const params = typeof arg === 'object' && arg ? arg : { limit: arg };
+    return requestJson(`/api/xiaohongshu/screen-logs${buildQuery(params)}`);
   },
 };

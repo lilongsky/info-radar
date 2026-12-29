@@ -82,8 +82,8 @@ function renderLocalHits(hits, onOpenArtifact) {
   if (!items.length) return null;
   const nodes = items.slice(0, 12).map((hit) => {
     const srcName = sourceLabel(hit.source);
-    const ch = hit.channel && hit.channel !== '*' ? hit.channel : '';
-    const label = [srcName, ch].filter(Boolean).join(' · ') || '归档原话';
+    const ch = String(hit.channel_name || hit.channel || '').trim().replace(/^['"]+|['"]+$/g, '');
+    const label = [srcName, ch && ch !== '*' ? ch : ''].filter(Boolean).join(' · ') || '归档原话';
     const tip = String(hit.snippet || '').trim().slice(0, 100);
     const hasArt = hit.artifact_a !== null && hit.artifact_a !== undefined && String(hit.artifact_a) !== '';
     if (!hasArt) return el('span', { className: 'community-chip probe-hit-chip', textContent: label, title: tip || label });

@@ -61,6 +61,19 @@ def _glossary_ver(glossary: Mapping[str, str]) -> str:
     return hashlib.sha256(json.dumps(dict(glossary), sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
 
 
+def _truncate_clean_sentence(text: str, limit: int) -> str:
+    s = text.strip()
+    if limit <= 0 or len(s) <= limit:
+        return s
+    window, min_pos = s[: int(limit * 1.25)], limit // 2
+    for sep in ("。", "！", "？", "；"):
+        if (idx := window.rfind(sep)) >= min_pos:
+            return window[: idx + 1].strip()
+    if (comma := window.rfind("，")) >= min_pos:
+        return window[:comma].rstrip("，；。 ") + "。"
+    return s[:limit].rstrip("，；、 ") + "。"
+
+
 def _enum_or(enum_cls, value: Any, default):
     try:
         return enum_cls(str(value).strip().lower())
@@ -123,26 +136,14 @@ class MagpieReaderAdapter:
     """Implements BlindReaderPort, IntentMatcherPort, TopicDiscoveryPort, CardSynthesizerPort."""
 
     def __init__(
-        self,
-        *,
-        client: MagpieClient | None = None,
-        recorder: MagpieRecorder | None = None,
-        clock: ClockPort | None = None,
-        offline: bool = False,
-        prompt_ver: str = "blind_read_v1",
-        blind_read_prompt: str | None = None,
-        cache_key_fn: Callable[[str, str, str, str], str] | None = None,
+        self, *, client: MagpieClient | None = None, recorder: MagpieRecorder | None = None,
+        clock: ClockPort | None = None, offline: bool = False, prompt_ver: str = "blind_read_v1",
+        blind_read_prompt: str | None = None, cache_key_fn: Callable[[str, str, str, str], str] | None = None,
         discover_workers: int = 6,
     ) -> None:
-        self._client = client
-        self._recorder = recorder
-        self._clock = clock
-        self._offline = offline
+        self._client, self._recorder, self._clock, self._offline = client, recorder, clock, offline
         self._prompt_ver = prompt_ver
-        self._blind_read_prompt = blind_read_prompt or load_prompt(
-            "blind_read_v1",
-            "Extract objective facts, voices, unknowns, alert, rumor as JSON.",
-        )
+        self._blind_read_prompt = blind_read_prompt or load_prompt("blind_read_v1", "Extract objective facts, voices, unknowns, alert, rumor as JSON.")
         self._cache_key_fn = cache_key_fn or _default_cache_key
         self.discover_workers = max(1, int(discover_workers))
         self.last_assignments: dict[str, str] = {}
@@ -273,12 +274,15 @@ class MagpieReaderAdapter:
         required_counterclaims: Sequence[Counterclaim], coverage: CoverageSnapshot,
         target_tier: CardTier, target_chars: int, *,
         valid_artifact_as: set[int] | None = None, effort: str | None = None,
+        seg_meta_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+        canonical_texts_by_a: Mapping[int, str] | None = None,
     ) -> Card:
         """Synthesize a Card via Magpie LLM (or deterministic fallback) preserving counterclaims."""
         if self._client is not None and self._client.is_configured() and not self._offline:
             card = llm_synthesize_card(
                 self._client, topic, observations, disputes, required_counterclaims,
                 coverage, target_tier, target_chars, effort=effort, valid_artifact_as=valid_artifact_as,
+                seg_meta_by_id=seg_meta_by_id, canonical_texts_by_a=canonical_texts_by_a,
             )
             if card is not None:
                 return card
@@ -292,29 +296,21 @@ class MagpieReaderAdapter:
             txt = f"少数派依据（{cc.supporter_count} 人 vs {cc.majority_count} 人）：{cc.position}（{cc.rationale}）"
             parts.append(txt)
             statements.append(Statement(sid=f"s-cc-{idx + 1}", text=txt, represents_counterclaim_id=cc.id, citations=cc.citations))
-
         headcount = f"{required_counterclaims[0].majority_count} 人 vs {required_counterclaims[0].supporter_count} 人" if required_counterclaims else ""
         cov_note = coverage.receipt_line or ("部分来源本期数据采集不全" if coverage.overall_status != CoverageStatus.COMPLETE else "")
-        summary = "；".join(p for p in parts if p)[: max(target_chars, 120)]
+        summary = _truncate_clean_sentence("；".join(p for p in parts if p), max(target_chars, 120))
         if cov_note and cov_note not in summary:
             summary = f"{summary}（{cov_note}）" if summary else cov_note
         unknowns = tuple(dict.fromkeys(u for obs in observations for u in obs.unknowns))
-        return Card(
-            card_id=f"card-{topic.tid}", tid=topic.tid, tier=target_tier, title=topic.subject, summary=summary,
-            statements=tuple(statements), disputes=tuple(disputes), required_counterclaims=tuple(required_counterclaims),
-            headcount_contrast=headcount, community_perspectives=tuple(d.dispute for d in disputes),
-            unknowns=unknowns, coverage_note=cov_note, char_count=len(summary),
-        )
+        return Card(card_id=f"card-{topic.tid}", tid=topic.tid, tier=target_tier, title=topic.subject, summary=summary, statements=tuple(statements), disputes=tuple(disputes), required_counterclaims=tuple(required_counterclaims), headcount_contrast=headcount, community_perspectives=tuple(d.dispute for d in disputes), unknowns=unknowns, coverage_note=cov_note, char_count=len(summary))
 
     def compress(self, card: Card, target_chars: int) -> Card:
         """Compress summary once while preserving counterclaims, headcounts, and numbers."""
         if len(card.summary) <= target_chars:
             return card
-        if self._client is not None and self._client.is_configured() and not self._offline:
-            compressed = llm_compress_card(self._client, card, target_chars)
-            if compressed is not None:
-                return compressed
-        trimmed = card.summary[:target_chars].rstrip("，；。 ")
+        if self._client is not None and self._client.is_configured() and not self._offline and (compressed := llm_compress_card(self._client, card, target_chars)) is not None:
+            return compressed
+        trimmed = _truncate_clean_sentence(card.summary, target_chars)
         return card.model_copy(update={"summary": trimmed, "char_count": len(trimmed)})
 
     def answer_question_with_effort(self, question: str, evidence_cards: Sequence[Card], evidence_observations: Sequence[Observation], *, effort: str = "low", evidence_snippets: Sequence[Mapping[str, Any]] = ()) -> str:

@@ -20,6 +20,7 @@ from inforadar.domain.budget import detect_model_degradation, detect_silent_unde
 from inforadar.domain.tokenizer import tokenize_for_fts
 from inforadar.ports.clock import ClockPort
 from inforadar.ports.store import DerivedStorePort, ObjectStorePort, OpsStorePort, RadarStorePort
+from inforadar.usecases.collect_health import SOURCE_HEALTH_ALIASES
 
 _MS_PER_DAY = 86_400_000
 
@@ -207,6 +208,8 @@ def summarize_coverage_snapshot(
         hist = ops_store.list_source_health(src, since_ms)
         if hist:
             out[src] = hist[-1]
+        elif (alias_hit := next((h[-1] for a in SOURCE_HEALTH_ALIASES.get(src, ()) if (h := ops_store.list_source_health(a, since_ms))), None)) is not None:
+            out[src] = alias_hit.model_copy(update={"source": src})
         elif bridge_ok:
             out[src] = SourceCoverage(source=src, channel="*", status=CoverageStatus.COMPLETE, collected_count=0, note="近 24 小时正常（本窗口暂无新条目）")
         else:

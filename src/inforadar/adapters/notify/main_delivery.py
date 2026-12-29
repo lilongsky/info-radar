@@ -118,16 +118,18 @@ class MainDeliveryAdapter:
         except OSError:
             pass
 
-    def _send_web_push(self, payload: dict[str, Any]) -> tuple[bool, str]:
+    def _deliver_push_batch(self, data_str: str) -> tuple[bool, int, int, str]:
         vapid_key = (os.environ.get("INFORADAR_VAPID_PRIVATE_KEY") or os.environ.get("VAPID_PRIVATE_KEY") or "").strip()
         vapid_subject = (os.environ.get("INFORADAR_VAPID_SUBJECT") or os.environ.get("VAPID_SUBJECT") or "mailto:noreply@inforadar.local").strip()
-        if not (vapid_key and self.subscriptions_path.is_file()):
-            return True, "webpush:skipped"
+        if not vapid_key:
+            return False, 0, 0, "VAPID 私钥未配置"
+        if not self.subscriptions_path.is_file():
+            return False, 0, 0, "当前无已保存的推送订阅"
         try:
             from py_vapid import Vapid  # type: ignore[import-untyped]
             from pywebpush import WebPushException, webpush  # type: ignore[import-untyped]
         except ImportError:
-            return True, "webpush:unavailable"
+            return False, 0, 0, "pywebpush/py-vapid 未安装"
         try:
             parsed_vapid: Any = Vapid.from_string(vapid_key)
         except Exception:
@@ -135,30 +137,19 @@ class MainDeliveryAdapter:
         try:
             subs = json.loads(self.subscriptions_path.read_text(encoding="utf-8"))
         except (OSError, ValueError, json.JSONDecodeError):
-            return False, "webpush:bad-subs"
+            return False, 0, 0, "推送订阅文件损坏"
         if not isinstance(subs, list) or not subs:
-            return True, "webpush:empty"
+            return False, 0, 0, "当前无已保存的推送订阅"
         sent = 0
         failed = 0
         dead_endpoints: set[str] = set()
-        data_str = json.dumps(
-            {
-                "title": f"InfoRadar2 · {payload['slot']}",
-                "body": f"{payload['card_count']} 张卡片 · {payload['digest'][:80]}",
-                "issue_id": payload["issue_id"],
-            },
-            ensure_ascii=False,
-        )
         for sub in subs:
             if not isinstance(sub, dict):
                 continue
             try:
                 webpush(
-                    subscription_info=sub,
-                    data=data_str,
-                    vapid_private_key=parsed_vapid,
-                    vapid_claims={"sub": vapid_subject},
-                    ttl=3600,
+                    subscription_info=sub, data=data_str,
+                    vapid_private_key=parsed_vapid, vapid_claims={"sub": vapid_subject}, ttl=3600,
                 )
                 sent += 1
             except WebPushException as exc:
@@ -170,7 +161,36 @@ class MainDeliveryAdapter:
                 failed += 1
         if dead_endpoints:
             self._prune_subscriptions(dead_endpoints)
-        return (failed == 0 or sent > 0), f"webpush:sent={sent},failed={failed}"
+        return (sent > 0 or failed == 0), sent, failed, f"sent={sent},failed={failed}"
+
+    def _send_web_push(self, payload: dict[str, Any]) -> tuple[bool, str]:
+        vapid_key = (os.environ.get("INFORADAR_VAPID_PRIVATE_KEY") or os.environ.get("VAPID_PRIVATE_KEY") or "").strip()
+        if not (vapid_key and self.subscriptions_path.is_file()):
+            return True, "webpush:skipped"
+        data_str = json.dumps(
+            {
+                "title": f"InfoRadar2 · {payload['slot']}",
+                "body": f"{payload['card_count']} 张卡片 · {payload['digest'][:80]}",
+                "issue_id": payload["issue_id"],
+            },
+            ensure_ascii=False,
+        )
+        ok, sent, failed, detail = self._deliver_push_batch(data_str)
+        if detail == "pywebpush/py-vapid 未安装":
+            return True, "webpush:unavailable"
+        if detail == "推送订阅文件损坏":
+            return False, "webpush:bad-subs"
+        if detail == "当前无已保存的推送订阅":
+            return True, "webpush:empty"
+        return ok, f"webpush:{detail}"
+
+    def send_test_push(
+        self, title: str = "InfoRadar2 测试推送", body: str = "Web Push 通道连接正常。",
+    ) -> dict[str, Any]:
+        """Send a real Web Push notification to saved subscriptions (pruning 404/410)."""
+        data_str = json.dumps({"title": str(title), "body": str(body), "issue_id": ""}, ensure_ascii=False)
+        _ok, sent, failed, detail = self._deliver_push_batch(data_str)
+        return {"ok": sent > 0, "sent": sent, "failed": failed, "detail": detail}
 
     def send_issue(self, issue: Issue, dest: str) -> tuple[bool, str]:
         """Record audit JSONL and optionally deliver webhook + Web Push (skipping local-only issues)."""

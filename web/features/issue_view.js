@@ -19,6 +19,8 @@ const uiState = {
 };
 const activePaintRefs = new Map();
 const cardKey = (c) => String(c.card_id || c.tid || c.title || '');
+const cleanCh = (s) => String(s || '').trim().replace(/^['"]+|['"]+$/g, '');
+const HIDDEN_UNKNOWNS = new Set(['local_scope_cloud_blocked', 'deterministic_mode']);
 const probeKey = (issueId, c) => `${issueId}\0${cardKey(c)}`;
 const setPressed = (btn, on) => { btn.classList.toggle('is-active', on); btn.setAttribute('aria-pressed', String(on)); };
 const actionBtn = (label, cls = '', pressed = null) => el('button', {
@@ -122,8 +124,8 @@ function renderStatement(issueId, cardId, stmt, onOpenCitation) {
   li.appendChild(document.createTextNode(stmt.text || ''));
   (Array.isArray(stmt.citations) ? stmt.citations : []).forEach((cit, idx) => {
     const srcName = sourceLabel(cit.source);
-    const ch = cit.channel && cit.channel !== '*' ? cit.channel : '';
-    const tip = [[srcName, ch].filter(Boolean).join(' · '), String(cit.quote || '').trim().slice(0, 80)]
+    const ch = cleanCh(cit.channel_name || cit.channel);
+    const tip = [[srcName, ch && ch !== '*' ? ch : ''].filter(Boolean).join(' · '), String(cit.quote || '').trim().slice(0, 80)]
       .filter(Boolean).join(' — ') || '查看原文引用';
     const btn = el('button', { type: 'button', className: 'cite-link', textContent: srcName || `原文 #${idx + 1}`, title: tip });
     btn.addEventListener('click', () => onOpenCitation?.(issueId, cardId, {
@@ -214,44 +216,33 @@ function buildActionFooter(issueId, card, meta, { onOpenCitation, onAskTopic, on
 }
 
 function renderCard(issueId, card, meta, callbacks) {
+  const rawUnknowns = Array.isArray(card.unknowns) ? card.unknowns.map((u) => String(u || '').trim()).filter(Boolean) : [];
+  const isLocal = rawUnknowns.includes('local_scope_cloud_blocked') || String(card.card_id || '').startsWith('card-local-');
   const badgeRow = el('div', { className: 'badge-row' }, [
     badge(tierLabel(meta.tier), `badge-tier-${meta.tier}`),
     meta.communityCount > 0 ? badge(`${meta.communityCount} 个社区`, meta.communityCount >= 2 ? 'badge-ok' : '') : null,
     meta.minorityText ? badge(`少数反方 ${meta.minorityText}`, 'badge-minority') : null,
+    isLocal ? badge('本地私密', 'badge-protected') : null,
     card.is_cross_day ? badge('跨日补齐') : null,
     card.rumor_status === 'verified_multi_source' ? badge('传闻已多源验证', 'badge-ok') : (card.rumor_status === 'single_source_unverified' ? badge('单源初报待核实', 'badge-minority') : null),
   ]);
   syncHeaderProbeBadge(badgeRow, card.probe);
-  const header = el('div', { className: 'card-header' }, [
-    el('h3', { className: 'card-title', textContent: card.title || card.subject || '未命名议题' }), badgeRow,
-  ]);
+  const header = el('div', { className: 'card-header' }, [el('h3', { className: 'card-title', textContent: card.title || card.subject || '未命名议题' }), badgeRow]);
   const body = (card.summary || card.body) ? el('div', { className: 'card-body', textContent: card.summary || card.body }) : null;
   let stmtBlock = null;
   if (meta.stmts.length) {
     const ul = el('ul', { className: 'statement-list' });
     meta.stmts.forEach((s) => ul.appendChild(renderStatement(issueId, card.card_id, s, callbacks.onOpenCitation)));
-    stmtBlock = isNaiveConcatSummary(card, meta.stmts)
-      ? el('details', { className: 'stmt-details' }, [el('summary', { textContent: `核验要点（${meta.stmts.length} 条）` }), ul])
-      : ul;
+    stmtBlock = (meta.stmts.length > 4 || isNaiveConcatSummary(card, meta.stmts))
+      ? el('details', { className: 'stmt-details' }, [el('summary', { textContent: `核验要点与逐句溯源（${meta.stmts.length} 条）` }), ul]) : ul;
   }
   const chips = meta.sources.length ? meta.sources.map(sourceLabel) : meta.perspectives.map(formatCommunityChip).filter(Boolean);
-  const chipRow = chips.length
-    ? el('div', { className: 'community-chips' }, [
-      el('span', { className: 'community-chips-label', textContent: '涉及来源' }),
-      ...chips.slice(0, 8).map((lbl) => el('span', { className: 'community-chip', textContent: lbl })),
-    ]) : null;
-  const unknowns = Array.isArray(card.unknowns) ? card.unknowns.filter(Boolean) : [];
-  const unknownsBlock = unknowns.length
-    ? el('details', { className: 'unknowns-details' }, [
-      el('summary', { textContent: `待核实信息（${unknowns.length}）` }),
-      el('ul', { className: 'unknowns-list' }, unknowns.map((u) => el('li', { textContent: String(u) }))),
-    ]) : null;
+  const chipRow = chips.length ? el('div', { className: 'community-chips' }, [el('span', { className: 'community-chips-label', textContent: '涉及来源' }), ...chips.slice(0, 8).map((lbl) => el('span', { className: 'community-chip', textContent: lbl }))]) : null;
+  const unknowns = rawUnknowns.filter((u) => !HIDDEN_UNKNOWNS.has(u));
+  const unknownsBlock = unknowns.length ? el('details', { className: 'unknowns-details' }, [el('summary', { textContent: `待核实信息（${unknowns.length}）` }), el('ul', { className: 'unknowns-list' }, unknowns.map((u) => el('li', { textContent: u })))]) : null;
   const probeSlot = el('div', { className: 'card-probe-slot' });
   if (isValidProbe(card.probe)) probeSlot.appendChild(renderProbePanel(card.probe, { onOpenArtifact: callbacks.onOpenArtifact }));
-  return el('article', { className: `card card-tier-${meta.tier}` }, [
-    header, body, stmtBlock, chipRow, unknownsBlock, probeSlot,
-    buildActionFooter(issueId, card, meta, callbacks, { badgeRow, probeSlot }),
-  ]);
+  return el('article', { className: `card card-tier-${meta.tier}` }, [header, body, stmtBlock, chipRow, unknownsBlock, probeSlot, buildActionFooter(issueId, card, meta, callbacks, { badgeRow, probeSlot })]);
 }
 
 function makeSyncButton(syncState, onTriggerSync, primary = false) {

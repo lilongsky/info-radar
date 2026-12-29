@@ -89,9 +89,9 @@ export function formatSlotLabel(iss) {
   if (dm) { datePart = `${Number(dm[2])}月${Number(dm[3])}日`; rest = dm[4]; }
   const normalized = rest.toLowerCase();
   let slotText = '';
-  const pmPlusRe = /(?:^|-)pm-plus(?:-\d+)?$/;
+  const pmPlusMatch = normalized.match(/(?:^|-)pm-plus(?:-(\d+))?$/);
   const manualMatch = normalized.match(/(?:^|-)manual-(\d{2})(\d{2})(?:-\d+)?$/);
-  if (pmPlusRe.test(normalized)) slotText = '晚间全景（增刊）';
+  if (pmPlusMatch) slotText = pmPlusMatch[1] ? `晚间全景（增刊 ${pmPlusMatch[1]}）` : '晚间全景（增刊）';
   else if (manualMatch) slotText = `手动快照 ${manualMatch[1]}:${manualMatch[2]}`;
   else if (normalized.endsWith('-alert') || normalized === 'alert') slotText = SLOT_LABELS.alert;
   else if (normalized.endsWith('-am') || normalized === 'am') slotText = SLOT_LABELS.am;

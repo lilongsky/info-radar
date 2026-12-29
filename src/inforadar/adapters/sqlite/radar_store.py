@@ -149,6 +149,30 @@ class SqliteRadarStore:
         rows = self._conn.execute("SELECT DISTINCT source FROM artifact ORDER BY source;").fetchall()
         return tuple(str(r["source"]) for r in rows)
 
+    def list_recent_artifacts(self, since_known_ms: int = 0, limit: int = 1000) -> Sequence[ArtifactEnvelope]:
+        rows = self._conn.execute(
+            "SELECT * FROM artifact WHERE known_ms >= ? ORDER BY known_ms DESC, a DESC LIMIT ?;",
+            (int(since_known_ms), max(1, int(limit))),
+        ).fetchall()
+        return tuple(row_to_artifact(r) for r in rows)
+
+    def summarize_channel_watermarks(self, since_ms: int, limit: int = 300) -> Sequence[dict[str, object]]:
+        rows = self._conn.execute(
+            """
+            SELECT source, channel, COUNT(*) AS total_count,
+                   SUM(CASE WHEN COALESCE(posted_ms, received_ms, known_ms) >= ? THEN 1 ELSE 0 END) AS recent_count,
+                   MAX(COALESCE(posted_ms, received_ms, known_ms)) AS last_ms,
+                   MAX(CASE WHEN json_extract(body, '$.tags[0]') IS NOT NULL THEN json_extract(body, '$.tags[0]') END) AS sample_tag
+            FROM artifact GROUP BY source, channel
+            ORDER BY recent_count DESC, last_ms DESC, total_count DESC LIMIT ?;
+            """,
+            (int(since_ms), max(1, int(limit))),
+        ).fetchall()
+        return tuple(
+            {"source": str(r["source"]), "channel": str(r["channel"]), "total_count": int(r["total_count"]), "recent_count": int(r["recent_count"] or 0), "last_ms": int(r["last_ms"] or 0), "sample_tag": str(r["sample_tag"] or "")}
+            for r in rows
+        )
+
     def transition_artifact_storage(
         self, a: int, new_storage: StorageTier, archive_ref: str | None = None
     ) -> None:
@@ -157,10 +181,7 @@ class SqliteRadarStore:
         if new_storage == StorageTier.COLD and not archive_ref:
             raise ValueError("cold storage requires archive_ref")
         with transaction(self._conn):
-            if new_storage == StorageTier.COLD:
-                cur = self._conn.execute("UPDATE artifact SET storage = 'cold', body = NULL, archive_ref = ? WHERE a = ?;", (archive_ref, a))
-            else:
-                cur = self._conn.execute("UPDATE artifact SET storage = 'stub', body = NULL, archive_ref = NULL WHERE a = ?;", (a,))
+            cur = self._conn.execute("UPDATE artifact SET storage = 'cold', body = NULL, archive_ref = ? WHERE a = ?;", (archive_ref, a)) if new_storage == StorageTier.COLD else self._conn.execute("UPDATE artifact SET storage = 'stub', body = NULL, archive_ref = NULL WHERE a = ?;", (a,))
             if cur.rowcount == 0:
                 raise KeyError(f"artifact not found: a={a}")
 

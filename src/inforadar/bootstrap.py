@@ -41,6 +41,7 @@ from inforadar.adapters.sqlite import (  # noqa: E402
     erase_artifact, init_databases, open_sqlite, rebuild_derived_database, wal_truncate_checkpoint,
 )
 from inforadar.adapters.v1_bridge import V1BridgeSource, V1HindsightInspectionAdapter  # noqa: E402
+from inforadar.adapters.v1_bridge.channel_names import load_v1_channel_names  # noqa: E402
 from inforadar.adapters.v1_bridge.config_import import import_v1_source_config  # noqa: E402
 from inforadar.adapters.vision import ContentAddressedObjectStore  # noqa: E402
 from ops.backup import _shell_encrypt_hook, prune_old_backups, run_backup, sync_snapshot_to_nas  # noqa: E402
@@ -305,6 +306,9 @@ def build_runtime(
                 pass
 
     source_config_store = SqliteSourceConfigStore(conns["ops"]) if "ops" in conns else None
+    if source_config_store is not None and not source_config_store.get_collector_kv("channel_names_cache") and DEFAULT_V1_DB.is_file():
+        if (cached_names := load_v1_channel_names(DEFAULT_V1_DB)):
+            source_config_store.set_collector_kv("channel_names_cache", json.dumps(cached_names, ensure_ascii=False))
     native_collectors = build_native_collectors(source_config_store, data_dir=resolved_root, env=os.environ) if source_config_store is not None else {}
     bilibili_auth = BilibiliAuthManager(resolved_root)
     telegram_auth = TelegramAuthManager(source_config_store, data_dir=resolved_root) if source_config_store is not None else None

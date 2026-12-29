@@ -1,10 +1,12 @@
 import { sourcesApi } from '../api/sources_client.js';
 import { badge, clearNode, el, formatMs, sourceLabel } from '../ui/components.js';
+import { buildChannelWatermarksGroup } from './channel_watermarks_ui.js';
 
 const RULE_SOURCE_OPTS = [
   ['', '全部来源'],
   ['tg_group', 'Telegram'],
   ['bilibili', 'B 站'],
+  ['coolapk', '酷安'],
   ['xiaohongshu', '小红书'],
   ['wechat_mp', '公众号'],
   ['rss', 'RSS'],
@@ -229,9 +231,10 @@ export async function renderChannelsEditor(container) {
   if (!container) return;
   clearNode(container);
   const rules = buildRulesGroup();
+  const watermarks = buildChannelWatermarksGroup({ onRuleChanged: () => rules.load() });
   const constitution = buildConstitutionGroup();
-  container.appendChild(el('div', { className: 'src-subpanel' }, [rules.node, constitution.node]));
-  await Promise.all([rules.load(), constitution.load()]);
+  container.appendChild(el('div', { className: 'src-subpanel' }, [watermarks.node, rules.node, constitution.node]));
+  await Promise.all([watermarks.load(), rules.load(), constitution.load()]);
 }
 
 export async function renderEmailActionsPanel(container) {

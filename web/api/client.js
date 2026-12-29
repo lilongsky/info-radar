@@ -80,8 +80,8 @@ export const api = {
       body: JSON.stringify({ query, limit, reasoning_effort: reasoningEffort }),
     });
   },
-  getHindsight() {
-    return requestJson('/api/hindsight');
+  getHindsight(refresh = false) {
+    return requestJson(`/api/hindsight${refresh ? '?refresh=1' : ''}`, { timeoutMs: refresh ? 90000 : 20000 });
   },
   getSettings() {
     return requestJson('/api/settings');
@@ -143,6 +143,12 @@ export const api = {
     return requestJson('/api/push/subscribe', {
       method: 'DELETE',
       body: JSON.stringify({ endpoint: ep }),
+    });
+  },
+  testPush() {
+    return requestJson('/api/push/test', {
+      method: 'POST',
+      body: JSON.stringify({}),
     });
   },
   probeCard(issueId, cardId) {

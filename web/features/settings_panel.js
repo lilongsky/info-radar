@@ -254,16 +254,23 @@ function buildPushGroup() {
   const [permVal, vapidVal, countVal] = [el('span', { className: 'settings-value', textContent: permissionLabel() }), el('span', { className: 'settings-value', textContent: '检查中…' }), el('span', { className: 'settings-value', textContent: '-' })];
   const noteEl = el('p', { className: 'settings-group-note' });
   const enableBtn = el('button', { type: 'button', className: 'btn-primary', textContent: '开启推送' });
+  const testBtn = el('button', { type: 'button', className: 'btn-ghost', textContent: '发送测试推送', disabled: true });
   const disableBtn = el('button', { type: 'button', className: 'btn-ghost', textContent: '取消订阅' });
   let vapidKey = '';
   async function load() {
     permVal.textContent = permissionLabel();
     try {
       const st = await api.getPushStatus(); const configured = Boolean(st.vapid_configured); vapidKey = String(st.vapid_public_key || '');
-      vapidVal.textContent = configured ? '已配置' : '未配置'; countVal.textContent = `${st.subscription_count ?? 0} 台设备`; enableBtn.disabled = !configured;
+      const subCount = Number(st.subscription_count ?? 0);
+      vapidVal.textContent = configured ? '已配置' : '未配置'; countVal.textContent = `${subCount} 台设备`; enableBtn.disabled = !configured; testBtn.disabled = !(configured && subCount > 0);
       noteEl.textContent = configured ? '订阅后仅用于高优提醒与晚间全景出刊通知。' : '服务端尚未配置 VAPID 密钥，暂无法启用浏览器推送通知；配置后刷新本页即可开启。';
-    } catch (err) { vapidVal.textContent = '状态不可用'; enableBtn.disabled = true; setStatus(statusEl, `读取推送状态失败：${err.message}`, 'err'); }
+    } catch (err) { vapidVal.textContent = '状态不可用'; enableBtn.disabled = true; testBtn.disabled = true; setStatus(statusEl, `读取推送状态失败：${err.message}`, 'err'); }
   }
+  testBtn.addEventListener('click', async () => {
+    testBtn.disabled = true; setStatus(statusEl, '正在发送测试推送…', 'warn');
+    try { const r = await api.testPush(); setStatus(statusEl, r.ok ? `已发送测试推送（成功 ${r.sent ?? 0} / 失败 ${r.failed ?? 0}）` : (r.detail || '测试推送未送达'), r.ok ? 'ok' : 'warn'); await load(); }
+    catch (err) { setStatus(statusEl, `测试推送失败：${err.message}`, 'err'); testBtn.disabled = false; }
+  });
   enableBtn.addEventListener('click', async () => {
     if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) return setStatus(statusEl, '当前浏览器不支持 Web Push 推送', 'err');
     if (!vapidKey) return setStatus(statusEl, '缺少 VAPID 公钥，暂无法订阅', 'err');
@@ -285,7 +292,7 @@ function buildPushGroup() {
       await api.unsubscribePush(sub.endpoint); await sub.unsubscribe(); setStatus(statusEl, '已取消推送订阅', 'ok'); await load();
     } catch (err) { setStatus(statusEl, `取消失败：${err.message}`, 'err'); } finally { disableBtn.disabled = false; }
   });
-  return { group: groupWrap('推送通知', [fieldRow('浏览器通知权限', '系统级通知授权状态', permVal), fieldRow('服务端推送密钥（VAPID）', '未配置前不会发起推送订阅', vapidVal), fieldRow('已订阅设备数', '当前保存在服务端的推送终端', countVal), el('div', { className: 'settings-actions' }, [enableBtn, disableBtn, statusEl])], noteEl), load };
+  return { group: groupWrap('推送通知', [fieldRow('浏览器通知权限', '系统级通知授权状态', permVal), fieldRow('服务端推送密钥（VAPID）', '未配置前不会发起推送订阅', vapidVal), fieldRow('已订阅设备数', '当前保存在服务端的推送终端', countVal), el('div', { className: 'settings-actions' }, [enableBtn, testBtn, disableBtn, statusEl])], noteEl), load };
 }
 
 const SUB_TABS = [['general', '常规与推理'], ['sources', '来源与平台'], ['channels', '频道与宪法'], ['email', '事务邮件'], ['dream', '提议与巡检']];

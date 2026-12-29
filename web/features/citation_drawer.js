@@ -16,9 +16,9 @@ function validCodepointRange(text, start, end) {
   return s >= 0 && e > s && e <= len ? [s, e] : null;
 }
 
-function formatSourceHeader(source, channel) {
+function formatSourceHeader(source, channel, channelName) {
   const srcName = sourceLabel(source) || '未知来源';
-  const ch = String(channel || '').trim();
+  const ch = String(channelName || channel || '').trim().replace(/^['"]+|['"]+$/g, '');
   return ch && ch !== '*' ? `${srcName} · ${ch}` : srcName;
 }
 
@@ -175,7 +175,7 @@ export function initCitationDrawer() {
       }
       items.forEach((cit) => {
         const header = el('div', { className: 'citation-meta' }, [
-          el('strong', { className: 'citation-source-head', textContent: formatSourceHeader(cit.source, cit.channel) }),
+          el('strong', { className: 'citation-source-head', textContent: formatSourceHeader(cit.source, cit.channel, cit.channel_name) }),
           cit.posted_ms ? el('span', { className: 'muted', textContent: formatMs(cit.posted_ms) }) : null,
           cit.scope === 'local' ? badge('本地私密', 'badge-minority') : null,
           cit.speaker_role ? badge(`发言角色：${cit.speaker_role}`) : null,
@@ -201,9 +201,9 @@ export function initCitationDrawer() {
       const art = await api.getArtifact(artifactA);
       clearNode(body);
       const scope = String(art.scope || 'public');
-      subtitle.textContent = formatSourceHeader(art.source, art.channel);
+      subtitle.textContent = formatSourceHeader(art.source, art.channel, art.channel_name);
       const header = el('div', { className: 'citation-meta' }, [
-        el('strong', { className: 'citation-source-head', textContent: formatSourceHeader(art.source, art.channel) }),
+        el('strong', { className: 'citation-source-head', textContent: formatSourceHeader(art.source, art.channel, art.channel_name) }),
         art.posted_ms ? el('span', { className: 'muted', textContent: formatMs(art.posted_ms) }) : null,
         scope === 'local' ? badge('本地私密', 'badge-minority') : null,
         art.storage === 'cold' ? badge('冷归档') : null,

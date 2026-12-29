@@ -21,7 +21,7 @@ from inforadar.adapters.sources.telegram_auth import (
 )
 from inforadar.adapters.sources.telegram_pacing import (
     TelegramPacingConfig, compute_fetch_limit, is_flood_wait,
-    load_pacing_config, passes_initial_lookback, rotate_channels, rr_cursor_key,
+    load_pacing_config, passes_initial_lookback, rotate_channels, rr_cursor_key, save_pacing_config,
 )
 from inforadar.contracts.artifact import ArtifactBody, ArtifactEnvelope, ArtifactScope, StorageTier
 from inforadar.contracts.sources import TelegramChannelRecord
@@ -164,10 +164,8 @@ def _message_url(channel: TelegramChannelRecord, msg_id: int) -> str | None:
         try:
             from telethon import utils
             real_id, peer_cls = utils.resolve_id(int(channel.channel_id))
-            if peer_cls.__name__ == "PeerChannel":
-                return f"https://t.me/c/{real_id}/{msg_id}"
-        except Exception:
-            return None
+            if peer_cls.__name__ == "PeerChannel": return f"https://t.me/c/{real_id}/{msg_id}"
+        except Exception: return None
     return None
 
 
@@ -184,10 +182,7 @@ def _resolve_peer_arg(channel_id: str) -> str | int | Any:
 
 
 def _has_url_entities(msg: Any) -> bool:
-    for ent in getattr(msg, "entities", None) or ():
-        if type(ent).__name__ in _URL_ENTITY_NAMES:
-            return True
-    return False
+    return any(type(ent).__name__ in _URL_ENTITY_NAMES for ent in getattr(msg, "entities", None) or ())
 
 
 def _normalize_telethon_message(account_id: str, channel: TelegramChannelRecord, msg: Any) -> RawTelegramMessage | None:
@@ -281,10 +276,11 @@ class TelegramCollector:
         cursor_updates: dict[str, str] | None = None, errors: list[str] | None = None,
     ) -> list[ArtifactEnvelope]:
         """Collect new messages with round-robin order, bounded concurrency, and FloodWait stop."""
-        acct, pacing = validate_account_id(account_id), load_pacing_config()
+        acct, pacing = validate_account_id(account_id), load_pacing_config(self._store)
         eff_limit = pacing.limit_per_channel if limit_per_channel is None else max(1, limit_per_channel)
         enabled = [c for c in self._store.list_telegram_channels(account_id=acct, enabled_only=True) if not self._is_blacklisted(c)]
         channels = rotate_channels(enabled, self._store.get_collector_kv(rr_cursor_key(acct)))
+        if pacing.channels_per_run > 0: channels = channels[:pacing.channels_per_run]
         if not channels:
             return []
         known_ms, envelopes = _now_ms(), []
@@ -318,8 +314,11 @@ class TelegramCollector:
             await client.disconnect()
         return envelopes
 
+    def get_pacing_config(self) -> TelegramPacingConfig: return load_pacing_config(self._store)
+    def save_pacing_config(self, payload: dict[str, Any]) -> TelegramPacingConfig: return save_pacing_config(self._store, payload)
+
     async def collect_all_with_cursors(self, *, limit: int = 200) -> TelegramCollectResult:
-        pacing = load_pacing_config()
+        pacing = load_pacing_config(self._store)
         accounts = list(self._store.list_platform_accounts(platform="telegram", enabled_only=True))
         if not accounts or limit <= 0:
             return TelegramCollectResult(source="telegram")

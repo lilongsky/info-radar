@@ -13,18 +13,14 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
-from inforadar.adapters.sources.bilibili_auth import (
-    DEFAULT_UA, extract_bvid, load_cookies, mixin_key, sign_wbi,
-)
+from inforadar.adapters.sources.bilibili_auth import DEFAULT_UA, extract_bvid, load_cookies, mixin_key, sign_wbi
+from inforadar.adapters.sources.bilibili_config import BilibiliDiscoveryConfig, load_discovery_config, pick_round_robin_keywords, save_discovery_config
 from inforadar.contracts.artifact import ArtifactBody, ArtifactEnvelope, ArtifactScope, StorageTier
 from inforadar.contracts.sources import BilibiliFollowRecord, BilibiliTier
 from inforadar.ports.source_config import SourceConfigStorePort
 
 BILI_API_BASE = "https://api.bilibili.com"
-_CDN_SUFFIXES = (
-    "bilibili.com", "hdslb.com", "bilivideo.com", "bilivideo.cn",
-    "biliapi.net", "biliapi.com", "biliimg.com",
-)
+_CDN_SUFFIXES = ("bilibili.com", "hdslb.com", "bilivideo.com", "bilivideo.cn", "biliapi.net", "biliapi.com", "biliimg.com")
 _CORE_GROUP_TOKENS = ("特别关注", "核心", "重点", "必看", "core", "vip")
 _MUTED_GROUP_TOKENS = ("屏蔽", "静音", "忽略", "抽奖", "muted", "mute", "ignore")
 _LOTTERY_KEYWORDS = ("转发抽奖", "抽奖详情", "预约抽奖")
@@ -36,7 +32,6 @@ _CURSOR_SEARCH = "bilibili:search:cursor"
 @dataclass(frozen=True, slots=True)
 class BilibiliCollectResult:
     """CollectResult-compatible outcome with deferred cursor updates."""
-
     source: str = "bilibili"
     artifacts: tuple[ArtifactEnvelope, ...] = ()
     fetched_count: int = 0
@@ -45,16 +40,9 @@ class BilibiliCollectResult:
     cursor_updates: dict[str, str] = field(default_factory=dict)
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _now_ms() -> int:
-    return int(time.time() * 1000)
-
-
-def _id_key(item_id: str) -> tuple[int, int, str]:
-    return (0, int(item_id), "") if item_id.isdigit() else (1, 0, item_id)
+def _now_iso() -> str: return datetime.now(timezone.utc).isoformat()
+def _now_ms() -> int: return int(time.time() * 1000)
+def _id_key(item_id: str) -> tuple[int, int, str]: return (0, int(item_id), "") if item_id.isdigit() else (1, 0, item_id)
 
 
 def _allowed_cdn_url(value: object) -> str:
@@ -270,10 +258,10 @@ class BilibiliCollector:
             cursor_updates[_CURSOR_SEARCH] = f"{kw}@{known_ms}"
         return out
 
-    def fetch_popular(self, *, limit: int = 20, cookies: Mapping[str, str] | None = None, cursor_updates: dict[str, str] | None = None) -> list[ArtifactEnvelope]:
+    def fetch_popular(self, *, limit: int = 20, cookies: Mapping[str, str] | None = None, cursor_updates: dict[str, str] | None = None, fetch_subtitles: bool | None = None) -> list[ArtifactEnvelope]:
         if self._store.is_channel_blacklisted("bilibili", "bilibili_popular") or self._feed_disabled("bilibili_popular", "popular"):
             return []
-        known_ms = _now_ms()
+        known_ms, want_subs = _now_ms(), (self._fetch_subtitles if fetch_subtitles is None else fetch_subtitles)
         payload = self._get_json(f"{BILI_API_BASE}/x/web-interface/popular", params={"pn": 1, "ps": max(1, min(limit, 50))}, cookies=cookies)
         if payload.get("code") != 0:
             return []
@@ -284,7 +272,7 @@ class BilibiliCollector:
             title, desc = str(row.get("title") or "").strip(), str(row.get("desc") or "").strip()
             owner = row.get("owner") if isinstance(row.get("owner"), Mapping) else {}
             pub, cid = row.get("pubdate"), row.get("cid") if type(row.get("cid")) is int else 0
-            sub = self.fetch_subtitle_text(bvid, cid, cookies=cookies) if (self._fetch_subtitles and cid > 0) else ""
+            sub = self.fetch_subtitle_text(bvid, cid, cookies=cookies) if (want_subs and cid > 0) else ""
             out.append(_make_envelope(channel="bilibili_popular", native_id=bvid, title=title, text="\n".join(p for p in (title, desc) if p), author=str(owner.get("name") or "").strip(), url=f"https://www.bilibili.com/video/{bvid}/", posted_ms=int(pub * 1000) if type(pub) is int and pub > 0 else None, known_ms=known_ms, subtitles=(sub,) if sub else ()))
         if cursor_updates is not None:
             cursor_updates[_CURSOR_POPULAR] = _now_iso()
@@ -330,19 +318,22 @@ class BilibiliCollector:
             cursor_updates[_CURSOR_DYNAMIC] = newest_id
         return out
 
+    def get_discovery_config(self) -> BilibiliDiscoveryConfig:
+        return load_discovery_config(self._store, default_fetch_subtitles=self._fetch_subtitles)
+
+    def save_discovery_config(self, cfg: Mapping[str, Any] | BilibiliDiscoveryConfig) -> BilibiliDiscoveryConfig:
+        return save_discovery_config(self._store, cfg)
+
     def collect(self, *, limit: int = 200) -> BilibiliCollectResult:
-        """Collect dynamic + popular with per-lane error isolation and deferred cursors."""
-        items: list[ArtifactEnvelope] = []
-        errors: list[str] = []
-        cursors: dict[str, str] = {}
-        try:
-            items.extend(self.fetch_dynamic(limit=max(1, min(limit, 50)), cursor_updates=cursors))
-        except Exception as exc:
-            errors.append(f"dynamic:{type(exc).__name__}")
-        remaining = max(0, limit - len(items))
-        if remaining > 0:
-            try:
-                items.extend(self.fetch_popular(limit=min(remaining, 20), cursor_updates=cursors))
-            except Exception as exc:
-                errors.append(f"popular:{type(exc).__name__}")
+        """Collect dynamic + popular + round-robin discovery keywords with deferred cursors."""
+        items, errors, cursors, cfg = [], [], {}, self.get_discovery_config()
+        try: items.extend(self.fetch_dynamic(limit=max(1, min(limit, 50)), cursor_updates=cursors))
+        except Exception as exc: errors.append(f"dynamic:{type(exc).__name__}")
+        if cfg.popular_enabled and (rem := max(0, limit - len(items))) > 0:
+            try: items.extend(self.fetch_popular(limit=min(rem, cfg.popular_limit), cursor_updates=cursors, fetch_subtitles=cfg.fetch_subtitles))
+            except Exception as exc: errors.append(f"popular:{type(exc).__name__}")
+        for kw in pick_round_robin_keywords(cfg, self._store.get_collector_kv(_CURSOR_SEARCH)):
+            if (rem := max(0, limit - len(items))) <= 0: break
+            try: items.extend(self.search_videos(kw, limit=min(rem, 10), cursor_updates=cursors))
+            except Exception as exc: errors.append(f"search:{type(exc).__name__}")
         return BilibiliCollectResult(source="bilibili", artifacts=tuple(items[:limit]), fetched_count=len(items), errors=tuple(errors), cursor_updates=cursors)

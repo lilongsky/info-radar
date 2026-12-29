@@ -173,6 +173,13 @@ def verify_card_grounding(
         for cit in stmt.citations:
             errors.extend(_verify_citation(cit, artifacts_by_a, canonical_texts_by_a))
 
+    if (
+        artifacts_by_a
+        and any(a.storage != StorageTier.STUB for a in artifacts_by_a.values())
+        and sum(len(s.citations) for s in card.statements) == 0
+    ):
+        errors.append("card has zero grounded citations")
+
     errors.extend(_check_coverage_honesty(card, coverage))
     errors.extend(_check_provenance_and_numbers(card, facts, voices))
 

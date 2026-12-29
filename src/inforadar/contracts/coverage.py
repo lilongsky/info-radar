@@ -32,6 +32,7 @@ class SourceCoverage(BaseModel):
     subtitle_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     ocr_nonempty_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     note: str = ""
+    recorded_ms: int | None = Field(default=None, ge=0)
 
 
 class CoverageSnapshot(BaseModel):
