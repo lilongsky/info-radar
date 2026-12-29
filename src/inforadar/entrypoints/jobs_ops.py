@@ -178,8 +178,8 @@ def start_manual_sync(rt: Any, *, respect_schedule: bool, force_publish: bool) -
 
 def handle_push_request(method: str, query_string: str, body_bytes: bytes, rt: Any) -> tuple[int, dict[str, Any]]:
     """Manage Web Push subscriptions (0600 file, https-only, never exposes VAPID private key)."""
-    pub_key = os.environ.get("INFORADAR_VAPID_PUBLIC_KEY", "").strip()
-    priv_present = bool(os.environ.get("INFORADAR_VAPID_PRIVATE_KEY", "").strip())
+    pub_key = (os.environ.get("INFORADAR_VAPID_PUBLIC_KEY") or os.environ.get("VAPID_PUBLIC_KEY") or "").strip()
+    priv_present = bool((os.environ.get("INFORADAR_VAPID_PRIVATE_KEY") or os.environ.get("VAPID_PRIVATE_KEY") or "").strip())
     vapid_ready = bool(pub_key and priv_present)
     subs_path = Path(rt.data_root) / "push_subscriptions.json"
     raw = read_json_file(subs_path, [])

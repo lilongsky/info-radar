@@ -337,6 +337,7 @@ function bindNavigation() {
 function boot() {
   bindReceiptModal();
   bindNavigation();
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
   const cached = readBootCache();
   if (cached) applyBootstrapPayload(cached);
   loadBootstrap(false);

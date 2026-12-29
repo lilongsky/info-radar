@@ -100,15 +100,38 @@ class MainDeliveryAdapter:
             if owns:
                 client.close()
 
+    def _prune_subscriptions(self, dead_endpoints: set[str]) -> None:
+        if not dead_endpoints:
+            return
+        try:
+            subs = json.loads(self.subscriptions_path.read_text(encoding="utf-8"))
+            if not isinstance(subs, list):
+                return
+            kept = [s for s in subs if not (isinstance(s, dict) and s.get("endpoint") in dead_endpoints)]
+            tmp = self.subscriptions_path.with_name(f".{self.subscriptions_path.name}.{os.getpid()}.tmp")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(kept, ensure_ascii=False, indent=2) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.subscriptions_path)
+        except OSError:
+            pass
+
     def _send_web_push(self, payload: dict[str, Any]) -> tuple[bool, str]:
-        vapid_key = os.environ.get("VAPID_PRIVATE_KEY", "").strip()
-        vapid_subject = os.environ.get("VAPID_SUBJECT", "").strip()
-        if not (vapid_key and vapid_subject and self.subscriptions_path.is_file()):
+        vapid_key = (os.environ.get("INFORADAR_VAPID_PRIVATE_KEY") or os.environ.get("VAPID_PRIVATE_KEY") or "").strip()
+        vapid_subject = (os.environ.get("INFORADAR_VAPID_SUBJECT") or os.environ.get("VAPID_SUBJECT") or "mailto:noreply@inforadar.local").strip()
+        if not (vapid_key and self.subscriptions_path.is_file()):
             return True, "webpush:skipped"
         try:
+            from py_vapid import Vapid  # type: ignore[import-untyped]
             from pywebpush import WebPushException, webpush  # type: ignore[import-untyped]
         except ImportError:
             return True, "webpush:unavailable"
+        try:
+            parsed_vapid: Any = Vapid.from_string(vapid_key)
+        except Exception:
+            parsed_vapid = vapid_key
         try:
             subs = json.loads(self.subscriptions_path.read_text(encoding="utf-8"))
         except (OSError, ValueError, json.JSONDecodeError):
@@ -117,6 +140,7 @@ class MainDeliveryAdapter:
             return True, "webpush:empty"
         sent = 0
         failed = 0
+        dead_endpoints: set[str] = set()
         data_str = json.dumps(
             {
                 "title": f"InfoRadar2 · {payload['slot']}",
@@ -132,13 +156,20 @@ class MainDeliveryAdapter:
                 webpush(
                     subscription_info=sub,
                     data=data_str,
-                    vapid_private_key=vapid_key,
+                    vapid_private_key=parsed_vapid,
                     vapid_claims={"sub": vapid_subject},
                     ttl=3600,
                 )
                 sent += 1
-            except (WebPushException, Exception):
+            except WebPushException as exc:
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if status in (404, 410) and isinstance(sub.get("endpoint"), str):
+                    dead_endpoints.add(str(sub["endpoint"]))
                 failed += 1
+            except Exception:
+                failed += 1
+        if dead_endpoints:
+            self._prune_subscriptions(dead_endpoints)
         return (failed == 0 or sent > 0), f"webpush:sent={sent},failed={failed}"
 
     def send_issue(self, issue: Issue, dest: str) -> tuple[bool, str]:

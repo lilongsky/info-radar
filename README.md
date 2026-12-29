@@ -242,7 +242,7 @@ uv run radar sync-and-cycle --env main --native --backup
 | **吞吐与并发** | `INFORADAR_BATCH_SEGMENTS` / `INFORADAR_BATCH_MAX_CHARS` / `INFORADAR_CLOUD_CONCURRENCY` | 盲读字符预算分批与并发上限（默认 `12` / `3200` / `6`） |
 | **采集与桥接** | `INFORADAR_NATIVE_COLLECT` / `INFORADAR_V1_DB` / `INFORADAR_LEGACY_DROPZONE_MIRROR` | 原生采集开关、可选只读 V1 桥接库与历史 Dropzone 只读镜像 |
 | **检索与 GPU** | `OLLAMA_BASE_URL` / `OLLAMA_EMBED_MODEL` / `HEAVY_GPU_LOCK_FILE` | 本地 `bge-m3` 向量配置与共享 GPU 互斥锁 |
-| **通知与备份** | `INFORADAR_NOTIFY_WEBHOOK_URL` / `DEADMAN_URL` / `INFORADAR_BACKUP_ENCRYPT_CMD` / `INFORADAR_NAS_BACKUP_DIR` | 可选 Webhook、空心跳 Dead-man、备份加密钩子与 NAS 异机镜像目录 |
+| **通知与备份** | `INFORADAR_NOTIFY_WEBHOOK_URL` / `DEADMAN_URL` / `VAPID_*` / `INFORADAR_BACKUP_ENCRYPT_CMD` / `INFORADAR_NAS_BACKUP_DIR` | 可选 Webhook、空心跳 Dead-man、Web Push VAPID 密钥（兼容 `INFORADAR_VAPID_*`）、备份加密钩子与 NAS 异机镜像目录 |
 
 ---
 

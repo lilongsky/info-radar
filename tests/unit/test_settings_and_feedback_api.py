@@ -326,6 +326,8 @@ def test_push_status_subscribe_unsubscribe_no_private_key_leak(tmp_path: Path, m
     import stat
 
     r_conn, d_conn, o_conn, rt = _build_runtime(tmp_path)
+    monkeypatch.delenv("VAPID_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("VAPID_PRIVATE_KEY", raising=False)
     monkeypatch.setenv("INFORADAR_VAPID_PUBLIC_KEY", "PUB_KEY_SAFE")
     monkeypatch.delenv("INFORADAR_VAPID_PRIVATE_KEY", raising=False)
     try:
@@ -338,6 +340,15 @@ def test_push_status_subscribe_unsubscribe_no_private_key_leak(tmp_path: Path, m
         assert st == 200 and ps["vapid_configured"] is True and ps["vapid_public_key"] == "PUB_KEY_SAFE"
         assert "TOP_SECRET_NEVER_EXPOSE" not in json.dumps(ps)
         assert ps["subscription_count"] == 0
+
+        # Plain VAPID_* aliases (V1 naming) also work identically without leaking private key
+        monkeypatch.delenv("INFORADAR_VAPID_PUBLIC_KEY", raising=False)
+        monkeypatch.delenv("INFORADAR_VAPID_PRIVATE_KEY", raising=False)
+        monkeypatch.setenv("VAPID_PUBLIC_KEY", "PUB_ALIAS_SAFE")
+        monkeypatch.setenv("VAPID_PRIVATE_KEY", "ALIAS_SECRET_NEVER_EXPOSE")
+        st_a, ps_a = _req("GET", "/api/push/status", None, rt)
+        assert st_a == 200 and ps_a["vapid_configured"] is True and ps_a["vapid_public_key"] == "PUB_ALIAS_SAFE"
+        assert "ALIAS_SECRET_NEVER_EXPOSE" not in json.dumps(ps_a)
 
         # Require https + keys.p256dh + keys.auth (#15)
         assert _req("POST", "/api/push/subscribe", {"endpoint": "http://push.example/1", "keys": {"p256dh": "p", "auth": "a"}}, rt)[0] == 400
@@ -355,6 +366,40 @@ def test_push_status_subscribe_unsubscribe_no_private_key_leak(tmp_path: Path, m
 
         st_del, del_res = _req("DELETE", "/api/push/subscribe", {"endpoint": "https://push.example/1"}, rt)
         assert st_del == 200 and del_res["removed"] == 1 and del_res["subscription_count"] == 0
+
+        # Verify MainDeliveryAdapter._send_web_push accepts VAPID_* alias & prunes 410 dead endpoint
+        import types
+        import sys
+        from inforadar.adapters.notify.main_delivery import MainDeliveryAdapter
+        subs_file = tmp_path / "push_subscriptions.json"
+        subs_file.write_text(json.dumps([
+            {"endpoint": "https://push.example/ok", "keys": {"p256dh": "p", "auth": "a"}},
+            {"endpoint": "https://push.example/gone", "keys": {"p256dh": "p", "auth": "a"}},
+        ]), encoding="utf-8")
+
+        class _FakeWebPushExc(Exception):
+            def __init__(self, code: int) -> None:
+                self.response = types.SimpleNamespace(status_code=code)
+
+        def _fake_webpush(**kw: Any) -> None:
+            if kw["subscription_info"]["endpoint"].endswith("/gone"):
+                raise _FakeWebPushExc(410)
+
+        fake_wp_mod = types.ModuleType("pywebpush")
+        fake_wp_mod.WebPushException = _FakeWebPushExc  # type: ignore[attr-defined]
+        fake_wp_mod.webpush = _fake_webpush  # type: ignore[attr-defined]
+        fake_vapid_mod = types.ModuleType("py_vapid")
+        fake_vapid_mod.Vapid = types.SimpleNamespace(from_string=lambda s: f"parsed:{len(s)}")  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "pywebpush", fake_wp_mod)
+        monkeypatch.setitem(sys.modules, "py_vapid", fake_vapid_mod)
+        monkeypatch.delenv("INFORADAR_VAPID_SUBJECT", raising=False)
+        monkeypatch.delenv("VAPID_SUBJECT", raising=False)
+        adapter = MainDeliveryAdapter(tmp_path)
+        ok_wp, tag_wp = adapter._send_web_push({"slot": "s1", "card_count": 1, "digest": "d", "issue_id": "i1"})
+        assert ok_wp is True and tag_wp == "webpush:sent=1,failed=1"
+        remaining = json.loads(subs_file.read_text(encoding="utf-8"))
+        assert [x["endpoint"] for x in remaining] == ["https://push.example/ok"]
+        assert stat.S_IMODE(subs_file.stat().st_mode) == 0o600
     finally:
         r_conn.close()
         d_conn.close()

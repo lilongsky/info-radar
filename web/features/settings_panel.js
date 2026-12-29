@@ -270,7 +270,8 @@ function buildPushGroup() {
     enableBtn.disabled = true;
     try {
       const perm = await Notification.requestPermission(); permVal.textContent = permissionLabel(); if (perm !== 'granted') return setStatus(statusEl, '未获得通知权限', 'warn');
-      const reg = await navigator.serviceWorker.getRegistration(); if (!reg) return setStatus(statusEl, '未检测到 Service Worker，请先启用 PWA 后重试', 'warn');
+      const reg = (await navigator.serviceWorker.getRegistration()) || (await navigator.serviceWorker.register('/sw.js'));
+      if (!reg) return setStatus(statusEl, '未检测到 Service Worker，请先启用 PWA 后重试', 'warn');
       const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(vapidKey) });
       await api.subscribePush(sub.toJSON()); setStatus(statusEl, '已开启推送通知', 'ok'); await load();
     } catch (err) { setStatus(statusEl, `订阅失败：${err.message}`, 'err'); } finally { enableBtn.disabled = !vapidKey; }
