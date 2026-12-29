@@ -12,24 +12,22 @@ from urllib.parse import parse_qs, unquote
 
 from inforadar.contracts.artifact import StorageTier
 from inforadar.contracts.intent import IntentKind
+from inforadar.entrypoints.http.dossiers_routes import dispatch_dossiers_route
+from inforadar.entrypoints.http.dream_routes import dispatch_dream_route
 from inforadar.entrypoints.http.platform_routes import dispatch_platform_route
-from inforadar.entrypoints.http.settings_routes import (
-    count_issues, count_vector_shards, daily_spend_micro,
-    dispatch_settings_route, handle_card_probe, resolve_ask_options,
-)
+from inforadar.entrypoints.http.settings_routes import count_issues, count_vector_shards, daily_spend_micro, dispatch_settings_route, handle_card_probe, resolve_ask_options
 from inforadar.entrypoints.http.sources_routes import dispatch_sources_route
 from inforadar.entrypoints.jobs import AppRuntime, create_watch_intent
 from inforadar.entrypoints.jobs_ops import get_sync_state
 from inforadar.usecases.ask import ask_radar
+from inforadar.usecases.compose_overview import build_issue_overview_payload, compute_card_rumor_status, compute_length_drift_notice
 from inforadar.usecases.probe import load_issue_probes
 
 
 def _parse_span(span: str) -> tuple[int, int] | None:
     parts = span.replace("..", ":").split(":")
-    if len(parts) != 2:
-        return None
     try:
-        return int(parts[0]), int(parts[1])
+        return (int(parts[0]), int(parts[1])) if len(parts) == 2 else None
     except ValueError:
         return None
 
@@ -96,16 +94,10 @@ def _artifact_display_text(rt: AppRuntime, art_a: int) -> tuple[str, dict[str, A
 def _issue_summary_dict(issue: Any) -> dict[str, Any]:
     if hasattr(issue, "card_count"):
         return {
-            "id": issue.id, "slot": issue.slot,
-            "kind": issue.kind.value if hasattr(issue.kind, "value") else str(issue.kind),
-            "mode": issue.mode.value if hasattr(issue.mode, "value") else str(issue.mode),
-            "at_ms": issue.at_ms, "card_count": int(issue.card_count), "digest": issue.digest,
+            "id": issue.id, "slot": issue.slot, "kind": issue.kind.value if hasattr(issue.kind, "value") else str(issue.kind),
+            "mode": issue.mode.value if hasattr(issue.mode, "value") else str(issue.mode), "at_ms": issue.at_ms, "card_count": int(issue.card_count), "digest": issue.digest,
         }
-    return {
-        "id": issue.id, "slot": issue.slot, "kind": issue.kind.value,
-        "mode": issue.recipe.mode.value, "at_ms": issue.at_ms,
-        "card_count": len(issue.cards), "digest": issue.digest,
-    }
+    return {"id": issue.id, "slot": issue.slot, "kind": issue.kind.value, "mode": issue.recipe.mode.value, "at_ms": issue.at_ms, "card_count": len(issue.cards), "digest": issue.digest}
 
 
 def _issue_detail_dict(issue: Any, rt: AppRuntime) -> dict[str, Any]:
@@ -141,6 +133,14 @@ def _issue_detail_dict(issue: Any, rt: AppRuntime) -> dict[str, Any]:
                     days_seen.add(f"{t.tm_year:04d}-{t.tm_mon:02d}-{t.tm_mday:02d}")
         if len(days_seen) >= 2:
             card["is_cross_day"] = True
+        if (rs := compute_card_rumor_status(str(card.get("tid") or ""), rt.derived_store)) is not None:
+            card["rumor_status"] = rs
+    try:
+        prior = [i for i in rt.radar_store.list_issues(limit=40) if getattr(i, "id", None) != issue.id]
+        drift_notice = compute_length_drift_notice(prior, raw.get("cards", ()), raw["mode"], rt.config, rt.clock.now_ms())
+    except Exception:
+        drift_notice = ""
+    raw["overview"] = build_issue_overview_payload(raw, length_drift_notice=drift_notice)
     return raw
 
 
@@ -200,18 +200,9 @@ def _handle_ask(rt: AppRuntime, body_bytes: bytes) -> tuple[int, dict[str, Any]]
         limit=limit, now_ms=rt.clock.now_ms(), effort_mode=effort_mode,
     )
     return 200, {
-        "query": ans.query, "answer": ans.answer, "degraded": ans.degraded,
-        "used_llm": ans.used_llm, "effort_used": ans.effort_used,
-        "vector_enabled": ans.vector_enabled, "local_evidence_protected": ans.local_evidence_protected,
-        "suggested_watch_query": ans.suggested_watch_query,
-        "hits": [
-            {
-                "kind": h.kind, "ref_id": h.ref_id, "source": h.source, "channel": h.channel,
-                "scope": h.scope, "posted_ms": h.posted_ms, "snippet": h.snippet, "score": h.score,
-                "artifact_a": h.artifact_a, "issue_id": h.issue_id, "card_id": h.card_id,
-            }
-            for h in ans.hits
-        ],
+        "query": ans.query, "answer": ans.answer, "degraded": ans.degraded, "used_llm": ans.used_llm, "effort_used": ans.effort_used,
+        "vector_enabled": ans.vector_enabled, "local_evidence_protected": ans.local_evidence_protected, "suggested_watch_query": ans.suggested_watch_query,
+        "hits": [{"kind": h.kind, "ref_id": h.ref_id, "source": h.source, "channel": h.channel, "scope": h.scope, "posted_ms": h.posted_ms, "snippet": h.snippet, "score": h.score, "artifact_a": h.artifact_a, "issue_id": h.issue_id, "card_id": h.card_id} for h in ans.hits],
     }
 
 
@@ -250,7 +241,7 @@ def _handle_bootstrap(rt: AppRuntime, qs: dict[str, list[str]]) -> tuple[int, di
     return 200, {
         "status": _status_dict(rt), "mode": mode, "modes_available": modes, "primary_cadence_mode": primary,
         "issues": summaries, "active_issue": _issue_detail_dict(active_issue, rt) if active_issue is not None else None,
-        "sync": get_sync_state(),
+        "sync": get_sync_state(rt),
     }
 
 
@@ -260,12 +251,9 @@ def handle_api_request(
 ) -> tuple[int, dict[str, Any]]:
     """Dispatch `/api/*` request and return (http_status, json_payload)."""
     qs, upper_method = parse_qs(query_string), method.upper()
-    if (d := dispatch_settings_route(upper_method, path, query_string, body_bytes, rt)) is not None:
-        return d
-    if (d := dispatch_sources_route(upper_method, path, query_string, body_bytes, rt, headers=headers)) is not None:
-        return d
-    if (d := dispatch_platform_route(upper_method, path, query_string, body_bytes, rt)) is not None:
-        return d
+    for d in (dispatch_settings_route(upper_method, path, query_string, body_bytes, rt), dispatch_sources_route(upper_method, path, query_string, body_bytes, rt, headers=headers), dispatch_dossiers_route(upper_method, path, query_string, body_bytes, rt), dispatch_dream_route(upper_method, path, query_string, body_bytes, rt), dispatch_platform_route(upper_method, path, query_string, body_bytes, rt)):
+        if d is not None:
+            return d
     if upper_method == "GET" and path == "/api/bootstrap":
         return _handle_bootstrap(rt, qs)
     if upper_method == "GET" and path == "/api/health":
@@ -323,7 +311,10 @@ def handle_api_request(
                 val = json.loads(rec.value) if rec.value else {}
             except json.JSONDecodeError:
                 val = {"query": rec.value}
-            watches.append({"i": rec.i, "target": rec.target, "at_ms": rec.at_ms, "expires_ms": rec.expires_ms, "value": val})
+            match_fn = getattr(rt.derived_store, "list_matches_for_target", None)
+            matches = list(match_fn(rec.target, limit=20)) if callable(match_fn) else []
+            recent = [{"match_id": m.match_id, "obs_id": m.obs_id, "segment_id": m.segment_id, "score": m.score, "rationale": m.rationale, "matched_terms": list(m.matched_terms), "created_ms": m.created_ms} for m in matches[:5]]
+            watches.append({"i": rec.i, "target": rec.target, "at_ms": rec.at_ms, "expires_ms": rec.expires_ms, "value": val, "match_count": len(matches), "recent_matches": recent})
         return 200, {"watches": watches}
 
     if upper_method == "POST" and path == "/api/watches":

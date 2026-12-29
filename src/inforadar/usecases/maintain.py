@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import datetime
 import gzip
+import json
+import os
+import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +14,7 @@ from pathlib import Path
 from inforadar.contracts.artifact import ArtifactEnvelope, ArtifactScope, StorageTier
 from inforadar.contracts.config import RuntimeConfig
 from inforadar.contracts.coverage import CoverageStatus, SentinelSnapshot, SourceCoverage
+from inforadar.contracts.observation import Observation
 from inforadar.domain.admission import segment_artifact
 from inforadar.domain.budget import detect_model_degradation, detect_silent_undercollection
 from inforadar.domain.tokenizer import tokenize_for_fts
@@ -32,9 +37,7 @@ class MaintenanceReport:
 
 
 def _iter_artifact_pages(
-    radar_store: RadarStorePort,
-    page_size: int = 1000,
-    max_known_ms: int | None = None,
+    radar_store: RadarStorePort, page_size: int = 1000, max_known_ms: int | None = None,
 ) -> Iterator[Sequence[ArtifactEnvelope]]:
     """Iterate artifacts via keyset pagination to bound memory usage."""
     page_fn = getattr(radar_store, "list_artifacts_page", None)
@@ -59,12 +62,9 @@ def _iter_artifact_pages(
 
 
 def archive_cold_artifacts(
-    radar_store: RadarStorePort,
-    clock: ClockPort,
-    config: RuntimeConfig,
+    radar_store: RadarStorePort, clock: ClockPort, config: RuntimeConfig,
     archive_writer: Callable[[int, str], str] | None = None,
-    archive_dir: Path | None = None,
-    observations_archived: bool = False,
+    archive_dir: Path | None = None, observations_archived: bool = False,
 ) -> MaintenanceReport:
     """Archive >120d hot artifacts safely without ever stubbing cited or private-by-default items."""
     now_ms = clock.now_ms()
@@ -110,10 +110,8 @@ def archive_cold_artifacts(
 
 
 def gc_unreferenced_media(
-    radar_store: RadarStorePort,
-    derived_store: DerivedStorePort,
-    object_store: ObjectStorePort,
-    candidate_hashes: Sequence[str],
+    radar_store: RadarStorePort, derived_store: DerivedStorePort,
+    object_store: ObjectStorePort, candidate_hashes: Sequence[str],
 ) -> int:
     """Delete unreferenced media objects while protecting any cited artifact's media."""
 
@@ -163,11 +161,8 @@ def rebuild_derived_from_ledger(
 
 
 def audit_health_and_sentinel(
-    ops_store: OpsStorePort,
-    clock: ClockPort,
-    config: RuntimeConfig,
-    sources: Sequence[str],
-    current_sentinel: SentinelSnapshot | None = None,
+    ops_store: OpsStorePort, clock: ClockPort, config: RuntimeConfig,
+    sources: Sequence[str], current_sentinel: SentinelSnapshot | None = None,
     baseline_sentinel: SentinelSnapshot | None = None,
     wal_checkpoint_fn: Callable[[], None] | None = None,
 ) -> MaintenanceReport:
@@ -200,14 +195,11 @@ def audit_health_and_sentinel(
 
 
 def summarize_coverage_snapshot(
-    ops_store: OpsStorePort,
-    clock: ClockPort,
-    sources: Sequence[str],
+    ops_store: OpsStorePort, clock: ClockPort, sources: Sequence[str],
     extra_sources: Sequence[SourceCoverage] = (),
 ) -> tuple[SourceCoverage, ...]:
     """Assemble latest SourceCoverage snapshot per source for Coverage receipt bar."""
-    now_ms = clock.now_ms()
-    since_ms = max(0, now_ms - _MS_PER_DAY)
+    since_ms = max(0, clock.now_ms() - _MS_PER_DAY)
     bridge_hist = ops_store.list_source_health("v1_bridge", since_ms)
     bridge_ok = bool(bridge_hist and bridge_hist[-1].status == CoverageStatus.COMPLETE)
     out: dict[str, SourceCoverage] = {}
@@ -216,21 +208,122 @@ def summarize_coverage_snapshot(
         if hist:
             out[src] = hist[-1]
         elif bridge_ok:
-            out[src] = SourceCoverage(
-                source=src,
-                channel="*",
-                status=CoverageStatus.COMPLETE,
-                collected_count=0,
-                note="近 24 小时正常（本窗口暂无新条目）",
-            )
+            out[src] = SourceCoverage(source=src, channel="*", status=CoverageStatus.COMPLETE, collected_count=0, note="近 24 小时正常（本窗口暂无新条目）")
         else:
-            out[src] = SourceCoverage(
-                source=src,
-                channel="*",
-                status=CoverageStatus.PARTIAL,
-                collected_count=0,
-                note="本周期未记录采样健康度",
-            )
+            out[src] = SourceCoverage(source=src, channel="*", status=CoverageStatus.PARTIAL, collected_count=0, note="本周期未记录采样健康度")
     for extra in extra_sources:
         out[extra.source] = extra
     return tuple(out.values())
+
+
+def _iter_observations_window(
+    derived_store: DerivedStorePort, since_ms: int, until_ms: int | None = None, page_size: int = 500,
+) -> Iterator[Observation]:
+    """Yield observations created at >= since_ms (and < until_ms if provided)."""
+    page_fn = getattr(derived_store, "list_recent_observations_page", None)
+    if not callable(page_fn):
+        for obs in derived_store.list_recent_observations(since_ms=since_ms, limit=5000):
+            if obs.created_ms >= since_ms and (until_ms is None or obs.created_ms < until_ms):
+                yield obs
+        return
+    before_ms: int | None = None
+    before_id = ""
+    while True:
+        page = list(page_fn(since_ms=since_ms, before_ms=before_ms, before_obs_id=before_id, limit=page_size))
+        if not page:
+            break
+        for obs in page:
+            if obs.created_ms >= since_ms and (until_ms is None or obs.created_ms < until_ms):
+                yield obs
+        if len(page) < page_size:
+            break
+        last = page[-1]
+        if before_ms == last.created_ms and before_id == last.obs_id:
+            break
+        before_ms, before_id = last.created_ms, last.obs_id
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False) as fh:
+            tmp_path = fh.name
+            os.chmod(tmp_path, 0o600)
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def archive_observations_monthly(
+    derived_store: DerivedStorePort, archive_dir: Path, now_ms: int, *, lookback_days: int = 180,
+) -> dict[str, int]:
+    """Deduplicate and atomically merge observations into UTC YYYY-MM .jsonl.gz files (0o600)."""
+    since_ms = max(0, int(now_ms) - max(1, int(lookback_days)) * _MS_PER_DAY)
+    grouped: dict[str, dict[str, str]] = {}
+    for obs in _iter_observations_window(derived_store, since_ms):
+        dt = datetime.datetime.fromtimestamp(obs.created_ms / 1000.0, tz=datetime.timezone.utc)
+        month_key = f"{dt.year:04d}-{dt.month:02d}"
+        grouped.setdefault(month_key, {})[obs.obs_id] = obs.model_dump_json()
+
+    obs_dir = Path(archive_dir) / "observations"
+    months_written = 0
+    newly_archived = 0
+    for month_key in sorted(grouped):
+        target = obs_dir / f"{month_key}.jsonl.gz"
+        existing: dict[str, str] = {}
+        if target.is_file():
+            for line in gzip.decompress(target.read_bytes()).decode("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    oid = str(json.loads(line).get("obs_id") or "")
+                except ValueError:
+                    continue
+                if oid:
+                    existing[oid] = line
+        added = 0
+        for oid, payload in grouped[month_key].items():
+            if oid not in existing:
+                existing[oid] = payload
+                added += 1
+        if added > 0:
+            body = ("\n".join(existing[k] for k in sorted(existing)) + "\n").encode("utf-8")
+            _atomic_write_bytes(target, gzip.compress(body, compresslevel=6))
+            months_written += 1
+            newly_archived += added
+    return {"months_written": months_written, "observations_archived": newly_archived}
+
+
+def compute_sentinel_snapshot(
+    derived_store: DerivedStorePort, window_day: str, *, since_ms: int, until_ms: int, source_type: str = "all",
+) -> SentinelSnapshot:
+    """Compute structural output metrics for model degradation sentinel auditing."""
+    obs_list = list(_iter_observations_window(derived_store, since_ms, until_ms))
+    if not obs_list:
+        return SentinelSnapshot(
+            window_day=window_day, source_type=source_type,
+            voices_per_1k_segments=0.0, rebuttal_ratio=0.0,
+            multi_speaker_retention=0.0, unknown_ratio=0.0,
+        )
+    seg_count = max(1, len({o.segment_id for o in obs_list}))
+    total_obs = float(len(obs_list))
+    total_voices = sum(len(o.voices) for o in obs_list)
+    rebuttals = sum(1 for o in obs_list if any(v.dispute.strip() for v in o.voices))
+    multi_spk = sum(1 for o in obs_list if len({v.speaker_id or v.speaker_role.value for v in o.voices}) >= 2)
+    unknowns = sum(1 for o in obs_list if any(u != "local_scope_cloud_blocked" for u in o.unknowns))
+    return SentinelSnapshot(
+        window_day=window_day, source_type=source_type,
+        voices_per_1k_segments=(total_voices / float(seg_count)) * 1000.0,
+        rebuttal_ratio=min(1.0, rebuttals / total_obs),
+        multi_speaker_retention=min(1.0, multi_spk / total_obs),
+        unknown_ratio=min(1.0, unknowns / total_obs),
+    )

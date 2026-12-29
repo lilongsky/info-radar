@@ -212,8 +212,8 @@ def _run_shard(
             system_prompt,
             payload,
             quarantine_key=f"discover:{batch_hash}",
-            max_tokens=8192,
-            reasoning_effort=client.resolve_effort("low"),
+            max_tokens=16384,
+            reasoning_effort=client.resolve_effort("none"),
         )
     except LocalScopeCloudLeakError:
         raise
@@ -254,7 +254,7 @@ def llm_discover_topics(
     existing_topics: Sequence[Topic],
     now_ms: int,
     *,
-    batch_size: int = 35,
+    batch_size: int = 15,
     max_workers: int = 6,
     consolidate_threshold: int = _CONSOLIDATE_THRESHOLD,
 ) -> tuple[tuple[Topic, ...], dict[str, str]]:

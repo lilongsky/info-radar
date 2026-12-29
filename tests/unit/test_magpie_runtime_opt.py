@@ -350,7 +350,7 @@ def test_two_pass_discover_phase2_fixes_and_synthesis_citation_filter() -> None:
             return True
 
         def complete_json(self, system_prompt: str, payload: Mapping[str, Any], **kwargs: Any) -> dict[str, Any]:
-            expected_effort = "high" if "proposed_topics" in payload else "low"
+            expected_effort = "high" if "proposed_topics" in payload else "none"
             assert kwargs.get("reasoning_effort") == expected_effort
             if "proposed_topics" in payload:
                 with self.lock:

@@ -21,7 +21,7 @@ from inforadar.domain.tokenizer import tokenize_for_fts
 from inforadar.entrypoints.cli import build_cli_parser, dispatch_cli
 from inforadar.entrypoints.jobs import AppRuntime, MutableReplayClock
 from inforadar.usecases.ingest import ingest_from_source
-from inforadar.usecases.maintain import archive_cold_artifacts
+from inforadar.usecases.maintain_ops import run_full_maintenance
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -43,7 +43,7 @@ from inforadar.adapters.sqlite import (  # noqa: E402
 from inforadar.adapters.v1_bridge import V1BridgeSource, V1HindsightInspectionAdapter  # noqa: E402
 from inforadar.adapters.v1_bridge.config_import import import_v1_source_config  # noqa: E402
 from inforadar.adapters.vision import ContentAddressedObjectStore  # noqa: E402
-from ops.backup import prune_old_backups, run_backup  # noqa: E402
+from ops.backup import _shell_encrypt_hook, prune_old_backups, run_backup, sync_snapshot_to_nas  # noqa: E402
 from ops.restore_drill import run_restore_drill  # noqa: E402
 
 DEFAULT_DATA_PARENT = Path(
@@ -53,7 +53,7 @@ DEFAULT_V1_DB = Path(os.environ.get("INFORADAR_V1_DB", str(Path.home() / "info-r
 _USER_SETTINGS_ALLOWLIST = frozenset({
     "cadence_modes", "primary_cadence_mode", "digest_am_hour", "digest_pm_hour",
     "tz_offset_hours", "daily_budget_usd_micro", "max_cards_per_issue",
-    "max_alert_cards_per_issue", "dynamic_effort_enabled",
+    "max_alert_cards_per_issue", "dynamic_effort_enabled", "enable_daytime_alerts", "read_only_when_due",
 })
 
 
@@ -132,6 +132,13 @@ class OpsBudgetAdapter:
             return self._ops.is_quarantined(key)
 
 
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(os.environ.get(name, "").strip() or default)))
+    except ValueError:
+        return default
+
+
 def _sqlite_open_opts(db_path: Path, role: str, for_server: bool) -> dict[str, Any]:
     """Per-role SQLite memory sizing with mmap_size=0 on /Volumes/ to prevent USB-C SIGBUS."""
     mmap_bytes = 0 if str(db_path.resolve()).startswith("/Volumes/") else 33554432
@@ -153,16 +160,18 @@ def build_runtime(
     resolved_root = Path(data_root) if data_root is not None else (Path(env_root) if env_root else (DEFAULT_DATA_PARENT / env))
     derived_override = os.environ.get("INFORADAR_DERIVED_DIR", "").strip()
     derived_root = Path(derived_override) if derived_override else resolved_root
-    tz_raw = os.environ.get("INFORADAR_TZ_OFFSET_HOURS", "0").strip()
-    try:
-        tz_offset = max(-12, min(14, int(tz_raw)))
-    except ValueError:
-        tz_offset = 0
     is_main = env == "main"
     default_cfg = RuntimeConfig()
     modes = (default_cfg.primary_cadence_mode,) if is_main else default_cfg.cadence_modes
     config = _apply_user_settings_overlay(
-        RuntimeConfig(env="main" if is_main else "shadow", tz_offset_hours=tz_offset, cadence_modes=modes),
+        RuntimeConfig(
+            env="main" if is_main else "shadow",
+            tz_offset_hours=_env_int("INFORADAR_TZ_OFFSET_HOURS", 0, -12, 14),
+            cadence_modes=modes,
+            batch_segments=_env_int("INFORADAR_BATCH_SEGMENTS", default_cfg.batch_segments, 1, 32),
+            batch_max_chars=_env_int("INFORADAR_BATCH_MAX_CHARS", default_cfg.batch_max_chars, 400, 16000),
+            cloud_gateway_concurrency=_env_int("INFORADAR_CLOUD_CONCURRENCY", default_cfg.cloud_gateway_concurrency, 1, 16),
+        ),
         resolved_root,
     )
     clock: Any = MutableReplayClock() if replay_clock else SystemClock()
@@ -222,9 +231,11 @@ def build_runtime(
 
     def _backup_fn() -> dict[str, Any]:
         backup_root = resolved_root / "backups"
-        manifest = run_backup(resolved_root, backup_root)
+        enc_cmd = os.environ.get("INFORADAR_BACKUP_ENCRYPT_CMD", "").strip()
+        manifest = run_backup(resolved_root, backup_root, encrypt_fn=_shell_encrypt_hook(enc_cmd) if enc_cmd else None)
         pruned = prune_old_backups(backup_root, keep=config.backup_keep_snapshots)
-        return {**dataclasses.asdict(manifest), "pruned_backups": pruned}
+        nas_res = sync_snapshot_to_nas(Path(manifest.snapshot_dir), os.environ.get("INFORADAR_NAS_BACKUP_DIR", "").strip() or None)
+        return {**dataclasses.asdict(manifest), "pruned_backups": pruned, "nas_sync": nas_res}
 
     def _restore_drill_fn(snapshot_dir: str | None) -> dict[str, Any]:
         snap = Path(snapshot_dir) if snapshot_dir else Path(run_backup(resolved_root, resolved_root / "backups").snapshot_dir)
@@ -267,12 +278,8 @@ def build_runtime(
         return (busy, log_frames, ckpt_frames)
 
     def _maintain_fn() -> dict[str, Any]:
-        assert radar_store is not None
-        rep = archive_cold_artifacts(radar_store, clock, config, archive_dir=resolved_root / "archive")
-        compacted = vector_store.compact_all_deltas() if vector_store is not None else 0
-        ckpt = list(_wal_checkpoint_fn())
-        pruned = prune_old_backups(resolved_root / "backups", keep=config.backup_keep_snapshots)
-        return {"archived_cold": rep.archived_cold, "pruned_stub": rep.pruned_stub, "vectors_compacted": compacted, "wal_checkpoint": ckpt, "pruned_backups": pruned}
+        assert radar_store is not None and derived_store is not None and ops_store is not None
+        return run_full_maintenance(radar_store, derived_store, ops_store, object_store, clock, config, data_root=resolved_root, vector_store=vector_store, wal_checkpoint_fn=_wal_checkpoint_fn, prune_backups_fn=lambda: prune_old_backups(resolved_root / "backups", keep=config.backup_keep_snapshots))
 
     def _v1_config_importer(*, dry_run: bool = True, v1_db_path: str | None = None, v1_config_dir: str | None = None, constitution_path: str | None = None) -> Any:
         assert source_config_store is not None

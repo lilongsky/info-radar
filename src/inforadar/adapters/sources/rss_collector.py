@@ -31,7 +31,7 @@ from inforadar.ports.source_config import SourceConfigStorePort
 _MAX_FEED_BYTES = 12_000_000
 _MAX_ENTRIES_PER_FEED = 100
 _MAX_SEEN_IDS = 500
-_DEFAULT_RSS_SOURCES = ("rss", "wechat_mp", "rsshub")
+_DEFAULT_RSS_SOURCES = ("rss", "wechat_mp", "rsshub", "coolapk")
 _CURSOR_PREFIX = "cursor:rss:"
 
 

@@ -13,17 +13,10 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from pydantic import ValidationError
 
-from inforadar.contracts.sources import (
-    ChannelRuleRecord,
-    SourceFeedRecord,
-)
-from inforadar.usecases.collect_native import (
-    get_collect_state,
-    ingest_direct_payload,
-    run_v1_config_import,
-    start_native_collect_async,
-)
+from inforadar.contracts.sources import ChannelRuleRecord, SourceFeedRecord
+from inforadar.usecases.collect_native import get_collect_state, ingest_direct_payload, run_v1_config_import, start_native_collect_async
 from inforadar.usecases.constitution import read_constitution, write_constitution
+from inforadar.usecases.constitution_sync import sync_constitution_to_intents
 
 _VALID_FEED_TIERS = frozenset({"high", "normal", "muted"})
 _VALID_RULE_KINDS = frozenset({"tier", "blacklist"})
@@ -270,12 +263,7 @@ def _handle_collect(method: str, path: str, body_bytes: bytes, rt: Any) -> tuple
 
 
 def dispatch_sources_route(
-    method: str,
-    path: str,
-    query_string: str,
-    body_bytes: bytes,
-    rt: Any,
-    headers: Mapping[str, str] | None = None,
+    method: str, path: str, query_string: str, body_bytes: bytes, rt: Any, headers: Mapping[str, str] | None = None,
 ) -> tuple[int, dict[str, Any]] | None:
     """Dispatch Phase 2 source config, constitution, email, ingest, collect, and health routes."""
     qs = parse_qs(query_string)
@@ -292,7 +280,10 @@ def dispatch_sources_route(
         if "content" not in payload or not isinstance(payload["content"], str):
             return 400, {"error": "content must be a string"}
         try:
-            return 200, write_constitution(rt.data_root, payload["content"], now_ms=rt.clock.now_ms())
+            res = write_constitution(rt.data_root, payload["content"], now_ms=rt.clock.now_ms())
+            if getattr(rt, "radar_store", None) is not None:
+                res["intents_synced"] = sync_constitution_to_intents(rt.radar_store, getattr(rt, "derived_store", None), rt.clock, res["content"])
+            return 200, res
         except ValueError as exc:
             return 400, {"error": str(exc)}
     if path == "/api/email/actions" or path.startswith("/api/email/actions/"):

@@ -13,6 +13,7 @@ import os
 import plistlib
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -22,7 +23,7 @@ from xml.sax.saxutils import escape as xml_escape
 DISKUTIL_BIN = "/usr/sbin/diskutil"
 PLUTIL_BIN = "/usr/bin/plutil"
 LAUNCHCTL_BIN = "/bin/launchctl"
-MANAGED_PLISTS = ("com.inforadar2.main.plist", "com.inforadar2.server.plist")
+MANAGED_PLISTS = ("com.inforadar2.main.plist", "com.inforadar2.server.plist", "com.inforadar2.maintain.plist")
 _PLACEHOLDER_RE = re.compile(r"__[A-Z0-9_]+__")
 
 
@@ -137,6 +138,16 @@ def _render_plist(template_path: Path, tokens: Dict[str, str]) -> str:
     return text
 
 
+def _resolve_uv_bin() -> Path:
+    preferred = Path("/opt/homebrew/bin/uv")
+    if preferred.is_file() and os.access(preferred, os.X_OK):
+        return preferred
+    found = shutil.which("uv")
+    if found:
+        return Path(found)
+    raise SetupError("uv executable not found (checked /opt/homebrew/bin/uv and PATH)")
+
+
 def _run_checked(cmd: Sequence[str], label: str, timeout: int = 30) -> subprocess.CompletedProcess:
     proc = subprocess.run(list(cmd), capture_output=True, text=True, check=False, timeout=timeout)
     if proc.returncode != 0:
@@ -200,10 +211,11 @@ def setup_production(args: argparse.Namespace) -> Dict[str, object]:
     env_wrapper = support_dir / "run_with_env.sh"
     _atomic_write_text(env_wrapper, _build_run_with_env_script(magpie_settings, support_dir / "env.local", log_dir), 0o700)
 
+    uv_bin = _resolve_uv_bin()
     tokens = {
         "__HOME__": str(home), "__REPO_ROOT__": str(repo_root),
         "__DATA_ROOT__": str(data_root), "__V1_DB__": str(v1_db),
-        "__SUPPORT_DIR__": str(support_dir),
+        "__SUPPORT_DIR__": str(support_dir), "__UV_BIN__": str(uv_bin),
     }
     rendered_paths = []
     for name in MANAGED_PLISTS:

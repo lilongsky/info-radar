@@ -184,10 +184,9 @@ class DerivedStorePort(Protocol):
 
     def save_intent_matches(self, matches: Sequence[IntentMatch]) -> None: ...
 
-    def list_matches_for_observations(
-        self,
-        obs_ids: Sequence[str],
-    ) -> Sequence[IntentMatch]: ...
+    def list_matches_for_observations(self, obs_ids: Sequence[str]) -> Sequence[IntentMatch]: ...
+
+    def list_matches_for_target(self, target: str, limit: int = 20) -> Sequence[IntentMatch]: ...
 
     def link_topic_member(
         self,
@@ -257,68 +256,37 @@ class DerivedStorePort(Protocol):
 class OpsStorePort(Protocol):
     """Semantic interface to ops.sqlite for spend reservations, health, and quarantine."""
 
-    def hold_spend(
-        self,
-        spend_id: str,
-        day: str,
-        env: str,
-        model: str,
-        held_usd_micro: int,
-        created_ms: int,
-    ) -> None: ...
+    def hold_spend(self, spend_id: str, day: str, env: str, model: str, held_usd_micro: int, created_ms: int) -> None: ...
 
-    def reserve_spend_if_allowed(
-        self,
-        spend_id: str,
-        day: str,
-        env: str,
-        model: str,
-        held_usd_micro: int,
-        daily_limit_usd_micro: int,
-        created_ms: int,
-    ) -> bool: ...
+    def reserve_spend_if_allowed(self, spend_id: str, day: str, env: str, model: str, held_usd_micro: int, daily_limit_usd_micro: int, created_ms: int) -> bool: ...
 
-    def settle_spend(
-        self,
-        spend_id: str,
-        paid_usd_micro: int,
-        settled_ms: int,
-    ) -> None: ...
+    def settle_spend(self, spend_id: str, paid_usd_micro: int, settled_ms: int) -> None: ...
 
     def get_daily_spend_usd_micro(self, day: str) -> int: ...
 
-    def record_source_health(
-        self,
-        snapshot: SourceCoverage,
-        recorded_ms: int,
-    ) -> None: ...
+    def record_source_health(self, snapshot: SourceCoverage, recorded_ms: int) -> None: ...
 
-    def list_source_health(
-        self,
-        source: str,
-        since_ms: int,
-    ) -> Sequence[SourceCoverage]: ...
+    def list_source_health(self, source: str, since_ms: int) -> Sequence[SourceCoverage]: ...
 
-    def record_quarantine_strike(
-        self,
-        key: str,
-        error: str,
-        now_ms: int,
-        max_strikes: int = 3,
-    ) -> QuarantineState: ...
+    def record_quarantine_strike(self, key: str, error: str, now_ms: int, max_strikes: int = 3) -> QuarantineState: ...
 
     def is_quarantined(self, key: str) -> bool: ...
 
     def record_sentinel_metric(self, snapshot: SentinelSnapshot) -> None: ...
 
+    def list_sentinel_metrics(self, source_type: str | None = None, limit: int = 30) -> Sequence[SentinelSnapshot]: ...
+
     def get_alert_state(self, alert_key: str) -> tuple[str, int] | None: ...
 
-    def set_alert_state(
-        self,
-        alert_key: str,
-        state: str,
-        updated_ms: int,
-    ) -> None: ...
+    def list_alert_states(self) -> Sequence[tuple[str, str, int]]: ...
+
+    def set_alert_state(self, alert_key: str, state: str, updated_ms: int) -> None: ...
+
+    def release_stale_held_spends(self, older_than_ms: int, settled_ms: int) -> int: ...
+
+    def count_quarantined(self) -> int: ...
+
+    def clear_stale_quarantine(self, prefix: str | None = None, older_than_ms: int | None = None) -> int: ...
 
 
 class ObjectStorePort(Protocol):

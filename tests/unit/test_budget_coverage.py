@@ -14,7 +14,7 @@ from inforadar.domain.budget import (
 
 
 def test_budget_circuit_breaker_tiers() -> None:
-    cfg = RuntimeConfig(daily_budget_usd_micro=1_000_000, budget_warn_pct=80)
+    cfg = RuntimeConfig(daily_budget_usd_micro=1_000_000, budget_warn_pct=80, batch_segments=4)
     # <= 80% normal
     d_norm = evaluate_budget(500_000, 100_000, cfg, for_backfill=True)
     assert d_norm.allowed is True

@@ -202,7 +202,11 @@ function buildConstitutionGroup() {
     setStatus(statusEl, '正在保存宪法…', 'warn');
     try {
       const res = await sourcesApi.saveConstitution(textarea.value);
-      setStatus(statusEl, `已原子保存（${res.bytes ?? byteLength(textarea.value)} 字节）`, 'ok');
+      const s = res?.intents_synced;
+      const msg = s && typeof s === 'object'
+        ? `已原子保存并同步规则（新增 ${s.imported ?? 0} / 更新退役 ${s.retired ?? 0} / 匹配 ${s.matches_recorded ?? 0} 条）`
+        : `已原子保存（${res.bytes ?? byteLength(textarea.value)} 字节）`;
+      setStatus(statusEl, msg, 'ok');
     } catch (err) {
       setStatus(statusEl, `保存失败：${err.message}`, 'err');
     } finally {

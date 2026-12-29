@@ -9,6 +9,7 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="stylesheet" href="/styles.css" />
   <link rel="stylesheet" href="/settings.css" />
+  <link rel="stylesheet" href="/topics.css" />
   <link rel="modulepreload" href="/pages/app.js" />
   <link rel="modulepreload" href="/api/client.js" />
   <link rel="modulepreload" href="/ui/components.js" />
@@ -28,6 +29,7 @@
 
       <nav class="nav-tabs" aria-label="主视图切换">
         <button type="button" class="tab-btn is-active" data-tab="issues">今日刊物</button>
+        <button type="button" class="tab-btn" data-tab="topics">专题</button>
         <button type="button" class="tab-btn" data-tab="ask">问雷达</button>
         <button type="button" class="tab-btn" data-tab="watches">短期盯梢</button>
         <button type="button" class="tab-btn" data-tab="hindsight">复盘</button>
@@ -61,6 +63,10 @@
             <div class="skeleton-line is-short"></div>
           </div>
         </div>
+      </section>
+
+      <section id="tab-topics" class="tab-panel">
+        <div id="topics-container"></div>
       </section>
 
       <section id="tab-ask" class="tab-panel">

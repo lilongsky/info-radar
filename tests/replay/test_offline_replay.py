@@ -112,7 +112,7 @@ def _make_runtime(tmp_path: Path) -> tuple[AppRuntime, RecordedOfflineReader, li
     clock = MutableReplayClock(1765742400000)
     reader = RecordedOfflineReader(clock, FIXTURES_DIR / "recorded_observations.json")
     delivery = ShadowSink(data_root / "reports" / "shadow_outbox.jsonl")
-    config = RuntimeConfig(env="shadow")
+    config = RuntimeConfig(env="shadow", enable_daytime_alerts=True)
 
     rt = AppRuntime(
         env="shadow", data_root=data_root, web_root=Path(__file__).resolve().parents[2] / "web",

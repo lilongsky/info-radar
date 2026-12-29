@@ -41,6 +41,8 @@ _WRITE_PREFIXES = (
     "/api/telegram/accounts",
     "/api/telegram/channels",
     "/api/xiaohongshu/config",
+    "/api/dossiers",
+    "/api/dream",
 )
 
 

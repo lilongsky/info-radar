@@ -7,7 +7,7 @@ import sqlite3
 from collections.abc import Sequence
 from typing import Any
 
-from inforadar.adapters.sqlite.connection import transaction
+from inforadar.adapters.sqlite.connection import _conn_lock, transaction
 from inforadar.adapters.sqlite.source_config_extra import SourceConfigExtraMixin, utc_now_iso
 from inforadar.contracts.sources import (
     ChannelRuleKind,
@@ -124,13 +124,15 @@ class SqliteSourceConfigStore(SourceConfigExtraMixin):
         if enabled_only:
             clauses.append("enabled = 1")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        rows = self._conn.execute(
-            f"SELECT * FROM source_feed {where} ORDER BY source ASC, feed_key ASC;", params,
-        ).fetchall()
+        with _conn_lock(self._conn):
+            rows = self._conn.execute(
+                f"SELECT * FROM source_feed {where} ORDER BY source ASC, feed_key ASC;", params,
+            ).fetchall()
         return tuple(_to_feed(r) for r in rows)
 
     def get_source_feed(self, feed_id: str) -> SourceFeedRecord | None:
-        row = self._conn.execute("SELECT * FROM source_feed WHERE id = ?;", (feed_id,)).fetchone()
+        with _conn_lock(self._conn):
+            row = self._conn.execute("SELECT * FROM source_feed WHERE id = ?;", (feed_id,)).fetchone()
         return _to_feed(row) if row is not None else None
 
     def delete_source_feed(self, feed_id: str) -> bool:
@@ -172,9 +174,10 @@ class SqliteSourceConfigStore(SourceConfigExtraMixin):
             clauses.append("(LOWER(channel_id) LIKE ? OR LOWER(channel_name) LIKE ? OR LOWER(reason) LIKE ?)")
             params.extend([q, q, q])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        rows = self._conn.execute(
-            f"SELECT * FROM channel_rule {where} ORDER BY rule_kind ASC, source ASC, channel_id ASC;", params,
-        ).fetchall()
+        with _conn_lock(self._conn):
+            rows = self._conn.execute(
+                f"SELECT * FROM channel_rule {where} ORDER BY rule_kind ASC, source ASC, channel_id ASC;", params,
+            ).fetchall()
         return tuple(_to_rule(r) for r in rows)
 
     def delete_channel_rule(self, source: str, channel_id: str, rule_kind: ChannelRuleKind) -> bool:
@@ -186,10 +189,11 @@ class SqliteSourceConfigStore(SourceConfigExtraMixin):
         return cur.rowcount > 0
 
     def is_channel_blacklisted(self, source: str, channel_id: str) -> bool:
-        row = self._conn.execute(
-            "SELECT 1 FROM channel_rule WHERE source=? AND channel_id=? AND rule_kind='blacklist' LIMIT 1;",
-            (source, channel_id),
-        ).fetchone()
+        with _conn_lock(self._conn):
+            row = self._conn.execute(
+                "SELECT 1 FROM channel_rule WHERE source=? AND channel_id=? AND rule_kind='blacklist' LIMIT 1;",
+                (source, channel_id),
+            ).fetchone()
         return row is not None
 
     def upsert_platform_account(self, account: PlatformAccountRecord) -> PlatformAccountRecord:
@@ -230,13 +234,15 @@ class SqliteSourceConfigStore(SourceConfigExtraMixin):
         if enabled_only:
             clauses.append("enabled = 1")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        rows = self._conn.execute(
-            f"SELECT * FROM platform_account {where} ORDER BY platform ASC, account_id ASC;", params,
-        ).fetchall()
+        with _conn_lock(self._conn):
+            rows = self._conn.execute(
+                f"SELECT * FROM platform_account {where} ORDER BY platform ASC, account_id ASC;", params,
+            ).fetchall()
         return tuple(_to_account(r) for r in rows)
 
     def get_platform_account(self, account_id: str) -> PlatformAccountRecord | None:
-        row = self._conn.execute("SELECT * FROM platform_account WHERE account_id = ?;", (account_id,)).fetchone()
+        with _conn_lock(self._conn):
+            row = self._conn.execute("SELECT * FROM platform_account WHERE account_id = ?;", (account_id,)).fetchone()
         return _to_account(row) if row is not None else None
 
     def delete_platform_account(self, account_id: str) -> bool:
@@ -283,10 +289,11 @@ class SqliteSourceConfigStore(SourceConfigExtraMixin):
         if enabled_only:
             clauses.append("enabled = 1")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        rows = self._conn.execute(
-            f"SELECT * FROM telegram_channel {where} ORDER BY account_id ASC, title ASC, channel_id ASC;",
-            params,
-        ).fetchall()
+        with _conn_lock(self._conn):
+            rows = self._conn.execute(
+                f"SELECT * FROM telegram_channel {where} ORDER BY account_id ASC, title ASC, channel_id ASC;",
+                params,
+            ).fetchall()
         return tuple(_to_tg_channel(r) for r in rows)
 
     def delete_telegram_channel(self, account_id: str, channel_id: str) -> bool:

@@ -63,7 +63,7 @@ _KW_SPLIT_RE = re.compile(r"[,，;；、\s]+")
 _SETTINGS_ALLOWLIST = frozenset({
     "cadence_modes", "primary_cadence_mode", "digest_am_hour", "digest_pm_hour",
     "tz_offset_hours", "daily_budget_usd_micro", "max_cards_per_issue",
-    "max_alert_cards_per_issue", "dynamic_effort_enabled",
+    "max_alert_cards_per_issue", "dynamic_effort_enabled", "enable_daytime_alerts", "read_only_when_due",
 })
 
 
@@ -155,6 +155,8 @@ def _settings_payload(rt: AppRuntime) -> dict[str, Any]:
         "daily_budget_usd_micro": None if raw_budget is None else int(raw_budget),
         "max_cards_per_issue": int(cfg.max_cards_per_issue), "max_alert_cards_per_issue": int(cfg.max_alert_cards_per_issue),
         "dynamic_effort_enabled": bool(cfg.dynamic_effort_enabled),
+        "enable_daytime_alerts": bool(getattr(cfg, "enable_daytime_alerts", False)),
+        "read_only_when_due": bool(getattr(cfg, "read_only_when_due", True)),
         "runtime_info": {
             "env": rt.env, "model": str(ask_opts.get("model") or ""),
             "reasoning_levels": list(ask_opts.get("reasoning_levels") or ()),
@@ -195,10 +197,11 @@ def _validate_settings_update(payload: dict[str, Any], current_cfg: Any) -> tupl
         if bval is not None and (not _is_int(bval) or bval < 0):
             return None, "daily_budget_usd_micro must be null or a non-negative integer"
         validated["daily_budget_usd_micro"] = bval
-    if "dynamic_effort_enabled" in payload:
-        if not isinstance(payload["dynamic_effort_enabled"], bool):
-            return None, "dynamic_effort_enabled must be a boolean"
-        validated["dynamic_effort_enabled"] = payload["dynamic_effort_enabled"]
+    for bkey in ("dynamic_effort_enabled", "enable_daytime_alerts", "read_only_when_due"):
+        if bkey in payload:
+            if not isinstance(payload[bkey], bool):
+                return None, f"{bkey} must be a boolean"
+            validated[bkey] = payload[bkey]
     return validated, None
 
 
@@ -337,7 +340,7 @@ def dispatch_settings_route(method: str, path: str, query_string: str, body_byte
     if method == "GET" and path == "/api/sources":
         return _handle_sources(rt)
     if path == "/api/actions/sync" and method in {"GET", "POST"}:
-        return _handle_trigger_sync(rt, body_bytes) if method == "POST" else (200, get_sync_state())
+        return _handle_trigger_sync(rt, body_bytes) if method == "POST" else (200, get_sync_state(rt))
     if path == "/api/push/status" and method == "GET":
         return handle_push_request("GET", query_string, body_bytes, rt)
     return handle_push_request(method, query_string, body_bytes, rt) if (path == "/api/push/subscribe" and method in {"POST", "DELETE"}) else None

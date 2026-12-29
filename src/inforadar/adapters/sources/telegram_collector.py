@@ -19,15 +19,16 @@ from inforadar.adapters.sources.telegram_auth import (
     TelegramAuthError, ensure_session_permissions, parse_api_id,
     parse_proxy_url, redact_phone, session_path, validate_account_id,
 )
+from inforadar.adapters.sources.telegram_pacing import (
+    TelegramPacingConfig, compute_fetch_limit, is_flood_wait,
+    load_pacing_config, passes_initial_lookback, rotate_channels, rr_cursor_key,
+)
 from inforadar.contracts.artifact import ArtifactBody, ArtifactEnvelope, ArtifactScope, StorageTier
 from inforadar.contracts.sources import TelegramChannelRecord
 from inforadar.ports.source_config import SourceConfigStorePort
 
-TG_SOURCE = "tg_group"
-BURST_MAX_GAP_MS = 10 * 60 * 1000  # 10 minutes
-BURST_MAX_ITEM_CHARS = 160
-BURST_MAX_TOTAL_CHARS = 1200
-
+TG_SOURCE, BURST_MAX_GAP_MS = "tg_group", 10 * 60 * 1000
+BURST_MAX_ITEM_CHARS, BURST_MAX_TOTAL_CHARS = 160, 1200
 _TG_HEADLINE_MARKERS = ("#", "【", "「", "⚡", "✖️", "📰", "网友投稿")
 _URL_RE = re.compile(r"(?:https?://|www\.|t\.me/)", re.IGNORECASE)
 _URL_ENTITY_NAMES = frozenset({"MessageEntityUrl", "MessageEntityTextUrl"})
@@ -37,7 +38,6 @@ _NUMBERED_LIST_RE = re.compile(r"^\s*(?:\d+[.、)）]|[一二三四五六七八�
 @dataclass(frozen=True, slots=True)
 class TelegramCollectResult:
     """CollectResult-compatible outcome with deferred cursor updates."""
-
     source: str = "telegram"
     artifacts: tuple[ArtifactEnvelope, ...] = ()
     fetched_count: int = 0
@@ -49,7 +49,6 @@ class TelegramCollectResult:
 @dataclass(frozen=True)
 class RawTelegramMessage:
     """Normalized read-only Telegram message snapshot."""
-
     account_id: str
     channel_id: str
     channel_kind: str  # "group" | "channel"
@@ -64,12 +63,8 @@ class RawTelegramMessage:
     has_url_entity: bool = False
 
 
-def _now_ms() -> int:
-    return int(time.time() * 1000)
-
-
-def cursor_key(account_id: str, channel_id: str) -> str:
-    return f"tg:{account_id}:{channel_id}:last_msg_id"
+def _now_ms() -> int: return int(time.time() * 1000)
+def cursor_key(account_id: str, channel_id: str) -> str: return f"tg:{account_id}:{channel_id}:last_msg_id"
 
 
 def _compute_uid(channel: str, native_id: str, body: ArtifactBody) -> str:
@@ -78,10 +73,7 @@ def _compute_uid(channel: str, native_id: str, body: ArtifactBody) -> str:
         "title": body.title or "", "text": body.text, "author": body.author or "",
         "url": body.url or "", "canonical_url": body.canonical_url or "",
         "quote_text": body.quote_text or "", "subtitles": list(body.subtitles),
-        "hot_comments": [
-            {"id": c.comment_id, "author": c.author, "text": c.text, "likes": c.likes}
-            for c in body.hot_comments
-        ],
+        "hot_comments": [{"id": c.comment_id, "author": c.author, "text": c.text, "likes": c.likes} for c in body.hot_comments],
         "danmaku": list(body.danmaku), "ocr_texts": list(body.ocr_texts),
     }
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -97,15 +89,12 @@ def is_burst_candidate(msg: RawTelegramMessage) -> bool:
     text = (msg.text or "").strip()
     if not text or len(text) > BURST_MAX_ITEM_CHARS or "\n\n" in text or text.count("\n") > 1:
         return False
-    if _URL_RE.search(text) or any(m in text for m in _TG_HEADLINE_MARKERS) or _NUMBERED_LIST_RE.search(text):
-        return False
-    return True
+    return not (_URL_RE.search(text) or any(m in text for m in _TG_HEADLINE_MARKERS) or _NUMBERED_LIST_RE.search(text))
 
 
 def _format_burst_line(msg: RawTelegramMessage) -> str:
     stamp = datetime.fromtimestamp(msg.posted_ms / 1000.0, tz=timezone.utc).strftime("%m-%d %H:%M") if msg.posted_ms is not None else "--:--"
-    author = (msg.sender_name or msg.sender_id or "anon").strip()
-    return f"[{stamp} {author}] {(msg.text or '').strip()}"
+    return f"[{stamp} {(msg.sender_name or msg.sender_id or 'anon').strip()}] {(msg.text or '').strip()}"
 
 
 def _to_envelope(group: Sequence[RawTelegramMessage], known_ms: int) -> ArtifactEnvelope:
@@ -120,14 +109,10 @@ def _to_envelope(group: Sequence[RawTelegramMessage], known_ms: int) -> Artifact
         text = "\n".join(_format_burst_line(m) for m in group)
         posted = [m.posted_ms for m in group if m.posted_ms is not None]
         reply_to, posted_ms = None, (min(posted) if posted else None)
-    body = ArtifactBody(
-        text=text, author=author, url=first.url, canonical_url=first.url,
-        reply_to_native_id=reply_to, channel_kind=first.channel_kind,
-    )
+    body = ArtifactBody(text=text, author=author, url=first.url, canonical_url=first.url, reply_to_native_id=reply_to, channel_kind=first.channel_kind)
     return ArtifactEnvelope(
-        uid=_compute_uid(first.channel_id, native_id, body),
-        source=TG_SOURCE, channel=first.channel_id, native_id=native_id, rev=1,
-        posted_ms=posted_ms, received_ms=known_ms, known_ms=known_ms,
+        uid=_compute_uid(first.channel_id, native_id, body), source=TG_SOURCE, channel=first.channel_id,
+        native_id=native_id, rev=1, posted_ms=posted_ms, received_ms=known_ms, known_ms=known_ms,
         scope=scope, storage=StorageTier.HOT, fmt=1, body=body,
     )
 
@@ -141,7 +126,6 @@ def group_tg_bursts(
     slots: list[list[RawTelegramMessage]] = []
     active: list[RawTelegramMessage] | None = None
     active_chars = 0
-
     for msg in sorted(messages, key=lambda m: (m.channel_id, m.msg_id)):
         if not is_burst_candidate(msg):
             active, active_chars = None, 0
@@ -149,14 +133,9 @@ def group_tg_bursts(
             continue
         line_len = len(_format_burst_line(msg))
         if (
-            active is None
-            or active[0].channel_id != msg.channel_id
-            or active[0].account_id != msg.account_id
-            or active[0].sender_id != msg.sender_id
-            or active[0].posted_ms is None
-            or msg.posted_ms is None
-            or abs(msg.posted_ms - active[0].posted_ms) > max_gap_ms
-            or active_chars + 1 + line_len > max_total_chars
+            active is None or active[0].channel_id != msg.channel_id or active[0].account_id != msg.account_id
+            or active[0].sender_id != msg.sender_id or active[0].posted_ms is None or msg.posted_ms is None
+            or abs(msg.posted_ms - active[0].posted_ms) > max_gap_ms or active_chars + 1 + line_len > max_total_chars
         ):
             active, active_chars = [msg], line_len
             slots.append(active)
@@ -256,12 +235,11 @@ class TelegramCollector:
         )
 
     def _is_blacklisted(self, channel: TelegramChannelRecord) -> bool:
-        for src in (TG_SOURCE, "telegram"):
-            if self._store.is_channel_blacklisted(src, channel.channel_id):
-                return True
-            if channel.username and self._store.is_channel_blacklisted(src, channel.username):
-                return True
-        return False
+        return any(
+            self._store.is_channel_blacklisted(src, cid)
+            for src in (TG_SOURCE, "telegram")
+            for cid in ((channel.channel_id, channel.username) if channel.username else (channel.channel_id,))
+        )
 
     def _build_client(self, account_id: str) -> Any:
         acct = validate_account_id(account_id)
@@ -272,69 +250,98 @@ class TelegramCollector:
         sess = ensure_session_permissions(session_path(self._data_dir, acct, session_name=sname))
         return self._client_factory(sess, parse_api_id(self._api_id_raw), self._api_hash, parse_proxy_url(self._proxy_url))
 
+    async def _fetch_channel(
+        self, client: Any, acct: str, ch: TelegramChannelRecord, *, sem: asyncio.Semaphore,
+        abort: asyncio.Event, fetch_limit: int, min_id: int, known_ms: int, pacing: TelegramPacingConfig,
+    ) -> tuple[str, int, int, list[RawTelegramMessage], str | None, bool]:
+        if abort.is_set() or fetch_limit <= 0:
+            return ch.channel_id, min_id, min_id, [], None, False
+        async with sem:
+            if abort.is_set():
+                return ch.channel_id, min_id, min_id, [], None, False
+            try:
+                raw_msgs = await client.get_messages(_resolve_peer_arg(ch.channel_id), limit=max(1, fetch_limit), min_id=min_id, reverse=(min_id > 0))
+            except Exception as exc:
+                if is_flood_wait(exc):
+                    abort.set()
+                return ch.channel_id, min_id, min_id, [], f"{acct}:{ch.channel_id}:{type(exc).__name__}", True
+        parsed, max_id, cutoff_ms = [], min_id, pacing.initial_lookback_ms
+        for m in sorted((m for m in (raw_msgs or []) if isinstance(getattr(m, "id", None), int)), key=lambda m: m.id):
+            if m.id <= min_id:
+                continue
+            max_id = max(max_id, m.id)
+            norm = _normalize_telethon_message(acct, ch, m)
+            if norm is None or (min_id == 0 and not passes_initial_lookback(norm.posted_ms, known_ms=known_ms, lookback_ms=cutoff_ms)):
+                continue
+            parsed.append(norm)
+        return ch.channel_id, min_id, max_id, parsed, None, True
+
     async def collect_account(
-        self, account_id: str, *, limit_per_channel: int = 100, remaining_budget: int | None = None,
+        self, account_id: str, *, limit_per_channel: int | None = None, remaining_budget: int | None = None,
         cursor_updates: dict[str, str] | None = None, errors: list[str] | None = None,
     ) -> list[ArtifactEnvelope]:
-        """Collect oldest-first new messages per channel with per-channel error isolation."""
-        acct = validate_account_id(account_id)
-        channels = [c for c in self._store.list_telegram_channels(account_id=acct, enabled_only=True) if not self._is_blacklisted(c)]
+        """Collect new messages with round-robin order, bounded concurrency, and FloodWait stop."""
+        acct, pacing = validate_account_id(account_id), load_pacing_config()
+        eff_limit = pacing.limit_per_channel if limit_per_channel is None else max(1, limit_per_channel)
+        enabled = [c for c in self._store.list_telegram_channels(account_id=acct, enabled_only=True) if not self._is_blacklisted(c)]
+        channels = rotate_channels(enabled, self._store.get_collector_kv(rr_cursor_key(acct)))
         if not channels:
             return []
         known_ms, envelopes = _now_ms(), []
+        sem, abort = asyncio.Semaphore(pacing.channel_concurrency), asyncio.Event()
         client = self._build_client(acct)
         await client.connect()
         try:
+            tasks = []
             for ch in channels:
-                left = limit_per_channel if remaining_budget is None else min(limit_per_channel, max(0, remaining_budget - len(envelopes)))
-                if left <= 0:
-                    break
-                ck = cursor_key(acct, ch.channel_id)
-                raw_cursor = self._store.get_collector_kv(ck)
+                raw_cursor = self._store.get_collector_kv(cursor_key(acct, ch.channel_id))
                 min_id = int(raw_cursor) if raw_cursor and raw_cursor.isdigit() else 0
-                try:
-                    raw_msgs = await client.get_messages(_resolve_peer_arg(ch.channel_id), limit=max(1, left), min_id=min_id, reverse=(min_id > 0))
-                except Exception as exc:
-                    if errors is not None:
-                        errors.append(f"{acct}:{ch.channel_id}:{type(exc).__name__}")
+                flim = compute_fetch_limit(min_id=min_id, default_limit=eff_limit, pacing=pacing, remaining_budget=remaining_budget)
+                tasks.append(self._fetch_channel(client, acct, ch, sem=sem, abort=abort, fetch_limit=flim, min_id=min_id, known_ms=known_ms, pacing=pacing))
+            last_scanned: str | None = None
+            for cid, min_id, max_id, parsed, err, attempted in await asyncio.gather(*tasks):
+                if attempted:
+                    last_scanned = cid
+                if err is not None:
+                    if errors is not None: errors.append(err)
                     continue
-                parsed, max_id = [], min_id
-                for m in sorted((m for m in (raw_msgs or []) if isinstance(getattr(m, "id", None), int)), key=lambda m: m.id):
-                    if m.id <= min_id:
-                        continue
-                    max_id = max(max_id, m.id)
-                    if (norm := _normalize_telethon_message(acct, ch, m)) is not None:
-                        parsed.append(norm)
+                if remaining_budget is not None and len(envelopes) >= remaining_budget:
+                    continue
                 if parsed:
-                    envelopes.extend(group_tg_bursts(parsed, known_ms=known_ms))
+                    batch = group_tg_bursts(parsed, known_ms=known_ms)
+                    envelopes.extend(batch[:max(0, remaining_budget - len(envelopes))] if remaining_budget is not None else batch)
                 if cursor_updates is not None and max_id > min_id:
-                    cursor_updates[ck] = str(max_id)
+                    cursor_updates[cursor_key(acct, cid)] = str(max_id)
+            if cursor_updates is not None and last_scanned is not None:
+                cursor_updates[rr_cursor_key(acct)] = last_scanned
         finally:
             await client.disconnect()
         return envelopes
 
     async def collect_all_with_cursors(self, *, limit: int = 200) -> TelegramCollectResult:
-        out: list[ArtifactEnvelope] = []
-        errors: list[str] = []
-        cursors: dict[str, str] = {}
-        for acct in self._store.list_platform_accounts(platform="telegram", enabled_only=True):
-            remaining = max(0, limit - len(out))
-            if remaining <= 0:
-                break
+        pacing = load_pacing_config()
+        accounts = list(self._store.list_platform_accounts(platform="telegram", enabled_only=True))
+        if not accounts or limit <= 0:
+            return TelegramCollectResult(source="telegram")
+        per_acct = limit if len(accounts) == 1 else max(1, limit // len(accounts))
+
+        async def _run_one(acct_id: str) -> tuple[list[ArtifactEnvelope], dict[str, str], list[str]]:
+            ac, ae = {}, []
             try:
-                out.extend(await self.collect_account(
-                    acct.account_id, limit_per_channel=min(remaining, 100),
-                    remaining_budget=remaining, cursor_updates=cursors, errors=errors,
-                ))
+                envs = await self.collect_account(acct_id, limit_per_channel=min(per_acct, pacing.limit_per_channel), remaining_budget=per_acct, cursor_updates=ac, errors=ae)
+                return envs, ac, ae
             except Exception as exc:
-                errors.append(f"{acct.account_id}:{type(exc).__name__}")
+                ae.append(f"{acct_id}:{type(exc).__name__}")
+                return [], ac, ae
+
+        out, errors, cursors = [], [], {}
+        for envs, ac, ae in await asyncio.gather(*(_run_one(a.account_id) for a in accounts)):
+            out.extend(envs); cursors.update(ac); errors.extend(ae)
         return TelegramCollectResult(source="telegram", artifacts=tuple(out), fetched_count=len(out), errors=tuple(errors), cursor_updates=cursors)
 
     def _run_sync(self, coro: Any) -> Any:
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return asyncio.run(coro)
+        try: asyncio.get_running_loop()
+        except RuntimeError: return asyncio.run(coro)
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(asyncio.run, coro).result()
 

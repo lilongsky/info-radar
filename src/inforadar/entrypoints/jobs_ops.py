@@ -15,8 +15,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
 
+from inforadar.entrypoints.sync_progress import clear_sync_progress, read_sync_progress, should_run_cycle_backup, write_sync_progress
 from inforadar.usecases.ask import AskAnswer, ask_radar
-from inforadar.usecases.compose import import_constitution_intents
+from inforadar.usecases.constitution import write_constitution
+from inforadar.usecases.constitution_sync import merge_v1_preferences_into_constitution, sync_constitution_to_intents
 from inforadar.usecases.maintain import archive_cold_artifacts
 
 _SYNC_LOCK = threading.Lock()
@@ -63,9 +65,24 @@ def reset_sync_state() -> None:
         _SYNC_STATE.update(_SYNC_EMPTY)
 
 
-def get_sync_state() -> dict[str, Any]:
+def get_sync_state(rt: Any = None) -> dict[str, Any]:
     with _SYNC_LOCK:
-        return dict(_SYNC_STATE)
+        state = dict(_SYNC_STATE)
+    if rt is not None and getattr(rt, "data_root", None) is not None:
+        now_ms = rt.clock.now_ms() if getattr(rt, "clock", None) is not None else 0
+        progress = read_sync_progress(rt.data_root, now_ms=now_ms)
+        state["progress"] = progress
+        if not state["running"] and progress and progress.get("active"):
+            fd = _try_acquire_flock(_resolve_sync_lock_path(rt))
+            if fd is None:
+                state["running"] = True
+                state["scheduled"] = True
+            else:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+    return state
 
 
 def _resolve_sync_lock_path(rt: Any) -> Path:
@@ -101,14 +118,13 @@ def _find_radar_cli() -> str | None:
 
 def _run_sync_worker(rt: Any, flock_fd: int, v1_db: str, respect_schedule: bool, force_publish: bool, native_mode: bool = False) -> None:
     try:
-        local_day = local_day_str(rt.clock.now_ms(), int(getattr(rt.config, "tz_offset_hours", 0)))
         bridge_mod = getattr(rt.bridge_v1_fn, "__module__", "")
         radar_bin = _find_radar_cli() if bridge_mod.startswith("inforadar.bootstrap") else None
         if radar_bin and (Path(rt.data_root) / "radar.sqlite").is_file():
             cmd = [radar_bin, "sync-and-cycle", "--env", str(rt.env), "--data-root", str(rt.data_root)]
             cmd.extend(["--native"] if native_mode else ["--v1-db", v1_db, "--since-days", "2", "--limit", "5000"])
             if force_publish:
-                cmd.extend(["--day", local_day])
+                cmd.append("--force-publish")
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, check=False)
             if proc.returncode != 0:
                 raise RuntimeError((proc.stderr or proc.stdout or f"radar exit {proc.returncode}")[:300])
@@ -116,15 +132,20 @@ def _run_sync_worker(rt: Any, flock_fd: int, v1_db: str, respect_schedule: bool,
         else:
             from inforadar.entrypoints.jobs import run_cycle
             write_lock = getattr(rt, "write_lock", None) or threading.RLock()
-            with write_lock:
-                if native_mode:
-                    from inforadar.usecases.collect_native import run_native_collectors
-                    res = {"native_collect": run_native_collectors(getattr(rt, "native_collectors", None) or {}, radar_store=rt.radar_store, ops_store=rt.ops_store, clock=rt.clock, config=rt.config, source_config_store=getattr(rt, "source_config_store", None))}
-                else:
-                    res = {"bridge": rt.bridge_v1_fn(v1_db, 2, 5000)}
-                res["cycle"] = run_cycle(rt, day_label=(local_day if force_publish else None), respect_schedule=respect_schedule)
-                if rt.wal_checkpoint_fn is not None:
-                    res["wal_checkpoint"] = list(rt.wal_checkpoint_fn())
+            started_ms = rt.clock.now_ms()
+            try:
+                with write_lock:
+                    if native_mode:
+                        from inforadar.usecases.collect_native import run_native_collectors
+                        res = {"native_collect": run_native_collectors(getattr(rt, "native_collectors", None) or {}, radar_store=rt.radar_store, ops_store=rt.ops_store, clock=rt.clock, config=rt.config, source_config_store=getattr(rt, "source_config_store", None))}
+                    else:
+                        res = {"bridge": rt.bridge_v1_fn(v1_db, 2, 5000)}
+                    local_day = local_day_str(started_ms, int(getattr(rt.config, "tz_offset_hours", 0)))
+                    res["cycle"] = run_cycle(rt, day_label=(local_day if force_publish else None), respect_schedule=(respect_schedule and not force_publish), force_publish=force_publish, progress_root=rt.data_root, started_ms=started_ms)
+                    if rt.wal_checkpoint_fn is not None:
+                        res["wal_checkpoint"] = list(rt.wal_checkpoint_fn())
+            finally:
+                clear_sync_progress(rt.data_root, now_ms=rt.clock.now_ms())
         with _SYNC_LOCK:
             _SYNC_STATE.update({"running": False, "last_finished_ms": rt.clock.now_ms(), "last_result": res, "last_error": None})
     except Exception as exc:
@@ -190,15 +211,12 @@ def handle_push_request(method: str, query_string: str, body_bytes: bytes, rt: A
     return 200, {"unsubscribed": True, "removed": len(subs) - len(kept), "subscription_count": len(kept)}
 
 
-def import_v1_intents(
-    rt: Any,
-    constitution_path: str | Path,
-    *,
-    owner: str = "user",
-) -> dict[str, Any]:
-    """Idempotently import V1 constitution.md rules into Intent ledger (never triggers BlindRead)."""
-    text = Path(constitution_path).read_text(encoding="utf-8")
-    return import_constitution_intents(rt.radar_store, rt.clock, text, owner=owner)
+def import_v1_intents(rt: Any, constitution_path: str | Path, *, owner: str = "user") -> dict[str, Any]:
+    """Merge V1 constitution + active preferences, persist locally, and sync custom_* intents."""
+    merged_text = merge_v1_preferences_into_constitution(Path(constitution_path))
+    if getattr(rt, "data_root", None) is not None:
+        write_constitution(rt.data_root, merged_text, now_ms=rt.clock.now_ms())
+    return sync_constitution_to_intents(rt.radar_store, getattr(rt, "derived_store", None), rt.clock, merged_text, owner=owner)
 
 
 def run_index_vectors(rt: Any, *, limit: int = 5000) -> dict[str, Any]:
@@ -235,94 +253,90 @@ def run_ask_query(
     return ask_radar(**kwargs)
 
 
-def run_ask_command(
-    rt: Any,
-    *,
-    query: str,
-    limit: int = 8,
-    effort: str = "auto",
-) -> dict[str, Any]:
+def run_ask_command(rt: Any, *, query: str, limit: int = 8, effort: str = "auto") -> dict[str, Any]:
     """Execute Ask Radar from CLI and return JSON-serializable response payload."""
     ans = run_ask_query(rt, query=query, limit=limit, effort_mode=effort)
     return {
-        "query": ans.query,
-        "answer": ans.answer,
-        "degraded": ans.degraded,
-        "used_llm": bool(getattr(ans, "used_llm", False)),
-        "effort_used": str(getattr(ans, "effort_used", "")),
+        "query": ans.query, "answer": ans.answer, "degraded": ans.degraded,
+        "used_llm": bool(getattr(ans, "used_llm", False)), "effort_used": str(getattr(ans, "effort_used", "")),
         "vector_enabled": bool(getattr(ans, "vector_enabled", False)),
         "local_evidence_protected": bool(getattr(ans, "local_evidence_protected", False)),
         "suggested_watch_query": str(getattr(ans, "suggested_watch_query", "")),
-        "hits": [
-            {
-                "kind": h.kind,
-                "ref_id": h.ref_id,
-                "source": h.source,
-                "snippet": h.snippet,
-                "score": h.score,
-                "artifact_a": getattr(h, "artifact_a", None),
-                "issue_id": getattr(h, "issue_id", None),
-                "card_id": getattr(h, "card_id", None),
-                "channel": getattr(h, "channel", ""),
-                "scope": getattr(h, "scope", "public"),
-            }
-            for h in ans.hits
-        ],
+        "hits": [{"kind": h.kind, "ref_id": h.ref_id, "source": h.source, "snippet": h.snippet, "score": h.score, "artifact_a": getattr(h, "artifact_a", None), "issue_id": getattr(h, "issue_id", None), "card_id": getattr(h, "card_id", None), "channel": getattr(h, "channel", ""), "scope": getattr(h, "scope", "public")} for h in ans.hits],
     }
 
 
 def sync_and_cycle(
-    rt: Any,
-    *,
-    v1_db: str,
-    since_days: int = 2,
-    limit: int = 5000,
-    day_label: str | None = None,
-    constitution_path: str | None = None,
-    backup: bool = False,
-    deterministic_only: bool = False,
+    rt: Any, *, v1_db: str, since_days: int = 2, limit: int = 5000, day_label: str | None = None,
+    constitution_path: str | None = None, backup: bool = False, deterministic_only: bool = False,
+    force_publish: bool = False, started_ms: int | None = None, emit_progress: bool = False,
     run_cycle_fn: Any = None,
 ) -> dict[str, Any]:
     """Run optional constitution import -> V1 read-only bridge -> cycle -> WAL checkpoint -> optional backup."""
     result: dict[str, Any] = {}
-    if constitution_path:
-        result["constitution"] = import_v1_intents(rt, constitution_path)
+    t0 = int(started_ms if started_ms is not None else rt.clock.now_ms())
+    try:
+        if emit_progress:
+            write_sync_progress(rt.data_root, active=True, stage="collecting", label="采集信源中", detail="同步 V1 数据库", started_ms=t0, now_ms=rt.clock.now_ms())
+        if constitution_path:
+            result["constitution"] = import_v1_intents(rt, constitution_path)
+        result["bridge"] = rt.bridge_v1_fn(v1_db, since_days, limit)
+        if run_cycle_fn is None:
+            from inforadar.entrypoints.jobs import run_cycle
+            run_cycle_fn = run_cycle
+        params = inspect.signature(run_cycle_fn).parameters
+        kwargs: dict[str, Any] = {"day_label": day_label, "deterministic_only": deterministic_only, "respect_schedule": (day_label is None and not force_publish)}
+        if "force_publish" in params:
+            kwargs["force_publish"] = force_publish
+        if emit_progress and "progress_root" in params:
+            kwargs["progress_root"] = rt.data_root
+            kwargs["started_ms"] = t0
+        result["cycle"] = run_cycle_fn(rt, **kwargs)
+        skipped_read = bool(result["cycle"].get("skipped_before_read"))
+        if emit_progress:
+            write_sync_progress(rt.data_root, active=True, stage="finalizing", label="收尾与备份中", detail="WAL 检查点" if skipped_read else "压缩向量 / WAL 检查点", started_ms=t0, now_ms=rt.clock.now_ms())
+        vec_store = getattr(rt, "vector_store", None)
+        if not skipped_read and vec_store is not None and callable(getattr(vec_store, "compact_all_deltas", None)):
+            result["vectors_compacted"] = int(vec_store.compact_all_deltas())
+        if rt.wal_checkpoint_fn is not None:
+            result["wal_checkpoint"] = list(rt.wal_checkpoint_fn())
+        if backup:
+            if not should_run_cycle_backup(rt.data_root, result["cycle"], now_ms=rt.clock.now_ms(), interval_hours=int(getattr(rt.config, "collect_only_backup_interval_hours", 12))):
+                result["backup"] = {"status": "skipped_collect_only"}
+            else:
+                backup_fn = getattr(rt, "backup_fn", None)
+                result["backup"] = backup_fn() if callable(backup_fn) else {"status": "unavailable"}
+        ping_fn = getattr(rt.delivery, "ping_deadman", None)
+        if callable(ping_fn) and not result["cycle"].get("budget_halted", False):
+            dm_ok, dm_tag = ping_fn()
+            result["deadman"] = {"ok": dm_ok, "receipt": dm_tag}
+        return result
+    finally:
+        if emit_progress:
+            clear_sync_progress(rt.data_root, now_ms=rt.clock.now_ms())
 
-    result["bridge"] = rt.bridge_v1_fn(v1_db, since_days, limit)
-    if run_cycle_fn is None:
-        from inforadar.entrypoints.jobs import run_cycle
-        run_cycle_fn = run_cycle
-    result["cycle"] = run_cycle_fn(
-        rt, day_label=day_label, deterministic_only=deterministic_only,
-        respect_schedule=(day_label is None),
+
+def run_dream(rt: Any, *, lookback_days: int = 14, proposal_ttl_days: int = 7, deterministic_only: bool = False) -> dict[str, Any]:
+    """Generate bounded dreaming proposals without auto-applying any intent."""
+    from inforadar.usecases.dream import run_dreaming
+    return run_dreaming(
+        rt.radar_store, rt.derived_store, rt.clock, rt.config, data_root=Path(rt.data_root),
+        lookback_days=lookback_days, proposal_ttl_days=proposal_ttl_days,
+        synthesizer=None if deterministic_only else getattr(rt, "synthesizer", None), owner="user",
     )
 
-    vec_store = getattr(rt, "vector_store", None)
-    if vec_store is not None and callable(getattr(vec_store, "compact_all_deltas", None)):
-        result["vectors_compacted"] = int(vec_store.compact_all_deltas())
 
-    if rt.wal_checkpoint_fn is not None:
-        result["wal_checkpoint"] = list(rt.wal_checkpoint_fn())
-
-    if backup:
-        backup_fn = getattr(rt, "backup_fn", None)
-        result["backup"] = backup_fn() if callable(backup_fn) else {"status": "unavailable"}
-
-    ping_fn = getattr(rt.delivery, "ping_deadman", None)
-    if callable(ping_fn) and not result["cycle"].get("budget_halted", False):
-        dm_ok, dm_tag = ping_fn()
-        result["deadman"] = {"ok": dm_ok, "receipt": dm_tag}
-
-    return result
-
-
-def run_maintain(rt: Any) -> dict[str, Any]:
+def run_maintain(rt: Any, *, with_dream: bool = False) -> dict[str, Any]:
     """Run cold gzip archival, vector compaction, 3-DB WAL truncate checkpoint, and backup pruning."""
     fn = getattr(rt, "maintain_fn", None)
     if callable(fn):
-        return dict(fn())
-    rep = archive_cold_artifacts(rt.radar_store, rt.clock, rt.config, archive_dir=rt.data_root / "archive")
-    vec_store = getattr(rt, "vector_store", None)
-    compacted = int(vec_store.compact_all_deltas()) if (vec_store is not None and callable(getattr(vec_store, "compact_all_deltas", None))) else 0
-    ckpt = list(rt.wal_checkpoint_fn()) if rt.wal_checkpoint_fn is not None else [0, 0, 0]
-    return {"archived_cold": rep.archived_cold, "pruned_stub": rep.pruned_stub, "vectors_compacted": compacted, "wal_checkpoint": ckpt, "pruned_backups": 0}
+        res = dict(fn())
+    else:
+        rep = archive_cold_artifacts(rt.radar_store, rt.clock, rt.config, archive_dir=rt.data_root / "archive")
+        vec_store = getattr(rt, "vector_store", None)
+        compacted = int(vec_store.compact_all_deltas()) if (vec_store is not None and callable(getattr(vec_store, "compact_all_deltas", None))) else 0
+        ckpt = list(rt.wal_checkpoint_fn()) if rt.wal_checkpoint_fn is not None else [0, 0, 0]
+        res = {"archived_cold": rep.archived_cold, "pruned_stub": rep.pruned_stub, "vectors_compacted": compacted, "wal_checkpoint": ckpt, "pruned_backups": 0}
+    if with_dream:
+        res["dream"] = run_dream(rt)
+    return res

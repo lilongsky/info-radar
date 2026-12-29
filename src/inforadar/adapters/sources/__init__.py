@@ -68,7 +68,7 @@ def build_native_collectors(
         "rss": RssCollector(store, env=env),
         "xiaoheihe": XiaoheiheCollector(store, env=env),
         "mail": MailCollector(store, env=env),
-        "dropzone": DropzoneCollector(data_dir, store=store),
+        "dropzone": DropzoneCollector(data_dir, store=store, env=env),
     }
     optional_specs = (
         ("bilibili", "bilibili_collector", "BilibiliCollector"),

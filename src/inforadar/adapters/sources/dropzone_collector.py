@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import stat
 import uuid
 from collections.abc import Callable, Mapping
@@ -11,12 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from inforadar.adapters.sources.common import (
-    CollectResult,
-    build_artifact_envelope,
-    clean_text,
-    normalize_timestamp_ms,
-    now_ms,
+    CollectResult, build_artifact_envelope, clean_text, normalize_timestamp_ms, now_ms,
 )
+from inforadar.adapters.sources.dropzone_mirror import collect_legacy_mirror
 from inforadar.contracts.artifact import ArtifactEnvelope, ArtifactScope, MediaAttachment
 from inforadar.ports.source_config import SourceConfigStorePort
 
@@ -121,18 +119,10 @@ def _parse_drop_record(
     if isinstance(raw_tags, list):
         tags.extend(clean_text(t) for t in raw_tags if isinstance(t, str))
     return build_artifact_envelope(
-        source=source,
-        channel=channel,
-        native_id=native_id,
-        scope=_resolve_scope(source),
-        title=None,
-        text=full_text,
-        author=author,
+        source=source, channel=channel, native_id=native_id, scope=_resolve_scope(source),
+        title=None, text=full_text, author=author,
         url=str(record.get("url")) if isinstance(record.get("url"), str) and record.get("url") else None,
-        posted_ms=posted_ms,
-        received_ms=known_ms,
-        known_ms=known_ms,
-        media=media,
+        posted_ms=posted_ms, received_ms=known_ms, known_ms=known_ms, media=media,
         tags=tuple(t for t in tags if t),
         channel_kind="email" if source.lower() in _EMAIL_SOURCES else "group_chat",
     )
@@ -165,9 +155,10 @@ class DropzoneCollector:
 
     source_name = SOURCE
 
-    def __init__(self, data_dir: Path, store: SourceConfigStorePort | None = None) -> None:
+    def __init__(self, data_dir: Path, store: SourceConfigStorePort | None = None, env: Mapping[str, str] | None = None) -> None:
         self._root = Path(data_dir) / "dropzone"
         self._store = store
+        self._env = env
 
     def _ensure_dirs(self) -> tuple[Path, Path, Path, Path]:
         pending, processed, failed, media = (
@@ -336,6 +327,17 @@ class DropzoneCollector:
                 errors.append(f"{path.name}: {exc}")
             except OSError as exc:
                 errors.append(f"{path.name}: {type(exc).__name__}")
+        mirror_raw = ((self._env if self._env is not None else os.environ).get("INFORADAR_LEGACY_DROPZONE_MIRROR") or "").strip()
+        remaining = limit - len(artifacts)
+        if mirror_raw and remaining > 0 and (mirror_dir := Path(mirror_raw).expanduser()).is_dir():
+            m_arts, m_cursors, m_errs = collect_legacy_mirror(
+                mirror_dir, store=self._store, parse_record_fn=_parse_drop_record,
+                is_blacklisted_fn=self._is_blacklisted, media_root=media_root,
+                remaining=remaining, known_ms=known_ms,
+            )
+            artifacts.extend(m_arts)
+            cursor_updates.update(m_cursors)
+            errors.extend(m_errs)
         return CollectResult(
             source=SOURCE, artifacts=tuple(artifacts[:limit]), fetched_count=len(artifacts),
             errors=tuple(errors), cursor_updates=cursor_updates, on_commit=on_commit,

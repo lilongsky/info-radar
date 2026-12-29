@@ -179,12 +179,33 @@ def _collect_unread_segments(
     return scanned, segs_created, skipped_cached, cloud_q, local_q
 
 
+def _pack_read_batches(segments: Sequence[Segment], max_segments: int, max_chars: int) -> list[list[Segment]]:
+    cap_n, cap_c = max(1, int(max_segments)), max(1, int(max_chars))
+    batches: list[list[Segment]] = []
+    cur: list[Segment] = []
+    cur_chars = 0
+    for seg in segments:
+        seg_len = len(seg.text)
+        if cur and (len(cur) >= cap_n or cur_chars + seg_len > cap_c):
+            batches.append(cur)
+            cur, cur_chars = [], 0
+        if not cur and seg_len > cap_c:
+            batches.append([seg])
+            continue
+        cur.append(seg)
+        cur_chars += seg_len
+    if cur:
+        batches.append(cur)
+    return batches
+
+
 def run_blind_read(
     radar_store: RadarStorePort, derived_store: DerivedStorePort, reader: BlindReaderPort,
     clock: ClockPort, config: RuntimeConfig, glossary: Mapping[str, str] | None = None,
     since_known_ms: int = 0, limit: int = 5000, manual_reread: bool = False,
     budget: BudgetPort | None = None, local_reader: BlindReaderPort | None = None,
     vector_sink: Callable[[Sequence[Observation]], None] | None = None,
+    on_progress: Callable[[int, int, int], None] | None = None,
 ) -> ReadReport:
     """Segment hot artifacts, skip cached segments, and run BlindRead with AIMD sliding concurrency."""
     active_glossary = dict(glossary or {})
@@ -212,13 +233,20 @@ def run_blind_read(
 
     budget_halted = False
     failed_batches = 0
-    batch_size = max(1, int(config.batch_segments))
+    batches_done = 0
     max_workers = max(1, int(config.cloud_gateway_concurrency))
     dynamic_effort = bool(getattr(config, "dynamic_effort_enabled", True))
     aimd = _AimdController(max_workers)
-    batches = [cloud_queue[i : i + batch_size] for i in range(0, len(cloud_queue), batch_size)]
+    batches = _pack_read_batches(cloud_queue, max(1, int(config.batch_segments)), max(400, int(getattr(config, "batch_max_chars", 3200))))
     reader_owns_budget = bool(getattr(reader, "owns_budget", False))
     active_holds: set[str] = set()
+
+    def _emit_progress() -> None:
+        if on_progress is not None:
+            try:
+                on_progress(batches_done, len(batches), saved_obs_count)
+            except Exception:
+                pass
 
     def _reserve_batch(idx: int, batch: list[Segment]) -> str | None:
         assert all(s.scope != ArtifactScope.LOCAL for s in batch), "LOCAL segment cannot leave host"
@@ -272,6 +300,8 @@ def run_blind_read(
                     break
                 obs_batch, err = _call_reader_safe(reader, batch, active_glossary, dynamic_effort)
                 _handle_outcome(spend_id, batch, obs_batch, err)
+                batches_done += 1
+                _emit_progress()
                 if budget_halted:
                     break
         elif batches:
@@ -294,6 +324,8 @@ def run_blind_read(
                         spend_id, batch = in_flight.pop(fut)
                         obs_batch, err = fut.result()
                         _handle_outcome(spend_id, batch, obs_batch, err)
+                        batches_done += 1
+                        _emit_progress()
     finally:
         if budget is not None and active_holds:
             for stranded_id in list(active_holds):

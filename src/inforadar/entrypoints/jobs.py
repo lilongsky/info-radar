@@ -18,6 +18,7 @@ from inforadar.contracts.intent import IntentKind, IntentRecord
 from inforadar.contracts.issue import CadenceMode, IssueKind
 from inforadar.contracts.observation import Observation
 from inforadar.entrypoints.jobs_ops import import_v1_intents, run_ask_query  # noqa: F401
+from inforadar.entrypoints.sync_progress import write_sync_progress
 from inforadar.usecases.compose import compose_issues_for_modes, extract_alert_history, is_critical_alert_obs, topic_needs_alert
 from inforadar.usecases.discover import discover_topics
 from inforadar.usecases.ingest import ingest_artifacts_direct
@@ -140,6 +141,8 @@ def _expected_digest_slots(slot_day: str, modes: Sequence[str]) -> set[str]:
 
 
 def _has_unissued_critical_alert(rt: AppRuntime, slot_day: str, existing_summaries: Sequence[Any]) -> bool:
+    if not bool(getattr(rt.config, "enable_daytime_alerts", False)):
+        return False
     if CadenceMode.MODE_A.value not in rt.config.cadence_modes:
         return False
     list_recent = getattr(rt.derived_store, "list_recent_observations", None) or getattr(rt.derived_store, "list_recent_observations_page", None)
@@ -179,50 +182,50 @@ def _has_unissued_critical_alert(rt: AppRuntime, slot_day: str, existing_summari
 
 
 def run_cycle(
-    rt: AppRuntime,
-    *,
-    day_label: str | None = None,
-    deterministic_only: bool = False,
-    glossary: Mapping[str, str] | None = None,
-    outbox_dests: Sequence[str] = ("local_web",),
-    respect_schedule: bool = False,
+    rt: AppRuntime, *, day_label: str | None = None, deterministic_only: bool = False,
+    glossary: Mapping[str, str] | None = None, outbox_dests: Sequence[str] = ("local_web",),
+    respect_schedule: bool = False, force_publish: bool = False,
+    progress_root: Path | None = None, emit_progress: bool = False, started_ms: int | None = None,
 ) -> dict[str, Any]:
     """Execute one bounded Read -> Match -> Discover -> Compose -> Publish -> Dispatch cycle."""
     now_ms = rt.clock.now_ms()
+    run_started_ms = int(started_ms if started_ms is not None else now_ms)
+    eff_root = progress_root if progress_root is not None else (rt.data_root if emit_progress else None)
+    def _prog(stage: str, label: str, detail: str = "", done: int = 0, total: int = 0) -> None:
+        if eff_root is not None:
+            write_sync_progress(eff_root, active=True, stage=stage, label=label, detail=detail, done=done, total=total, started_ms=run_started_ms, now_ms=rt.clock.now_ms())
     local_day, local_hour = _local_day_and_hour(now_ms, int(getattr(rt.config, "tz_offset_hours", 0)))
     slot_day = day_label or local_day
+    summaries_fn = getattr(rt.radar_store, "list_issue_summaries", None)
+    existing_summaries = list(summaries_fn(limit=500) if callable(summaries_fn) else rt.radar_store.list_issues(limit=500))
+    existing_ids_set = {s.id for s in existing_summaries}
+    due_digests = _due_digest_slots(slot_day, local_hour, existing_ids_set, rt.config) if (respect_schedule and not force_publish) else set()
+    read_only_when_due = bool(getattr(rt.config, "read_only_when_due", True))
+    alerts_on = bool(getattr(rt.config, "enable_daytime_alerts", False))
+    if respect_schedule and not force_publish and read_only_when_due and not alerts_on and not due_digests:
+        dispatch_rep = dispatch_outbox(rt.radar_store, rt.delivery, rt.clock, env=rt.config.env)
+        return {"day_label": slot_day, "plan_within_budget": True, "degraded_to_deterministic": deterministic_only, "observations_saved": 0, "failed_batches": 0, "local_skipped_cloud": 0, "matches_recorded": 0, "topics_active": 0, "published_issues": [], "dispatched_sent": dispatch_rep.sent, "skipped_before_read": True, "skipped_redundant_cycle": True, "budget_halted": False}
     plan: PlanEstimate = estimate_plan(rt.radar_store, rt.derived_store, rt.ops_store, rt.clock, rt.config)
     budget_exhausted = not plan.within_budget
     use_deterministic = deterministic_only or budget_exhausted
-
     if budget_exhausted and not deterministic_only:
-        # P0-04: Do NOT run deterministic dummy reader (would cache empty obs permanently & charge).
-        class _BudgetSkipResult:
-            observations_saved = 0
-            failed_batches = 0
-            local_skipped_cloud = 0
-            budget_halted = True
-
-        read_rep: Any = _BudgetSkipResult()
+        read_rep: Any = type("_BudgetSkipResult", (), {"observations_saved": 0, "failed_batches": 0, "local_skipped_cloud": 0, "budget_halted": True})()
     else:
         effective_reader = _LocalDeterministicReader(rt.clock) if (deterministic_only and _is_cloud_reader(rt.reader)) else rt.reader
         vec_indexer = getattr(rt, "vector_indexer", None)
         vector_sink = vec_indexer.index_observations if (vec_indexer is not None and not use_deterministic and callable(getattr(vec_indexer, "index_observations", None))) else None
-        read_rep = run_blind_read(
-            radar_store=rt.radar_store, derived_store=rt.derived_store, reader=effective_reader,
-            clock=rt.clock, config=rt.config, glossary=glossary, limit=5000, budget=rt.budget,
-            vector_sink=vector_sink,
-        )
+        on_read_prog = (lambda d, t, s: _prog("reading", "盲读提取中", f"{d}/{t} 批（新增 {s} 条观察）", done=d, total=t)) if eff_root is not None else None
+        if eff_root is not None:
+            _prog("reading", "盲读提取中", "准备待读取片段")
+        read_rep = run_blind_read(radar_store=rt.radar_store, derived_store=rt.derived_store, reader=effective_reader, clock=rt.clock, config=rt.config, glossary=glossary, limit=int(getattr(rt.config, "blind_read_cycle_limit", 10000)), budget=rt.budget, vector_sink=vector_sink, on_progress=on_read_prog)
     failed_batches = int(getattr(read_rep, "failed_batches", 0) or 0)
+    _prog("matching_indexing", "匹配与索引中", "更新意图匹配与专题索引")
     match_rep = match_observations(rt.radar_store, rt.derived_store, rt.clock)
-
-    # P0-05 / P1-17: Skip redundant/not-yet-due Discover/Compose using light issue summaries.
-    summaries_fn = getattr(rt.radar_store, "list_issue_summaries", None)
-    existing_summaries = list(summaries_fn(limit=500) if callable(summaries_fn) else rt.radar_store.list_issues(limit=500))
-    existing_ids_set = {s.id for s in existing_summaries}
-    if respect_schedule:
-        due_digests = _due_digest_slots(slot_day, local_hour, existing_ids_set, rt.config)
-        allowed_digest_slots: set[str] | None = due_digests
+    if force_publish:
+        allowed_digest_slots: set[str] | None = None
+        need_work = True
+    elif respect_schedule:
+        allowed_digest_slots = due_digests
         need_work = bool(due_digests) or _has_unissued_critical_alert(rt, slot_day, existing_summaries)
     else:
         expected_slots = _expected_digest_slots(slot_day, rt.config.cadence_modes)
@@ -230,20 +233,12 @@ def run_cycle(
         need_work = not (read_rep.observations_saved == 0 and expected_slots and expected_slots.issubset(existing_ids_set) and not _has_unissued_critical_alert(rt, slot_day, existing_summaries))
     if not need_work:
         dispatch_rep = dispatch_outbox(rt.radar_store, rt.delivery, rt.clock, env=rt.config.env)
-        return {
-            "day_label": slot_day, "plan_within_budget": plan.within_budget,
-            "degraded_to_deterministic": use_deterministic, "observations_saved": read_rep.observations_saved,
-            "failed_batches": failed_batches, "local_skipped_cloud": read_rep.local_skipped_cloud,
-            "matches_recorded": match_rep.matches_recorded, "topics_active": 0,
-            "published_issues": [], "dispatched_sent": dispatch_rep.sent,
-            "skipped_redundant_cycle": True, "budget_halted": bool(getattr(read_rep, "budget_halted", False)),
-        }
-
+        return {"day_label": slot_day, "plan_within_budget": plan.within_budget, "degraded_to_deterministic": use_deterministic, "observations_saved": read_rep.observations_saved, "failed_batches": failed_batches, "local_skipped_cloud": read_rep.local_skipped_cloud, "matches_recorded": match_rep.matches_recorded, "topics_active": 0, "published_issues": [], "dispatched_sent": dispatch_rep.sent, "skipped_redundant_cycle": True, "budget_halted": bool(getattr(read_rep, "budget_halted", False))}
+    _prog("composing", "撰写刊物中", f"发现专题并合成 {slot_day} 刊物")
     disc_rep = discover_topics(rt.radar_store, rt.derived_store, rt.clock, rt.config, discoverer=None if use_deterministic else rt.reader)
     dist_sources_fn = getattr(rt.radar_store, "list_distinct_sources", None)
     sources_seen = list(dist_sources_fn()) if callable(dist_sources_fn) else sorted({a.source for a in rt.radar_store.list_artifacts(limit=5000)})
-    sources_seen = sources_seen or ["v1_bridge"]
-    cov_list = summarize_coverage_snapshot(rt.ops_store, rt.clock, sources_seen)
+    cov_list = summarize_coverage_snapshot(rt.ops_store, rt.clock, sources_seen or ["v1_bridge"])
     overall = CoverageStatus.COMPLETE if cov_list and all(s.status == CoverageStatus.COMPLETE for s in cov_list) else CoverageStatus.PARTIAL
     receipt = "全源采集正常" if overall == CoverageStatus.COMPLETE else "部分来源数据采集受限（已在卡尾注明）"
     if getattr(read_rep, "budget_halted", False) or budget_exhausted:
@@ -251,30 +246,16 @@ def run_cycle(
     elif failed_batches > 0:
         overall, receipt = CoverageStatus.PARTIAL, f"部分批次读取失败（failed_batches={failed_batches}），已按部分覆盖出刊"
     coverage = CoverageSnapshot(captured_ms=now_ms, overall_status=overall, sources=cov_list, receipt_line=receipt)
-
     if day_label is None:
         slot_day, _ = _local_day_and_hour(rt.clock.now_ms(), int(getattr(rt.config, "tz_offset_hours", 0)))
     try:
-        bundles = compose_issues_for_modes(
-            topics=disc_rep.active_topics, radar_store=rt.radar_store, derived_store=rt.derived_store,
-            clock=rt.clock, config=rt.config, coverage=coverage, day_label=slot_day,
-            synthesizer=None if use_deterministic else rt.synthesizer, deterministic_only=use_deterministic,
-            allowed_digest_slots=allowed_digest_slots, existing_issue_ids=existing_ids_set,
-        )
+        bundles = compose_issues_for_modes(topics=disc_rep.active_topics, radar_store=rt.radar_store, derived_store=rt.derived_store, clock=rt.clock, config=rt.config, coverage=coverage, day_label=slot_day, synthesizer=None if use_deterministic else rt.synthesizer, deterministic_only=use_deterministic, allowed_digest_slots=allowed_digest_slots, existing_issue_ids=existing_ids_set, force_publish=force_publish)
     except Exception as exc:
         a_max, i_max = rt.radar_store.max_watermarks()
         bundles = [build_one_line_receipt_issue(f"{slot_day}-{mode}-receipt", now_ms, a_max, i_max, coverage, str(exc)[:120], CadenceMode(mode)) for mode in rt.config.cadence_modes]
-
     published_ids = [publish_issue_atomic(rt.radar_store, topics, issue, outbox_dests=outbox_dests).id for topics, issue in bundles]
     dispatch_rep = dispatch_outbox(rt.radar_store, rt.delivery, rt.clock, env=rt.config.env)
-    return {
-        "day_label": slot_day, "plan_within_budget": plan.within_budget,
-        "degraded_to_deterministic": use_deterministic, "observations_saved": read_rep.observations_saved,
-        "failed_batches": failed_batches, "local_skipped_cloud": read_rep.local_skipped_cloud,
-        "matches_recorded": match_rep.matches_recorded, "topics_active": len(disc_rep.active_topics),
-        "published_issues": published_ids, "dispatched_sent": dispatch_rep.sent,
-        "budget_halted": bool(getattr(read_rep, "budget_halted", False)),
-    }
+    return {"day_label": slot_day, "plan_within_budget": plan.within_budget, "degraded_to_deterministic": use_deterministic, "observations_saved": read_rep.observations_saved, "failed_batches": failed_batches, "local_skipped_cloud": read_rep.local_skipped_cloud, "matches_recorded": match_rep.matches_recorded, "topics_active": len(disc_rep.active_topics), "published_issues": published_ids, "dispatched_sent": dispatch_rep.sent, "budget_halted": bool(getattr(read_rep, "budget_halted", False))}
 
 
 def run_offline_replay(rt: AppRuntime, fixture_path: Path, *, deterministic_only: bool = True) -> dict[str, Any]:

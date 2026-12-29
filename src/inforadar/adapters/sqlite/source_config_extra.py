@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any
 
-from inforadar.adapters.sqlite.connection import transaction
+from inforadar.adapters.sqlite.connection import _conn_lock, transaction
 from inforadar.contracts.sources import (
     BilibiliFollowRecord,
     BilibiliTier,
@@ -120,10 +120,11 @@ class SourceConfigExtraMixin:
             params.extend([q, q, q])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(int(limit), 5000)))
-        rows = self._conn.execute(
-            f"SELECT * FROM bilibili_follow {where} ORDER BY special DESC, uname ASC, mid ASC LIMIT ?;",
-            params,
-        ).fetchall()
+        with _conn_lock(self._conn):
+            rows = self._conn.execute(
+                f"SELECT * FROM bilibili_follow {where} ORDER BY special DESC, uname ASC, mid ASC LIMIT ?;",
+                params,
+            ).fetchall()
         return tuple(_to_bili(r) for r in rows)
 
     def delete_bilibili_follow(self, mid: int) -> bool:
@@ -150,10 +151,11 @@ class SourceConfigExtraMixin:
             return int(cur.lastrowid or 0)
 
     def has_xhs_screen_log(self, run_at: str, channel_id: str, feed_id: str) -> bool:
-        row = self._conn.execute(
-            "SELECT 1 FROM xhs_screen_log WHERE run_at=? AND channel_id=? AND feed_id=? LIMIT 1;",
-            (run_at, channel_id, feed_id),
-        ).fetchone()
+        with _conn_lock(self._conn):
+            row = self._conn.execute(
+                "SELECT 1 FROM xhs_screen_log WHERE run_at=? AND channel_id=? AND feed_id=? LIMIT 1;",
+                (run_at, channel_id, feed_id),
+            ).fetchone()
         return row is not None
 
     def list_xhs_screen_logs(
@@ -169,14 +171,16 @@ class SourceConfigExtraMixin:
             params.append(bucket)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(int(limit), 20000)))
-        rows = self._conn.execute(
-            f"SELECT * FROM xhs_screen_log {where} ORDER BY run_at DESC, id DESC LIMIT ?;",
-            params,
-        ).fetchall()
+        with _conn_lock(self._conn):
+            rows = self._conn.execute(
+                f"SELECT * FROM xhs_screen_log {where} ORDER BY run_at DESC, id DESC LIMIT ?;",
+                params,
+            ).fetchall()
         return tuple(_to_xhs(r) for r in rows)
 
     def get_collector_kv(self, key: str) -> str | None:
-        row = self._conn.execute("SELECT value FROM collector_kv WHERE key = ?;", (key,)).fetchone()
+        with _conn_lock(self._conn):
+            row = self._conn.execute("SELECT value FROM collector_kv WHERE key = ?;", (key,)).fetchone()
         return str(row["value"]) if row is not None else None
 
     def set_collector_kv(self, key: str, value: str, *, updated_at: str | None = None) -> None:
@@ -191,12 +195,13 @@ class SourceConfigExtraMixin:
             )
 
     def list_collector_kv(self, *, prefix: str | None = None) -> Sequence[CollectorKvRecord]:
-        if prefix:
-            rows = self._conn.execute(
-                "SELECT * FROM collector_kv WHERE key LIKE ? ORDER BY key ASC;", (f"{prefix}%",),
-            ).fetchall()
-        else:
-            rows = self._conn.execute("SELECT * FROM collector_kv ORDER BY key ASC;").fetchall()
+        with _conn_lock(self._conn):
+            if prefix:
+                rows = self._conn.execute(
+                    "SELECT * FROM collector_kv WHERE key LIKE ? ORDER BY key ASC;", (f"{prefix}%",),
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM collector_kv ORDER BY key ASC;").fetchall()
         return tuple(
             CollectorKvRecord(key=str(r["key"]), value=str(r["value"]), updated_at=str(r["updated_at"]))
             for r in rows
@@ -237,16 +242,17 @@ class SourceConfigExtraMixin:
         self, *, status: EmailActionStatus | None = None, limit: int = 200,
     ) -> Sequence[EmailActionItem]:
         lim = max(1, min(int(limit), 2000))
-        if status is not None:
-            rows = self._conn.execute(
-                "SELECT * FROM email_action WHERE status = ? ORDER BY received_at DESC, action_id ASC LIMIT ?;",
-                (status, lim),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT * FROM email_action ORDER BY received_at DESC, action_id ASC LIMIT ?;",
-                (lim,),
-            ).fetchall()
+        with _conn_lock(self._conn):
+            if status is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM email_action WHERE status = ? ORDER BY received_at DESC, action_id ASC LIMIT ?;",
+                    (status, lim),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM email_action ORDER BY received_at DESC, action_id ASC LIMIT ?;",
+                    (lim,),
+                ).fetchall()
         return tuple(_to_email(r) for r in rows)
 
     def update_email_action_status(

@@ -23,6 +23,10 @@ from inforadar.domain.tokenizer import tokenize_text
 from inforadar.ports.clock import ClockPort
 from inforadar.ports.reader import TopicDiscoveryPort
 from inforadar.ports.store import DerivedStorePort, RadarStorePort
+from inforadar.usecases.discover_split import (
+    derive_obs_identity as _derive_identity,
+    try_split_over_adsorbed_topic,
+)
 
 _MS_PER_DAY = 86_400_000
 
@@ -55,40 +59,6 @@ def compute_term_df_ratios(observations: Sequence[Observation]) -> dict[str, flo
     return {term: count / total for term, count in doc_counts.items()}
 
 
-def _derive_identity(obs: Observation) -> TopicIdentity:
-    subject = ""
-    event = ""
-    question = ""
-    dispute_hint = next((v.dispute.strip() for v in obs.voices if v.dispute.strip()), "")
-    for f in obs.facts:
-        if f.subject.strip():
-            subject = f.subject.strip()
-        if f.claim.strip():
-            event = (dispute_hint or f.claim.strip())[:48]
-            question = f"{subject or event} 的核心实测事实与边界条件是什么？"
-            break
-    if not subject and obs.voices:
-        v = obs.voices[0]
-        subject = (v.dispute or v.position).strip()[:32]
-        event = (dispute_hint or v.position.strip())[:48]
-        question = f"关于 {subject}：{v.dispute or v.position} 存在哪些实质分歧？"
-    if not subject and obs.alert and obs.alert.subject:
-        subject = obs.alert.subject.strip()
-        event = obs.alert.reason.strip()[:48] or obs.alert.category
-        question = f"{subject} 风险事件的影响范围与处置方案是什么？"
-    if not subject and obs.rumor and obs.rumor.claim:
-        subject = obs.rumor.claim.strip()[:24]
-        event = "单源初报待核实"
-        question = f"{subject} 是否能被多源独立复现？"
-    return TopicIdentity(
-        subject=subject or "未命名议题",
-        event=event or "最新进展",
-        version="",
-        phase="initial",
-        central_question=question or "该议题的核心事实与各社区判断是什么？",
-    )
-
-
 def discover_topics(
     radar_store: RadarStorePort,
     derived_store: DerivedStorePort,
@@ -98,6 +68,7 @@ def discover_topics(
     discoverer: TopicDiscoveryPort | None = None,
     term_df_ratios: Mapping[str, float] | None = None,
     rollover_expired_phases: bool = True,
+    max_discover_obs: int = 400,
 ) -> DiscoverReport:
     """Assign observations to topics using 5-tuple identity and lifecycle governance."""
     now_ms = clock.now_ms()
@@ -115,9 +86,11 @@ def discover_topics(
 
     # Evaluate lifecycle of existing topics first (7-day quiet close cannot reopen).
     closed_tids: set[str] = set()
+    split_parent_tids: set[str] = set()
     open_topics: list[Topic] = []
     split_review_tids: list[str] = []
     phase_rolled_tids: list[str] = []
+    assigned_open_tid: dict[str, str] = {}
     daily_total = max(1, sum(1 for o in obs_list if o.created_ms >= now_ms - _MS_PER_DAY))
 
     obs_only_fn = getattr(derived_store, "list_topic_observations_only", None)
@@ -160,6 +133,14 @@ def discover_topics(
             continue
         if status.needs_split_review:
             split_review_tids.append(topic.tid)
+            split_res = try_split_over_adsorbed_topic(topic, t_obs, now_ms)
+            if split_res is not None:
+                children, child_map = split_res
+                split_parent_tids.add(topic.tid)
+                open_topics.extend(children)
+                for c_obs_id, c_tid in child_map.items():
+                    assigned_open_tid.setdefault(c_obs_id, c_tid)
+                continue
         if status.needs_phase_reeval and rollover_expired_phases:
             rolled = rollover_topic_phase(
                 topic=topic,
@@ -167,18 +148,25 @@ def discover_topics(
                 new_episode=f"phase-{int(status.age_days)}d",
                 now_ms=now_ms,
             )
+            target_tid = rolled.new_topic.tid
             open_topics.append(rolled.new_topic)
             phase_rolled_tids.append(topic.tid)
         else:
+            target_tid = topic.tid
             open_topics.append(topic)
+        for t_o in t_obs:
+            assigned_open_tid.setdefault(t_o.obs_id, target_tid)
 
-    # Optionally consult TopicDiscoveryPort for candidate topics (never pass local-scoped obs).
+    # Optionally consult TopicDiscoveryPort for unassigned candidate topics (never pass local-scoped obs).
     proposed_topics: list[Topic] = []
     llm_assignments: dict[str, str] = {}
     cloud_obs_for_discover = [
         o for o in obs_list
-        if not (o.reader_model.startswith("local-") or "local_scope_cloud_blocked" in o.unknowns)
+        if o.obs_id not in assigned_open_tid
+        and not (o.reader_model.startswith("local-") or "local_scope_cloud_blocked" in o.unknowns)
     ]
+    if max_discover_obs > 0 and len(cloud_obs_for_discover) > max_discover_obs:
+        cloud_obs_for_discover = cloud_obs_for_discover[-max_discover_obs:]
     cloud_open_topics = [t for t in open_topics if not t.tid.startswith("top-local-")]
     if discoverer is not None and cloud_obs_for_discover:
         prev_workers = getattr(discoverer, "discover_workers", None)
@@ -204,21 +192,24 @@ def discover_topics(
             continue
         cand_id = _derive_identity(obs)
         cand_terms = tokenize_text(f"{cand_id.subject} {cand_id.event}")
-        if cand_terms and not matches_with_df_guard(cand_terms, df_ratios, config.df_demote_ratio):
-            # High-DF generic terms alone cannot force a merge; require exact subject identity.
-            pass
+        df_only_generic = bool(cand_terms) and not matches_with_df_guard(cand_terms, df_ratios, config.df_demote_ratio)
 
         obs_is_local = obs.reader_model.startswith("local-") or "local_scope_cloud_blocked" in obs.unknowns
         matched_tid: str | None = None
-        if not obs_is_local:
+        existing_tid = assigned_open_tid.get(obs.obs_id)
+        if existing_tid and existing_tid in topic_map and existing_tid not in closed_tids and existing_tid not in split_parent_tids and (obs_is_local == existing_tid.startswith("top-local-")):
+            matched_tid = existing_tid
+        elif not obs_is_local:
             assigned = llm_assignments.get(obs.obs_id)
-            if assigned and assigned in topic_map and assigned not in closed_tids and not assigned.startswith("top-local-"):
+            if assigned and assigned in topic_map and assigned not in closed_tids and assigned not in split_parent_tids and not assigned.startswith("top-local-"):
                 matched_tid = assigned
         if matched_tid is None:
             for tid, topic in topic_map.items():
-                if tid in closed_tids:
+                if tid in closed_tids or tid in split_parent_tids:
                     continue
                 if obs_is_local != tid.startswith("top-local-"):
+                    continue
+                if df_only_generic and cand_id.subject.strip().lower() != topic.subject.strip().lower():
                     continue
                 decision = evaluate_topic_merge(
                     candidate_identity=cand_id,

@@ -137,3 +137,21 @@ def match_to_params(match: IntentMatch) -> tuple[object, ...]:
         match.model_dump_json(),
         match.created_ms,
     )
+
+
+def query_matches_for_target(
+    conn: sqlite3.Connection,
+    target: str,
+    limit: int = 20,
+) -> Sequence[IntentMatch]:
+    """Return latest matched IntentMatch records for a given intent/watch target."""
+    rows = conn.execute(
+        """
+        SELECT payload FROM observation_match
+        WHERE target = ? AND matched = 1
+        ORDER BY created_ms DESC, match_id DESC
+        LIMIT ?;
+        """,
+        (target, max(1, int(limit))),
+    ).fetchall()
+    return tuple(IntentMatch.model_validate_json(r["payload"]) for r in rows)

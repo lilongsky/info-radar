@@ -11,6 +11,7 @@ from typing import Any
 
 from inforadar.adapters.magpie.client import MagpieClient
 from inforadar.adapters.magpie.llm_ask import llm_answer_question
+from inforadar.adapters.magpie.llm_digest import llm_synthesize_issue_digest
 from inforadar.adapters.magpie.llm_discover import llm_discover_topics
 from inforadar.adapters.magpie.llm_tasks import llm_compress_card, llm_synthesize_card
 from inforadar.adapters.magpie.prompts import load_prompt
@@ -42,31 +43,22 @@ _RUMOR_KWS = ("传闻", "网传", "小道", "听说", "据爆料", "未证实", 
 def _as_bool(val: Any) -> bool:
     if isinstance(val, bool):
         return val
-    if isinstance(val, str):
-        return val.strip().lower() not in {"", "false", "0", "no", "off", "none", "null"}
-    return bool(val)
+    return val.strip().lower() not in {"", "false", "0", "no", "off", "none", "null"} if isinstance(val, str) else bool(val)
 
 
 def _normalize_span(raw_span: Any, seg: Segment) -> str:
-    if isinstance(raw_span, str):
-        m = _SPAN_RE.match(raw_span.strip())
-        if m:
-            a, b = int(m.group(1)), int(m.group(2))
-            if 0 <= a <= b <= len(seg.text):
-                return f"{seg.span_start + a}:{seg.span_start + b}"
+    m = _SPAN_RE.match(raw_span.strip()) if isinstance(raw_span, str) else None
+    if m and 0 <= (a := int(m.group(1))) <= (b := int(m.group(2))) <= len(seg.text):
+        return f"{seg.span_start + a}:{seg.span_start + b}"
     return f"{seg.span_start}:{seg.span_end}"
 
 
-def _default_cache_key(
-    segment_digest: str, reader_model: str, prompt_ver: str, glossary_ver: str
-) -> str:
-    raw = f"{segment_digest}|{reader_model}|{prompt_ver}|{glossary_ver}".encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()[:32]
+def _default_cache_key(segment_digest: str, reader_model: str, prompt_ver: str, glossary_ver: str) -> str:
+    return hashlib.sha256(f"{segment_digest}|{reader_model}|{prompt_ver}|{glossary_ver}".encode("utf-8")).hexdigest()[:32]
 
 
 def _glossary_ver(glossary: Mapping[str, str]) -> str:
-    raw = json.dumps(dict(glossary), sort_keys=True, ensure_ascii=False).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()[:12]
+    return hashlib.sha256(json.dumps(dict(glossary), sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
 
 
 def _enum_or(enum_cls, value: Any, default):
@@ -346,3 +338,9 @@ class MagpieReaderAdapter:
     def answer_question(self, question: str, evidence_cards: Sequence[Card], evidence_observations: Sequence[Observation]) -> str:
         """Answer a user query grounded strictly in supplied cards and observations."""
         return self.answer_question_with_effort(question, evidence_cards, evidence_observations, effort="low")
+
+    def synthesize_issue_digest(self, cards: Sequence[Card], slot_label: str, coverage: CoverageSnapshot) -> str | None:
+        """Synthesize concise bullet overview for an issue digest (None when offline/unconfigured)."""
+        if self._client is None or not self._client.is_configured() or self._offline:
+            return None
+        return llm_synthesize_issue_digest(self._client, cards, slot_label, coverage)

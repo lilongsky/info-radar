@@ -351,7 +351,7 @@ def test_telegram_collector_reverse_deferred_cursor_and_error_isolation(tmp_path
             if cid == 1002 or peer == -1002:
                 raise RuntimeError("channel temporarily broken")
             if cid == 1004 or peer == -1004:
-                return [SimpleNamespace(id=500, message="latest", date=datetime(2026, 12, 29, tzinfo=timezone.utc), sender_id=6, sender=SimpleNamespace(first_name="B"))]
+                return [SimpleNamespace(id=500, message="latest", date=datetime.now(timezone.utc), sender_id=6, sender=SimpleNamespace(first_name="B"))]
             return [
                 SimpleNamespace(id=11, message="hello", date=datetime(2026, 1, 1, tzinfo=timezone.utc), sender_id=5, sender=SimpleNamespace(first_name="A")),
                 SimpleNamespace(id=12, message="world", date=datetime(2026, 1, 1, 0, 2, tzinfo=timezone.utc), sender_id=5, sender=SimpleNamespace(first_name="A")),
@@ -361,7 +361,7 @@ def test_telegram_collector_reverse_deferred_cursor_and_error_isolation(tmp_path
     res = col.collect(limit=50)
     assert seen_reverse[1001] is True and seen_reverse[1004] is False
     assert [a.native_id for a in res.artifacts] == ["burst:-1001:11:12", "500"]
-    assert res.cursor_updates == {cursor_key("a1", "-1001"): "12", cursor_key("a1", "-1004"): "500"}
+    assert res.cursor_updates == {cursor_key("a1", "-1001"): "12", cursor_key("a1", "-1004"): "500", "tg:a1:rr_cursor": "-1004"}
     assert store.get_collector_kv(cursor_key("a1", "-1001")) == "10"  # NOT written prematurely (#8)!
     assert any("-1002" in e for e in res.errors)  # Per-channel error isolated (#7)!
 

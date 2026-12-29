@@ -1,5 +1,5 @@
 import { api } from '../api/client.js';
-import { badge, clearNode, el, formatMs, sourceLabel } from '../ui/components.js';
+import { badge, clearNode, el, formatMs, formatSyncProgressText, sourceLabel } from '../ui/components.js';
 
 let syncPollTimer = null;
 let sourcesCssInjected = false;
@@ -60,8 +60,12 @@ const permissionLabel = () => (typeof window === 'undefined' || !('Notification'
 function formatSyncResult(r, finishedMs) {
   if (typeof r === 'string' && r) return r;
   if (r && typeof r === 'object') {
-    const [b, c] = [r.bridge || {}, r.cycle || r];
-    const [ing, obs] = [b.ingested ?? b.bridged ?? b.artifacts_saved ?? r.ingested, c.observations_saved ?? r.observations_saved];
+    const [b, c, n] = [r.bridge || {}, r.cycle || r, r.native_collect || {}];
+    const ing = n.total_ingested ?? b.ingested ?? b.bridged ?? b.artifacts_saved ?? r.ingested;
+    if (c.skipped_before_read) {
+      return `已完成（${typeof ing === 'number' ? `采集 ${ing} 条 · ` : ''}白天纯采集入库，等待晚报统一阅读）`;
+    }
+    const obs = c.observations_saved ?? r.observations_saved;
     const iss = Array.isArray(c.issues) ? c.issues.length : (c.issues_published ?? (Array.isArray(r.issues) ? r.issues.length : r.issues_published));
     const parts = [typeof ing === 'number' ? `同步 ${ing} 条` : '', typeof obs === 'number' ? `读入 ${obs} 条` : '', typeof iss === 'number' ? `出刊 ${iss} 期` : ''].filter(Boolean);
     if (parts.length) return `已完成（${parts.join(' · ')}）`;
@@ -78,6 +82,8 @@ function buildCadenceGroup(onSettingsSaved) {
   const [amInput, pmInput] = [numInput(0, 23, '早报小时'), numInput(0, 23, '晚报小时')];
   const tzSel = el('select', { className: 'settings-select', 'aria-label': '时区偏移' });
   for (let h = -12; h <= 14; h += 1) tzSel.appendChild(el('option', { value: String(h), textContent: `UTC${h >= 0 ? '+' : ''}${h}${h === 8 ? '（北京/上海）' : ''}` }));
+  const readOnlyDueSw = makeSwitch('setting-read-only-due', true, '仅到点阅读与出刊（白天纯采集）');
+  const daytimeAlertsSw = makeSwitch('setting-daytime-alerts', false, '开启日间高优即时提醒');
   const budgetSw = makeSwitch('setting-budget-cap', false, '启用每日预算上限');
   const budgetUsdInput = numInput(0, undefined, '每日预算上限（美元）', { step: 'any', placeholder: '2.00' });
   const budgetRow = fieldRow('预算上限金额（美元）', '达到当日上限后暂停新的云端读取，不影响已归档内容', [el('span', { className: 'muted', textContent: '$' }), budgetUsdInput]);
@@ -103,6 +109,8 @@ function buildCadenceGroup(onSettingsSaved) {
       budgetSw.input.checked = hasBudget; budgetRow.classList.toggle('is-hidden', !hasBudget); budgetUsdInput.value = initBudgetText;
       spendVal.textContent = `${formatUsdMicro(info.daily_spend_usd_micro)}（${hasBudget ? `上限 ${formatUsdMicro(initBudgetMicro)}` : '不限预算'}）`;
       [alertCapInput.value, pmCapInput.value] = [String(s.max_alert_cards_per_issue ?? 12), String(s.max_cards_per_issue ?? 60)];
+      readOnlyDueSw.input.checked = Boolean(s.read_only_when_due ?? true);
+      daytimeAlertsSw.input.checked = Boolean(s.enable_daytime_alerts ?? false);
       effortSw.input.checked = Boolean(s.dynamic_effort_enabled ?? true);
       clearNode(modelVal);
       if (info.model) modelVal.appendChild(badge(info.model));
@@ -121,7 +129,7 @@ function buildCadenceGroup(onSettingsSaved) {
     }
     saveBtn.disabled = true; setStatus(statusEl, '正在保存…');
     try {
-      await api.saveSettings({ ...choiceToCadence(cadenceSel.value, prevPrimary), digest_am_hour: Number(amInput.value), digest_pm_hour: Number(pmInput.value), tz_offset_hours: Number(tzSel.value), daily_budget_usd_micro: budgetMicro, max_alert_cards_per_issue: Number(alertCapInput.value), max_cards_per_issue: Number(pmCapInput.value), dynamic_effort_enabled: effortSw.input.checked });
+      await api.saveSettings({ ...choiceToCadence(cadenceSel.value, prevPrimary), digest_am_hour: Number(amInput.value), digest_pm_hour: Number(pmInput.value), tz_offset_hours: Number(tzSel.value), daily_budget_usd_micro: budgetMicro, max_alert_cards_per_issue: Number(alertCapInput.value), max_cards_per_issue: Number(pmCapInput.value), dynamic_effort_enabled: effortSw.input.checked, read_only_when_due: readOnlyDueSw.input.checked, enable_daytime_alerts: daytimeAlertsSw.input.checked });
       setStatus(statusEl, '已保存并实时生效', 'ok'); await load(); onSettingsSaved?.();
     } catch (err) { setStatus(statusEl, `保存失败：${err.message}`, 'err'); }
     finally { saveBtn.disabled = false; }
@@ -130,6 +138,8 @@ function buildCadenceGroup(onSettingsSaved) {
     fieldRow('出刊节奏模式', '默认仅运行模式 A，减少早晚重复播报', cadenceSel),
     fieldRow('早报 / 晚报时间（时）', '0–23 点整点，晚报生成全景汇总', [amInput, el('span', { className: 'muted', textContent: '点 /' }), pmInput, el('span', { className: 'muted', textContent: '点' })]),
     fieldRow('时区偏移', '用于日切边界与出刊窗口判定', tzSel),
+    fieldRow('仅到点阅读与出刊（白天纯采集）', '白天只采集入库，到晚报窗口统一阅读与出刊，减少重复耗费', readOnlyDueSw.node),
+    fieldRow('开启日间高优即时提醒', '默认关闭；开启后白天出现高危提醒将触发阅读与推送', daytimeAlertsSw.node),
     fieldRow('每日预算上限开关', '默认关闭（不限预算）；开启后可设置每日美元上限', budgetSw.node), budgetRow,
     fieldRow('今日预留/消耗', '统计今日已预留与已结算的模型调用费用', spendVal),
     fieldRow('提醒 / 全景卡片上限', '默认日间 12 张，晚间 60 张', [alertCapInput, el('span', { className: 'muted', textContent: '/' }), pmCapInput]),
@@ -139,7 +149,7 @@ function buildCadenceGroup(onSettingsSaved) {
   ]), load };
 }
 
-function buildIntentsGroup() {
+function buildIntentsGroup(onOpenChannels) {
   const statusEl = el('span', { className: 'settings-status' });
   const listEl = el('div', { className: 'intent-list' }, [el('div', { className: 'settings-row muted', textContent: '加载中…' })]);
   const kindSel = el('select', { className: 'settings-select', 'aria-label': '规则类型' }, [
@@ -149,6 +159,8 @@ function buildIntentsGroup() {
   const noteInput = el('input', { type: 'text', className: 'settings-input', placeholder: '补充说明（可选）' });
   const addBtn = el('button', { type: 'submit', className: 'btn-primary', textContent: '添加规则' });
   const importBtn = el('button', { type: 'button', className: 'btn-ghost', textContent: '从 V1 宪法导入' });
+  const editConstBtn = el('button', { type: 'button', className: 'btn-ghost', textContent: '编辑完整兴趣宪法 →' });
+  editConstBtn.addEventListener('click', () => onOpenChannels?.());
   const form = el('form', { className: 'settings-form-inline' }, [kindSel, targetInput, noteInput, addBtn]);
 
   async function load() {
@@ -183,7 +195,7 @@ function buildIntentsGroup() {
     try { const r = await api.importV1Intents(); setStatus(statusEl, `导入完成：新增 ${r.imported ?? 0} 条，跳过 ${r.skipped ?? 0} 条`, 'ok'); await load(); }
     catch (err) { setStatus(statusEl, `导入失败：${err.message}`, 'err'); } finally { importBtn.disabled = false; }
   });
-  return { group: groupWrap('兴趣偏好与排除规则', [el('div', { className: 'settings-row is-stack' }, [form]), listEl, el('div', { className: 'settings-actions' }, [importBtn, statusEl])], el('p', { className: 'settings-group-note', textContent: '删除操作以追加过期记录方式生效，保留完整审计历史；短期盯梢到期后自动退出。' })), load };
+  return { group: groupWrap('兴趣偏好与排除规则', [el('div', { className: 'settings-row is-stack' }, [form]), listEl, el('div', { className: 'settings-actions' }, [importBtn, editConstBtn, statusEl])], el('p', { className: 'settings-group-note', textContent: '删除操作以追加过期记录方式生效，保留完整审计历史；短期盯梢到期后自动退出。' })), load };
 }
 
 function buildSourcesGroup(container, onSyncTriggered) {
@@ -212,7 +224,7 @@ function buildSourcesGroup(container, onSyncTriggered) {
     if (!container.isConnected) return;
     try {
       const st = await api.getSyncStatus();
-      if (st.running) { setBusy(true); setStatus(statusEl, '正在同步与检测出刊，请稍候…', 'warn'); syncPollTimer = setTimeout(pollSync, 2000); return; }
+      if (st.running) { setBusy(true); setStatus(statusEl, formatSyncProgressText(st), 'warn'); syncPollTimer = setTimeout(pollSync, 2000); return; }
       setBusy(false);
       if (st.last_error) setStatus(statusEl, `同步出错：${st.last_error}`, 'err');
       else if (st.last_result) setStatus(statusEl, formatSyncResult(st.last_result, st.last_finished_ms), 'ok');
@@ -230,7 +242,7 @@ function buildSourcesGroup(container, onSyncTriggered) {
     await loadSources();
     try {
       const st = await api.getSyncStatus();
-      if (st.running) { setBusy(true); setStatus(statusEl, '后台正在同步…', 'warn'); syncPollTimer = setTimeout(pollSync, 2000); }
+      if (st.running) { setBusy(true); setStatus(statusEl, formatSyncProgressText(st, '后台正在同步…'), 'warn'); syncPollTimer = setTimeout(pollSync, 2000); }
       else if (st.last_error) setStatus(statusEl, `上次同步出错：${st.last_error}`, 'err');
       else if (st.last_finished_ms) setStatus(statusEl, `上次同步：${formatMs(st.last_finished_ms)}`);
     } catch { /* ignore */ }
@@ -275,14 +287,14 @@ function buildPushGroup() {
   return { group: groupWrap('推送通知', [fieldRow('浏览器通知权限', '系统级通知授权状态', permVal), fieldRow('服务端推送密钥（VAPID）', '未配置前不会发起推送订阅', vapidVal), fieldRow('已订阅设备数', '当前保存在服务端的推送终端', countVal), el('div', { className: 'settings-actions' }, [enableBtn, disableBtn, statusEl])], noteEl), load };
 }
 
-const SUB_TABS = [['general', '常规与推理'], ['sources', '来源与平台'], ['channels', '频道与宪法'], ['email', '事务邮件']];
+const SUB_TABS = [['general', '常规与推理'], ['sources', '来源与平台'], ['channels', '频道与宪法'], ['email', '事务邮件'], ['dream', '提议与巡检']];
 
 export async function renderSettingsPanel(container, { onSettingsSaved, onSyncTriggered } = {}) {
   if (!container) return;
   if (syncPollTimer) { clearTimeout(syncPollTimer); syncPollTimer = null; }
   if (typeof activeCleanup === 'function') { activeCleanup(); activeCleanup = null; }
   ensureSourcesCss(); clearNode(container);
-  const [cadence, intents, sources, push] = [buildCadenceGroup(onSettingsSaved), buildIntentsGroup(), buildSourcesGroup(container, onSyncTriggered), buildPushGroup()];
+  const [cadence, intents, sources, push] = [buildCadenceGroup(onSettingsSaved), buildIntentsGroup(() => switchTab('channels')), buildSourcesGroup(container, onSyncTriggered), buildPushGroup()];
   const generalPane = el('div', { className: 'settings-stack' }, [cadence.group, intents.group, sources.group, push.group]);
   const lazyPane = el('div', { className: 'settings-stack is-hidden' });
   const seg = el('div', { className: 'settings-seg', role: 'tablist', 'aria-label': '设置子页面' });
@@ -301,6 +313,10 @@ export async function renderSettingsPanel(container, { onSettingsSaved, onSyncTr
         const [{ renderSourcesManager }, { renderPlatformAuthPanel }] = await Promise.all([import('./sources_manager.js'), import('./platform_auth_ui.js')]);
         if (token !== switchToken) return;
         cleanup = await renderSourcesManager(lazyPane, { renderPlatformAuthPanel });
+      } else if (key === 'dream') {
+        const mod = await import('./dream_panel.js');
+        if (token !== switchToken) return;
+        await mod.renderDreamPanel(lazyPane);
       } else {
         const mod = await import('./channels_editor.js');
         if (token !== switchToken) return;

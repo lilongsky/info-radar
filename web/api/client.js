@@ -151,4 +151,43 @@ export const api = {
       { method: 'POST', timeoutMs: 90000, body: JSON.stringify({}) },
     );
   },
+  getDossiers({ q = '', filter = 'featured', limit = 120 } = {}) {
+    const qs = new URLSearchParams();
+    if (q) qs.set('q', q);
+    if (filter) qs.set('filter', filter);
+    if (limit) qs.set('limit', String(limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson(`/api/dossiers${suffix}`);
+  },
+  getDossier(id) {
+    return requestJson(`/api/dossiers/${encodeURIComponent(id)}`);
+  },
+  importV1Dossiers() {
+    return requestJson('/api/dossiers/import-v1', { method: 'POST' });
+  },
+  getDreamProposals() {
+    return requestJson('/api/dream/proposals');
+  },
+  runDreaming(payload = {}) {
+    return requestJson('/api/dream/run', {
+      method: 'POST',
+      timeoutMs: 90000,
+      body: JSON.stringify(payload),
+    });
+  },
+  confirmDreamProposal(id) {
+    return requestJson(`/api/dream/proposals/${encodeURIComponent(id)}/confirm`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+  rejectDreamProposal(id, reason = '') {
+    return requestJson(`/api/dream/proposals/${encodeURIComponent(id)}/reject`, {
+      method: 'POST',
+      body: JSON.stringify(reason ? { reason } : {}),
+    });
+  },
+  getMaintenanceStatus() {
+    return requestJson('/api/maintenance/status');
+  },
 };

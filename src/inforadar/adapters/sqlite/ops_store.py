@@ -244,3 +244,71 @@ class SqliteOpsStore:
                 """,
                 (alert_key, state, updated_ms),
             )
+
+    def list_sentinel_metrics(
+        self, source_type: str | None = None, limit: int = 30,
+    ) -> Sequence[SentinelSnapshot]:
+        cap = max(1, int(limit))
+        if source_type is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM sentinel_metrics WHERE source_type = ? ORDER BY window_day DESC, id DESC LIMIT ?;",
+                (source_type, cap),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM sentinel_metrics ORDER BY window_day DESC, id DESC LIMIT ?;",
+                (cap,),
+            ).fetchall()
+        return tuple(
+            SentinelSnapshot(
+                window_day=str(r["window_day"]),
+                source_type=str(r["source_type"]),
+                voices_per_1k_segments=float(r["voices_per_1k_segments"]),
+                rebuttal_ratio=float(r["rebuttal_ratio"]),
+                multi_speaker_retention=float(r["multi_speaker_retention"]),
+                unknown_ratio=float(r["unknown_ratio"]),
+                drift_detected=bool(r["drift_detected"]),
+                reason=str(r["reason"] or ""),
+            )
+            for r in rows
+        )
+
+    def list_alert_states(self) -> Sequence[tuple[str, str, int]]:
+        rows = self._conn.execute(
+            "SELECT alert_key, state, updated_ms FROM alert_state ORDER BY alert_key ASC;",
+        ).fetchall()
+        return tuple((str(r["alert_key"]), str(r["state"]), int(r["updated_ms"])) for r in rows)
+
+    def release_stale_held_spends(self, older_than_ms: int, settled_ms: int) -> int:
+        with transaction(self._conn):
+            cur = self._conn.execute(
+                "UPDATE spend SET paid_usd_micro = 0, status = 'settled', settled_ms = ? WHERE status = 'held' AND created_ms < ?;",
+                (int(settled_ms), int(older_than_ms)),
+            )
+            return int(cur.rowcount)
+
+    def count_quarantined(self) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM quarantine WHERE quarantined_ms IS NOT NULL;",
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def clear_stale_quarantine(
+        self, prefix: str | None = None, older_than_ms: int | None = None,
+    ) -> int:
+        clauses: list[str] = []
+        params: list[object] = []
+        if prefix:
+            clauses.append("substr(key, 1, ?) = ?")
+            params.extend((len(prefix), prefix))
+        if older_than_ms is not None:
+            clauses.append("quarantined_ms IS NOT NULL AND quarantined_ms < ?")
+            params.append(int(older_than_ms))
+        if not clauses:
+            clauses.append("quarantined_ms IS NOT NULL")
+        with transaction(self._conn):
+            cur = self._conn.execute(
+                f"DELETE FROM quarantine WHERE {' AND '.join(clauses)};",
+                tuple(params),
+            )
+            return int(cur.rowcount)

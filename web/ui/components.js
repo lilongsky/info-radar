@@ -89,7 +89,11 @@ export function formatSlotLabel(iss) {
   if (dm) { datePart = `${Number(dm[2])}月${Number(dm[3])}日`; rest = dm[4]; }
   const normalized = rest.toLowerCase();
   let slotText = '';
-  if (normalized.endsWith('-alert') || normalized === 'alert') slotText = SLOT_LABELS.alert;
+  const pmPlusRe = /(?:^|-)pm-plus(?:-\d+)?$/;
+  const manualMatch = normalized.match(/(?:^|-)manual-(\d{2})(\d{2})(?:-\d+)?$/);
+  if (pmPlusRe.test(normalized)) slotText = '晚间全景（增刊）';
+  else if (manualMatch) slotText = `手动快照 ${manualMatch[1]}:${manualMatch[2]}`;
+  else if (normalized.endsWith('-alert') || normalized === 'alert') slotText = SLOT_LABELS.alert;
   else if (normalized.endsWith('-am') || normalized === 'am') slotText = SLOT_LABELS.am;
   else if (normalized.endsWith('-pm') || normalized === 'pm') slotText = SLOT_LABELS.pm;
   else if (normalized.endsWith('-digest') || normalized === 'digest') slotText = SLOT_LABELS.digest;
@@ -97,6 +101,17 @@ export function formatSlotLabel(iss) {
   else slotText = rest.replace(/^mode_[a-z]-?/i, '') || SLOT_LABELS.digest;
 
   return datePart ? `${datePart} · ${slotText}` : slotText;
+}
+
+export function formatSyncProgressText(st, fallback = '正在同步与检测出刊，请稍候…') {
+  const p = st?.progress;
+  if (!p || !p.active || !p.label) return fallback;
+  const started = Number(p.started_ms) || 0;
+  const refMs = Number(p.updated_ms) || Date.now();
+  const elapsed = started > 0 && refMs >= started ? Math.floor((refMs - started) / 1000) : -1;
+  const detail = p.detail ? `：${p.detail}` : '';
+  const suffix = elapsed >= 0 ? `（已耗时 ${elapsed}s）` : '';
+  return `${p.label}${detail}${suffix}…`;
 }
 
 export function badge(text, extraClass = '') {

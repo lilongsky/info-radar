@@ -35,7 +35,8 @@ class RuntimeConfig(BaseModel):
     adsorption_min_sample: int = Field(default=20, ge=1)
     max_disputes_before_split: int = Field(default=6, ge=1)
     df_demote_ratio: float = Field(default=0.02, gt=0.0, le=1.0)
-    batch_segments: int = Field(default=4, ge=1)
+    batch_segments: int = Field(default=12, ge=1)
+    batch_max_chars: int = Field(default=3200, ge=400)
     max_tokens: int = Field(default=16384, ge=256)
     dynamic_effort_enabled: bool = True
     deadman_url: str | None = None
@@ -48,7 +49,7 @@ class RuntimeConfig(BaseModel):
     ingest_batch_size: int = Field(default=200, ge=1)
     ingest_flush_seconds: int = Field(default=2, ge=1)
     local_heavy_concurrency: int = Field(default=1, ge=1)
-    cloud_gateway_concurrency: int = Field(default=2, ge=1)
+    cloud_gateway_concurrency: int = Field(default=6, ge=1)
     vector_hot_window_days: int = Field(default=30, ge=1)
     vector_precision: Literal["float32", "float16"] = "float16"
     vector_hot_cache_max_mb: int = Field(default=64, ge=8)
@@ -68,6 +69,10 @@ class RuntimeConfig(BaseModel):
     max_alert_cards_per_issue: int = Field(default=12, ge=1)
     max_source_share: float = Field(default=0.45, gt=0.0, le=1.0)
     max_channel_cards: int = Field(default=8, ge=1)
+    enable_daytime_alerts: bool = False
+    read_only_when_due: bool = True
+    collect_only_backup_interval_hours: int = Field(default=12, ge=1)
+    blind_read_cycle_limit: int = Field(default=10000, ge=100)
 
 
 class SpendEntry(BaseModel):

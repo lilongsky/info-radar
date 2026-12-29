@@ -15,11 +15,8 @@ from inforadar.adapters.sqlite.derived_helpers import (
     SQL_UPSERT_OBSERVATION,
     SQL_UPSERT_SEGMENT,
     SQL_UPSERT_TOPIC_MEMBER,
-    chunked,
-    format_fts_query,
-    match_to_params,
-    observation_to_params,
-    row_to_segment,
+    chunked, format_fts_query, match_to_params,
+    observation_to_params, query_matches_for_target, row_to_segment,
 )
 from inforadar.contracts.artifact import Segment
 from inforadar.contracts.intent import IntentMatch
@@ -39,22 +36,7 @@ class SqliteDerivedStore:
         for seg in segments:
             if seg.artifact_a is None:
                 raise ValueError(f"segment {seg.segment_id} missing artifact_a")
-            rows.append(
-                (
-                    seg.segment_id,
-                    seg.artifact_a,
-                    seg.artifact_uid,
-                    seg.source,
-                    seg.channel,
-                    seg.scope.value,
-                    seg.posted_ms,
-                    seg.text,
-                    json.dumps(list(seg.speaker_roles), ensure_ascii=False),
-                    seg.span_start,
-                    seg.span_end,
-                    seg.digest,
-                )
-            )
+            rows.append((seg.segment_id, seg.artifact_a, seg.artifact_uid, seg.source, seg.channel, seg.scope.value, seg.posted_ms, seg.text, json.dumps(list(seg.speaker_roles), ensure_ascii=False), seg.span_start, seg.span_end, seg.digest))
         with transaction(self._conn):
             self._conn.executemany(SQL_UPSERT_SEGMENT, rows)
 
@@ -218,6 +200,9 @@ class SqliteDerivedStore:
             collected.extend(IntentMatch.model_validate_json(r["payload"]) for r in rows)
         collected.sort(key=lambda m: (m.created_ms, m.match_id))
         return tuple(collected)
+
+    def list_matches_for_target(self, target: str, limit: int = 20) -> Sequence[IntentMatch]:
+        return query_matches_for_target(self._conn, target, limit=limit)
 
     def link_topic_member(self, tid: str, segment_id: str, obs_id: str, assigned_ms: int) -> None:
         self.link_topic_members(((tid, segment_id, obs_id, assigned_ms),))

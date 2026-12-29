@@ -1,7 +1,7 @@
 import { api } from '../api/client.js';
 import { renderCoverageDetails, renderIssueView } from '../features/issue_view.js';
 import { isLocalOnlyCard } from '../features/probe_view.js';
-import { clearNode, el } from '../ui/components.js';
+import { clearNode, el, formatSyncProgressText } from '../ui/components.js';
 
 const BOOT_CACHE_KEY = 'ir2_boot_cache_v1';
 
@@ -13,6 +13,7 @@ const state = {
 
 let drawerPromise = null;
 let askReadyPromise = null;
+let topicsModPromise = null;
 let watchModPromise = null;
 let hindsightModPromise = null;
 let settingsModPromise = null;
@@ -39,6 +40,25 @@ function ensureAskPanel() {
   return askReadyPromise;
 }
 
+async function openTopicsTab() {
+  if (!topicsModPromise) topicsModPromise = import('../features/topics_panel.js');
+  const { renderTopicsPanel } = await topicsModPromise;
+  await renderTopicsPanel(document.getElementById('topics-container'), {
+    onOpenIssue: async (issueId) => {
+      if (!issueId) return;
+      const m = String(issueId).match(/-(mode_[ab])-/);
+      const modeChanged = Boolean(m && m[1] !== state.mode);
+      if (modeChanged) { state.mode = m[1]; syncModeButtons(); }
+      state.activeIssueId = issueId;
+      await switchTab('issues');
+      if (modeChanged || !state.issues.some((x) => x.id === issueId)) await loadBootstrap(true);
+      else await selectIssueDetail(issueId);
+    },
+    onAskTopic: handleAskTopic,
+    onWatchTopic: handleWatchTopic,
+  });
+}
+
 async function openWatchesTab() {
   if (!watchModPromise) watchModPromise = import('../features/watch_panel.js');
   const { renderWatchPanel } = await watchModPromise;
@@ -56,19 +76,13 @@ async function openSettingsTab() {
 
 function readBootCache() {
   try {
-    const raw = localStorage.getItem(BOOT_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(localStorage.getItem(BOOT_CACHE_KEY) || 'null');
     return parsed && typeof parsed === 'object' ? parsed : null;
   } catch { return null; }
 }
-
 function saveBootCache(payload) {
-  try {
-    if (payload && typeof payload === 'object') localStorage.setItem(BOOT_CACHE_KEY, JSON.stringify(payload));
-  } catch { /* ignore quota errors */ }
+  try { if (payload && typeof payload === 'object') localStorage.setItem(BOOT_CACHE_KEY, JSON.stringify(payload)); } catch { /* quota */ }
 }
-
 function formatBudgetHint(budgetMicro) {
   if (budgetMicro === null || budgetMicro === undefined) return '不限预算';
   const n = Number(budgetMicro);
@@ -104,24 +118,17 @@ async function refreshHealth() {
 }
 
 function openReceiptModal(coverage) {
-  const modal = document.getElementById('receipt-modal');
-  const body = document.getElementById('receipt-modal-body');
+  const [modal, body] = [document.getElementById('receipt-modal'), document.getElementById('receipt-modal-body')];
   if (!modal || !body) return;
   renderCoverageDetails(body, coverage || state.activeCoverage);
-  modal.classList.add('is-open');
-  modal.setAttribute('aria-hidden', 'false');
+  modal.classList.add('is-open'); modal.setAttribute('aria-hidden', 'false');
 }
-
 function closeReceiptModal() {
   const modal = document.getElementById('receipt-modal');
-  if (!modal) return;
-  modal.classList.remove('is-open');
-  modal.setAttribute('aria-hidden', 'true');
+  if (modal) { modal.classList.remove('is-open'); modal.setAttribute('aria-hidden', 'true'); }
 }
-
 function bindReceiptModal() {
-  const toggleBtn = document.getElementById('coverage-toggle-btn');
-  if (toggleBtn) toggleBtn.addEventListener('click', () => openReceiptModal(state.activeCoverage));
+  document.getElementById('coverage-toggle-btn')?.addEventListener('click', () => openReceiptModal(state.activeCoverage));
   document.querySelectorAll('[data-close-receipt]').forEach((node) => node.addEventListener('click', closeReceiptModal));
   document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeReceiptModal(); });
 }
@@ -141,11 +148,9 @@ function applyBootstrapPayload(data) {
   state.activeCoverage = active ? active.coverage : null;
   if (active && active.id) state.detailCache.set(active.id, active);
   if (data.sync && data.sync.running) {
-    state.syncState = { running: true, text: '同步中…' };
+    state.syncState = { running: true, text: formatSyncProgressText(data.sync, '同步中…') };
     if (!state.syncTimer) state.syncTimer = setTimeout(pollSyncStatus, 2000);
-  } else {
-    state.syncState = { running: false, text: '' };
-  }
+  } else state.syncState = { running: false, text: '' };
   renderCurrentIssueView();
 }
 
@@ -153,17 +158,14 @@ async function switchTab(tabName) {
   state.tab = tabName;
   document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('is-active', b.dataset.tab === tabName));
   document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('is-active', p.id === `tab-${tabName}`));
-  if (tabName === 'ask') {
-    await ensureAskPanel();
-  } else if (tabName === 'watches') {
-    await openWatchesTab();
-  } else if (tabName === 'hindsight') {
+  if (tabName === 'topics') await openTopicsTab();
+  else if (tabName === 'ask') await ensureAskPanel();
+  else if (tabName === 'watches') await openWatchesTab();
+  else if (tabName === 'hindsight') {
     if (!hindsightModPromise) hindsightModPromise = import('../features/hindsight_view.js');
     const { renderHindsightView } = await hindsightModPromise;
     await renderHindsightView(document.getElementById('hindsight-container'));
-  } else if (tabName === 'settings') {
-    await openSettingsTab();
-  }
+  } else if (tabName === 'settings') await openSettingsTab();
 }
 
 function renderLoadError(msg) {
@@ -178,6 +180,38 @@ function renderLoadError(msg) {
   ]));
 }
 
+async function handleAskTopic(title, card) {
+  const q = String(title || '').trim(); if (!q) return;
+  await switchTab('ask');
+  const form = document.querySelector('#ask-container .ask-form');
+  const input = document.querySelector('#ask-container .ask-form input');
+  if (input) { input.value = q; input.focus(); }
+  if (card && isLocalOnlyCard(card)) {
+    const resultEl = document.getElementById('ask-result');
+    if (resultEl) { clearNode(resultEl); resultEl.appendChild(el('div', { className: 'empty-state', textContent: '该卡片含本地私密内容，已填入检索框但未自动发送至云端综合；确认脱敏需求后可手动点击「检索问答」。' })); }
+    return;
+  }
+  if (form) {
+    if (typeof form.requestSubmit === 'function') form.requestSubmit();
+    else form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  }
+}
+
+async function handleWatchTopic(title, btn) {
+  const text = String(title || '').trim(); if (!text) return false;
+  if (btn) btn.disabled = true;
+  try {
+    await api.createWatch({ target: text.slice(0, 40), query: text, expires_days: 7 });
+    if (btn) { btn.disabled = false; btn.textContent = '已盯梢 ✓'; btn.classList.add('is-active'); }
+    await refreshHealth();
+    if (state.tab === 'watches') await openWatchesTab();
+    return true;
+  } catch (err) {
+    if (btn) { btn.disabled = false; btn.title = `盯梢失败：${err.message}`; }
+    throw err;
+  }
+}
+
 function renderCurrentIssueView() {
   renderIssueView({
     issues: state.issues, activeIssue: state.activeDetail, syncState: state.syncState,
@@ -186,9 +220,7 @@ function renderCurrentIssueView() {
     onOpenArtifact: (artifactA, text) => getDrawer().then((d) => d.openArtifact(artifactA, text)),
     onProbeCard: async (issueId, card) => {
       const data = await api.probeCard(issueId, card.card_id);
-      if (!data || !data.probe || typeof data.probe !== 'object' || typeof data.probe.summary !== 'string') {
-        throw new Error('深挖响应格式异常');
-      }
+      if (!data || !data.probe || typeof data.probe !== 'object' || typeof data.probe.summary !== 'string') throw new Error('深挖响应格式异常');
       if (state.activeDetail && state.activeDetail.id === issueId) {
         const hit = (state.activeDetail.cards || []).find((c) => c.card_id === card.card_id);
         if (hit) hit.probe = data.probe;
@@ -197,41 +229,8 @@ function renderCurrentIssueView() {
       }
       return data.probe;
     },
-    onAskTopic: async (title, card) => {
-      const q = String(title || '').trim();
-      if (!q) return;
-      await switchTab('ask');
-      const form = document.querySelector('#ask-container .ask-form');
-      const input = document.querySelector('#ask-container .ask-form input');
-      if (input) { input.value = q; input.focus(); }
-      if (card && isLocalOnlyCard(card)) {
-        const resultEl = document.getElementById('ask-result');
-        if (resultEl) {
-          clearNode(resultEl);
-          resultEl.appendChild(el('div', { className: 'empty-state', textContent: '该卡片含本地私密内容，已填入检索框但未自动发送至云端综合；确认脱敏需求后可手动点击「检索问答」。' }));
-        }
-        return;
-      }
-      if (form) {
-        if (typeof form.requestSubmit === 'function') form.requestSubmit();
-        else form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-      }
-    },
-    onWatchTopic: async (title, btn) => {
-      const text = String(title || '').trim();
-      if (!text) return false;
-      if (btn) btn.disabled = true;
-      try {
-        await api.createWatch({ target: text.slice(0, 40), query: text, expires_days: 7 });
-        if (btn) { btn.disabled = false; btn.textContent = '已盯梢 ✓'; btn.classList.add('is-active'); }
-        await refreshHealth();
-        if (state.tab === 'watches') await openWatchesTab();
-        return true;
-      } catch (err) {
-        if (btn) { btn.disabled = false; btn.title = `盯梢失败：${err.message}`; }
-        throw err;
-      }
-    },
+    onAskTopic: handleAskTopic,
+    onWatchTopic: handleWatchTopic,
     onFeedback: async (card, signal, btn) => {
       if (!card || !signal) return false;
       if (btn) btn.disabled = true;
@@ -283,7 +282,7 @@ async function pollSyncStatus() {
   try {
     const st = await api.getSyncStatus();
     if (st.running) {
-      state.syncState = { running: true, text: '同步中…' };
+      state.syncState = { running: true, text: formatSyncProgressText(st, '同步中…') };
       renderCurrentIssueView();
       state.syncTimer = setTimeout(pollSyncStatus, 2000);
       return;

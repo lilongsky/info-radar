@@ -14,6 +14,47 @@ from inforadar.contracts.intent import IntentKind, IntentMatch, IntentRecord
 
 _NEGATIVE_TARGET_TOKENS = ("exclude", "block", "demote", "neg:", "negative:", "排除", "降频", "负向", "屏蔽")
 _QUOTED_OR_SPLIT_RE = re.compile(r"[；;、,，/]+")
+_SUB_KW_SPLIT_RE = re.compile(r"[：:——（()）与和及]+")
+_LEADING_NOISE_RE = re.compile(r"^(?:手动高亮强正向[：:]|note[：:]|不要|仅过滤|仅针对)+", re.IGNORECASE)
+_TRAILING_NOISE_RE = re.compile(
+    r"(?:属明确负向|属强正向|属正向|属关注|相关正向|自身故障不进日报|不进入日报|不进日报)+$"
+)
+_TRIM_WRAP_CHARS = " \t\r\n*“”\"'‘’。；;、,，"
+_FILLER_TOKENS = frozenset({"相关", "内容", "讨论", "问题"})
+
+
+def _clean_keyword_phrase(raw: str) -> str:
+    text = raw.strip(_TRIM_WRAP_CHARS)
+    while text:
+        prev = text
+        text = _LEADING_NOISE_RE.sub("", text).strip(_TRIM_WRAP_CHARS)
+        text = _TRAILING_NOISE_RE.sub("", text).strip(_TRIM_WRAP_CHARS)
+        if text == prev:
+            break
+    return text
+
+
+def _extract_constitution_keywords(body: str) -> list[str]:
+    """Keep original split phrases and append cleaned atomic sub-keywords."""
+    keywords: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        if tok and tok not in seen:
+            seen.add(tok)
+            keywords.append(tok)
+
+    raw_phrases = [p.strip() for p in _QUOTED_OR_SPLIT_RE.split(body) if p.strip()]
+    for phrase in raw_phrases:
+        _add(phrase)
+        cleaned = _clean_keyword_phrase(phrase)
+        if len(cleaned) >= 2 and cleaned not in _FILLER_TOKENS:
+            _add(cleaned)
+        for sub in _SUB_KW_SPLIT_RE.split(cleaned or phrase):
+            sub_clean = _clean_keyword_phrase(sub)
+            if len(sub_clean) >= 2 and sub_clean not in _FILLER_TOKENS:
+                _add(sub_clean)
+    return keywords
 
 
 @dataclass(frozen=True)
@@ -224,7 +265,7 @@ def parse_v1_constitution_to_intents(
     records: list[IntentRecord] = []
     seen_targets: set[str] = set()
     for kind, prefix, body in custom_bullets:
-        kws = [p.strip() for p in _QUOTED_OR_SPLIT_RE.split(body) if p.strip()]
+        kws = _extract_constitution_keywords(body)
         if not kws:
             continue
         norm = " ".join(body.lower().split())

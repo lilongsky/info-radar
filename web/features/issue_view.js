@@ -2,6 +2,7 @@ import {
   badge, clearNode, el, formatCommunityChip, formatMs, formatRelativeMs,
   formatSlotLabel, isNaiveConcatSummary, sourceLabel, summarizeCoverage, tierLabel,
 } from '../ui/components.js';
+import { renderIssueOverview } from './issue_overview.js';
 import {
   isValidProbe, probeButtonLabel, renderProbePanel, syncHeaderProbeBadge,
 } from './probe_view.js';
@@ -218,6 +219,7 @@ function renderCard(issueId, card, meta, callbacks) {
     meta.communityCount > 0 ? badge(`${meta.communityCount} 个社区`, meta.communityCount >= 2 ? 'badge-ok' : '') : null,
     meta.minorityText ? badge(`少数反方 ${meta.minorityText}`, 'badge-minority') : null,
     card.is_cross_day ? badge('跨日补齐') : null,
+    card.rumor_status === 'verified_multi_source' ? badge('传闻已多源验证', 'badge-ok') : (card.rumor_status === 'single_source_unverified' ? badge('单源初报待核实', 'badge-minority') : null),
   ]);
   syncHeaderProbeBadge(badgeRow, card.probe);
   const header = el('div', { className: 'card-header' }, [
@@ -254,9 +256,12 @@ function renderCard(issueId, card, meta, callbacks) {
 
 function makeSyncButton(syncState, onTriggerSync, primary = false) {
   const running = Boolean(syncState?.running);
+  const rawTxt = String(syncState?.text || '').trim();
+  const shortTxt = rawTxt.length > 26 ? `${rawTxt.slice(0, 25)}…` : rawTxt;
   const btn = el('button', {
     type: 'button', className: primary ? 'btn-primary sync-btn' : 'btn-ghost sync-btn',
-    disabled: running, textContent: running ? '同步中…' : '立即同步',
+    disabled: running, textContent: running ? (shortTxt || '同步中…') : '立即同步',
+    ...(running && rawTxt ? { title: rawTxt } : {}),
   });
   btn.addEventListener('click', () => onTriggerSync?.({ respect_schedule: true }));
   return btn;
@@ -316,30 +321,30 @@ export function renderIssueView({
     ...allSources.map((s) => el('option', { value: s, textContent: sourceLabel(s) })),
   ]);
   srcSelect.value = uiState.sourceFilter;
-  srcSelect.addEventListener('change', () => { uiState.sourceFilter = srcSelect.value; paintGrid(); });
   const searchInput = el('input', {
     type: 'search', className: 'filter-search', placeholder: '筛选标题、摘要或来源…',
     'aria-label': '筛选卡片关键词', value: uiState.searchQuery,
   });
   searchInput.addEventListener('input', () => { uiState.searchQuery = searchInput.value; paintGrid(); });
-  const digestBanner = activeIssue.digest
-    ? el('div', { className: 'issue-digest-banner' }, [el('strong', { textContent: '本期总览：' }), document.createTextNode(activeIssue.digest)])
-    : null;
+  let overviewEl = null;
   const gridWrap = el('div', { className: 'cards-grid-wrap' });
   const callbacks = { onOpenCitation, onOpenArtifact, onAskTopic, onWatchTopic, onFeedback, onProbeCard };
   const paintGrid = () => {
     clearNode(gridWrap); activePaintRefs.clear();
     const filtered = entries.filter(({ card, meta }) => matchesFilters(card, meta));
-    if (!filtered.length) {
-      gridWrap.appendChild(el('div', { className: 'empty-state', textContent: '没有符合当前筛选条件的卡片。' })); return;
-    }
+    if (!filtered.length) { gridWrap.appendChild(el('div', { className: 'empty-state', textContent: '没有符合当前筛选条件的卡片。' })); return; }
     const grid = el('div', { className: 'cards-grid' });
     filtered.forEach(({ card, meta }) => grid.appendChild(renderCard(activeIssue.id, card, meta, callbacks)));
     gridWrap.appendChild(grid);
   };
+  overviewEl = renderIssueOverview(activeIssue, {
+    activeSource: uiState.sourceFilter,
+    onSelectSource: (src) => { uiState.sourceFilter = src; srcSelect.value = src; paintGrid(); },
+  });
+  srcSelect.addEventListener('change', () => { uiState.sourceFilter = srcSelect.value; overviewEl?._syncActiveSource?.(uiState.sourceFilter); paintGrid(); });
   containerEl.append(
     el('div', { className: 'issue-filter-bar' }, [pillsRow, el('div', { className: 'filter-controls' }, [srcSelect, searchInput])]),
-    digestBanner || document.createTextNode(''), gridWrap,
+    overviewEl || document.createTextNode(''), gridWrap,
   );
   paintGrid();
 }

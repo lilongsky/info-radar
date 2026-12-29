@@ -283,7 +283,7 @@ def test_replace_topic_members_pagination_same_day_alerts_and_redundant_cycle_sk
         derived.save_observations([o1, o2])
         derived.replace_topic_members([(t1.tid, s1.segment_id, o1.obs_id, 1000), (t2.tid, s2.segment_id, o2.obs_id, 2000)])
         cov = CoverageSnapshot(captured_ms=clock.now_ms(), overall_status=CoverageStatus.COMPLETE)
-        cfg = RuntimeConfig(env="shadow", cadence_modes=("mode_a",))
+        cfg = RuntimeConfig(env="shadow", cadence_modes=("mode_a",), enable_daytime_alerts=True)
         first_batch = compose_issues_for_modes([t1], radar, derived, clock, cfg, cov, "2026-12-28", deterministic_only=True)
         for ts, iss in first_batch:
             radar.publish_issue_bundle(ts, iss, (), ())
@@ -646,7 +646,7 @@ def test_dual_audit_fts_or_budget_skip_watch_validation_local_isolation_and_sche
             def send_issue(self, issue: Issue, dest: str) -> tuple[bool, str]:
                 return True, "ok"
 
-        zero_budget_cfg = RuntimeConfig(env="shadow", daily_budget_usd_micro=0, cadence_modes=("mode_a",), digest_pm_hour=22)
+        zero_budget_cfg = RuntimeConfig(env="shadow", daily_budget_usd_micro=0, cadence_modes=("mode_a",), digest_pm_hour=22, read_only_when_due=False)
         rt_b = AppRuntime(
             env="shadow", data_root=tmp_path, web_root=tmp_path, config=zero_budget_cfg,
             radar_store=radar, derived_store=derived, ops_store=ops, object_store=None,
@@ -691,7 +691,7 @@ def test_mode_a_alert_wakeup_cross_midnight_and_mode_b_isolation(tmp_path: Path)
         def _make_rt(now_ms: int, modes: tuple[str, ...] = ("mode_a",)) -> AppRuntime:
             cfg = RuntimeConfig(
                 env="shadow", cadence_modes=modes, tz_offset_hours=8,
-                digest_am_hour=8, digest_pm_hour=22,
+                digest_am_hour=8, digest_pm_hour=22, enable_daytime_alerts=True, read_only_when_due=False,
             )
             return AppRuntime(
                 env="shadow", data_root=tmp_path, web_root=tmp_path, config=cfg,
@@ -776,7 +776,7 @@ def test_mode_a_alert_wakeup_cross_midnight_and_mode_b_isolation(tmp_path: Path)
         pm_now_ms = day2_now_ms + 13 * 3_600_000  # 22:00 UTC+8
         pm_out = compose_issues_for_modes(
             [t_y, t_eq], radar, derived, _Clock(pm_now_ms),
-            RuntimeConfig(env="shadow", cadence_modes=("mode_a",), tz_offset_hours=8, digest_pm_hour=22),
+            RuntimeConfig(env="shadow", cadence_modes=("mode_a",), tz_offset_hours=8, digest_pm_hour=22, enable_daytime_alerts=True),
             cov, "2026-12-29", deterministic_only=True,
         )
         assert [iss.id for _, iss in pm_out] == ["2026-12-29-mode_a-pm"]
@@ -794,7 +794,7 @@ def test_mode_a_alert_wakeup_cross_midnight_and_mode_b_isolation(tmp_path: Path)
         derived.replace_topic_members([(t_y_rolled.tid, seg_y.segment_id, obs_y.obs_id, day2_now_ms)])
         res_rolled = compose_issues_for_modes(
             [t_y_rolled], radar, derived, _Clock(day2_now_ms + 9000),
-            RuntimeConfig(env="shadow", cadence_modes=("mode_a",), tz_offset_hours=8),
+            RuntimeConfig(env="shadow", cadence_modes=("mode_a",), tz_offset_hours=8, enable_daytime_alerts=True),
             cov, "2026-12-29", deterministic_only=True,
         )
         assert all(iss.kind != IssueKind.ALERT for _, iss in res_rolled)
@@ -855,6 +855,7 @@ def test_mode_a_alert_wakeup_cross_midnight_and_mode_b_isolation(tmp_path: Path)
         capped_rt.config = RuntimeConfig(
             env="shadow", cadence_modes=("mode_a",), tz_offset_hours=8,
             digest_am_hour=8, digest_pm_hour=22, max_alert_cards_per_issue=2,
+            enable_daytime_alerts=True, read_only_when_due=False,
         )
         _seed_alert("a-cap1", "o-cap1", "CapVuln-One", "严重漏洞 CapVuln-One", day2_now_ms + 19_000)
         _seed_alert("a-cap2", "o-cap2", "CapVuln-Two", "严重漏洞 CapVuln-Two", day2_now_ms + 19_500)

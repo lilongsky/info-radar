@@ -25,6 +25,7 @@ from inforadar.domain.synthesis import (
 from inforadar.ports.clock import ClockPort
 from inforadar.ports.reader import CardSynthesizerPort
 from inforadar.ports.store import DerivedStorePort, RadarStorePort
+from inforadar.usecases.compose_overview import build_issue_digest_text, resolve_pm_digest_slot
 from inforadar.usecases.compose_sweep import (
     TopicBundle,
     select_and_sweep_topics,
@@ -37,11 +38,7 @@ _CRITICAL_SEVERITIES = frozenset({"high", "critical"})
 
 def is_critical_alert_obs(obs: Observation) -> bool:
     """Return True if an observation carries a triggered high/critical alert."""
-    return bool(
-        obs.alert
-        and obs.alert.triggered
-        and (obs.alert.severity or "").strip().lower() in _CRITICAL_SEVERITIES
-    )
+    return bool(obs.alert and obs.alert.triggered and (obs.alert.severity or "").strip().lower() in _CRITICAL_SEVERITIES)
 
 
 def _local_day_str(ts_ms: int, tz_offset_hours: int) -> str:
@@ -272,6 +269,7 @@ def compose_issues_for_modes(
     force_receipt_reason: str | None = None,
     allowed_digest_slots: set[str] | None = None,
     existing_issue_ids: set[str] | None = None,
+    force_publish: bool = False,
 ) -> list[tuple[list[Topic], Issue]]:
     """Compose Mode A / Mode B issues over the Observation cache, skipping already-issued slots."""
     now_ms = clock.now_ms()
@@ -283,30 +281,27 @@ def compose_issues_for_modes(
     summaries_fn = getattr(radar_store, "list_issue_summaries", None)
     all_summaries = list(summaries_fn(limit=500)) if callable(summaries_fn) else prior_issues
     existing_ids = (set(existing_issue_ids) if existing_issue_ids is not None else set()) | {s.id for s in all_summaries}
-    alert_issues = [
-        full for s in all_summaries if s.kind == IssueKind.ALERT
-        and (full := (loaded_by_id.get(s.id) or radar_store.get_issue(s.id))) is not None
-    ]
+    alert_issues = [full for s in all_summaries if s.kind == IssueKind.ALERT and (full := (loaded_by_id.get(s.id) or radar_store.get_issue(s.id))) is not None] if (alerts_on := bool(getattr(config, "enable_daytime_alerts", False))) else []
     bundles = select_and_sweep_topics(topics, radar_store, derived_store, config, now_ms)
     if not bundles:
         return [build_one_line_receipt_issue(f"{day_label}-{m}-receipt", now_ms, a_max, i_max, coverage, "本周期无有效新增观察，输出安心回执", CadenceMode(m)) for m in config.cadence_modes]
     degradation = "deterministic_light" if (deterministic_only or synthesizer is None) else "full"
-    tz_off = int(getattr(config, "tz_offset_hours", 0))
+    tz_off, pm_hour = int(getattr(config, "tz_offset_hours", 0)), int(getattr(config, "digest_pm_hour", 22))
     alerted_today_tids, prior_alert_at_by_tid, prior_alert_at_by_art = extract_alert_history(alert_issues, day_label, tz_off)
     alert_cap = max(0, int(getattr(config, "max_alert_cards_per_issue", 12)) - len(alerted_today_tids))
     min_alert_ms = max(0, now_ms - 86_400_000)
     modes = set(config.cadence_modes)
-    def _want_digest(slot: str) -> bool:
-        return slot not in existing_ids and (allowed_digest_slots is None or slot in allowed_digest_slots)
-    want_a_pm = CadenceMode.MODE_A.value in modes and _want_digest(f"{day_label}-mode_a-pm")
-    want_b_am = CadenceMode.MODE_B.value in modes and _want_digest(f"{day_label}-mode_b-am")
-    want_b_pm = CadenceMode.MODE_B.value in modes and _want_digest(f"{day_label}-mode_b-pm")
+    a_pm_slot = resolve_pm_digest_slot(day_label, CadenceMode.MODE_A.value, now_ms, tz_off, pm_hour, existing_ids, force_publish=force_publish, allowed_digest_slots=allowed_digest_slots) if CadenceMode.MODE_A.value in modes else None
+    b_pm_slot = resolve_pm_digest_slot(day_label, CadenceMode.MODE_B.value, now_ms, tz_off, pm_hour, existing_ids, force_publish=force_publish, allowed_digest_slots=allowed_digest_slots) if CadenceMode.MODE_B.value in modes else None
+    b_am_slot = f"{day_label}-mode_b-am"
+    want_a_pm, want_b_pm = (a_pm_slot is not None), (b_pm_slot is not None)
+    want_b_am = CadenceMode.MODE_B.value in modes and b_am_slot not in existing_ids and (allowed_digest_slots is None or b_am_slot in allowed_digest_slots)
     want_any_pm = want_a_pm or want_b_pm
     alert_cards, flash_cards, panorama_cards, used_topics, prepared = [], [], [], [], []
     for b in bundles:
         used_topics.append(b.topic)
         seg_to_art = {s.segment_id: s.artifact_a for s in b.segments if s.artifact_a}
-        needs_alert = CadenceMode.MODE_A.value in modes and topic_needs_alert(b.topic.tid, b.observations, alerted_today_tids, prior_alert_at_by_tid, min_created_ms=min_alert_ms, prior_alert_at_by_art=prior_alert_at_by_art, seg_to_art=seg_to_art)
+        needs_alert = alerts_on and CadenceMode.MODE_A.value in modes and topic_needs_alert(b.topic.tid, b.observations, alerted_today_tids, prior_alert_at_by_tid, min_created_ms=min_alert_ms, prior_alert_at_by_art=prior_alert_at_by_art, seg_to_art=seg_to_art)
         is_cross_day = len(b.communities) >= 2 or any(any(c.tid == b.topic.tid for c in iss.cards) for iss in prior_issues)
         if want_any_pm and (corr_card := _check_prior_overturns(b, prior_issues, coverage)) is not None:
             panorama_cards.append(corr_card)
@@ -338,11 +333,14 @@ def compose_issues_for_modes(
     issues: list[tuple[list[Topic], Issue]] = []
     if CadenceMode.MODE_A.value in modes and alert_cards:
         alert_slot = _next_alert_slot(day_label, existing_ids, alert_cards)
-        issues.append((used_topics, _make_issue(alert_slot, IssueKind.ALERT, CadenceMode.MODE_A, degradation, now_ms, a_max, i_max, coverage, alert_cards, f"Mode A 日间高优即时提醒（{len(alert_cards)} 张）")))
-    if want_a_pm:
-        issues.append((used_topics, _make_issue(f"{day_label}-mode_a-pm", IssueKind.DIGEST, CadenceMode.MODE_A, degradation, now_ms, a_max, i_max, coverage, panorama_cards, f"Mode A 晚间跨社区全景主报（{len(panorama_cards)} 张）")))
+        alert_digest = build_issue_digest_text(alert_cards, f"Mode A 日间高优即时提醒（{len(alert_cards)} 张）", alert_slot, coverage, synthesizer=synthesizer, deterministic_only=deterministic_only)
+        issues.append((used_topics, _make_issue(alert_slot, IssueKind.ALERT, CadenceMode.MODE_A, degradation, now_ms, a_max, i_max, coverage, alert_cards, alert_digest)))
+    pm_digest = build_issue_digest_text(panorama_cards, f"跨社区全景主报（{len(panorama_cards)} 张）", a_pm_slot or b_pm_slot or f"{day_label}-pm", coverage, synthesizer=synthesizer, deterministic_only=deterministic_only) if want_any_pm else ""
+    if a_pm_slot is not None:
+        issues.append((used_topics, _make_issue(a_pm_slot, IssueKind.DIGEST, CadenceMode.MODE_A, degradation, now_ms, a_max, i_max, coverage, panorama_cards, pm_digest)))
     if want_b_am:
-        issues.append((used_topics, _make_issue(f"{day_label}-mode_b-am", IssueKind.DIGEST, CadenceMode.MODE_B, degradation, now_ms, a_max, i_max, coverage, flash_cards, f"Mode B 早间快讯（{len(flash_cards)} 张）")))
-    if want_b_pm:
-        issues.append((used_topics, _make_issue(f"{day_label}-mode_b-pm", IssueKind.DIGEST, CadenceMode.MODE_B, degradation, now_ms, a_max, i_max, coverage, panorama_cards, f"Mode B 晚间全景报（{len(panorama_cards)} 张）")))
+        b_am_digest = build_issue_digest_text(flash_cards, f"Mode B 早间快讯（{len(flash_cards)} 张）", b_am_slot, coverage, synthesizer=None, deterministic_only=True)
+        issues.append((used_topics, _make_issue(b_am_slot, IssueKind.DIGEST, CadenceMode.MODE_B, degradation, now_ms, a_max, i_max, coverage, flash_cards, b_am_digest)))
+    if b_pm_slot is not None:
+        issues.append((used_topics, _make_issue(b_pm_slot, IssueKind.DIGEST, CadenceMode.MODE_B, degradation, now_ms, a_max, i_max, coverage, panorama_cards, pm_digest)))
     return issues

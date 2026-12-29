@@ -88,6 +88,8 @@ def online_backup_db(src_db: Path, dst_db: Path) -> Dict[str, Any]:
         src_conn.execute("PRAGMA busy_timeout=5000;")
         src_conn.backup(dst_conn)
         dst_conn.commit()
+        dst_conn.execute("PRAGMA journal_mode=DELETE;")
+        dst_conn.commit()
     finally:
         dst_conn.close()
         src_conn.close()
@@ -206,6 +208,31 @@ def prune_old_backups(backup_root: Path, keep: int = 7) -> int:
         shutil.rmtree(path)
         deleted += 1
     return deleted
+
+
+def sync_snapshot_to_nas(snap_dir: Path, nas_dir: Path | str | None) -> Dict[str, Any]:
+    """Atomically copy a verified snapshot directory to NAS if mounted and writable."""
+    if nas_dir is None or not str(nas_dir).strip():
+        return {"status": "skipped_unconfigured"}
+    nas_path = Path(nas_dir)
+    if not nas_path.is_dir() or not os.access(nas_path, os.W_OK):
+        return {"status": "skipped_unmounted", "nas_dir": str(nas_path)}
+    src = Path(snap_dir)
+    if not src.is_dir():
+        return {"status": "skipped_missing_snapshot", "snapshot_dir": str(src)}
+    target = nas_path / src.name
+    if target.exists():
+        return {"status": "already_synced", "target": str(target)}
+    stage = nas_path / f".{src.name}.staging.{os.getpid()}"
+    try:
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+        shutil.copytree(src, stage)
+        os.rename(str(stage), str(target))
+        return {"status": "synced", "target": str(target)}
+    except OSError as exc:
+        shutil.rmtree(stage, ignore_errors=True)
+        return {"status": "skipped_error", "error": str(exc)[:200]}
 
 
 def _shell_encrypt_hook(cmd_template: str) -> Callable[[Path], Path]:
