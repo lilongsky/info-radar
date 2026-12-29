@@ -262,7 +262,7 @@ def test_replace_topic_members_pagination_same_day_alerts_and_redundant_cycle_sk
                 out = []
                 for s in segments:
                     self.seen.append(s.text)
-                    out.append(_obs(f"obs-{s.segment_id}", "警报事件", s.text, seg_id=s.segment_id, alert_severity="high"))
+                    out.append(_obs(f"obs-{s.segment_id}", "常规事件", s.text, seg_id=s.segment_id))
                 return tuple(out)
 
         reader = _CountingReader()
@@ -661,6 +661,183 @@ def test_dual_audit_fts_or_budget_skip_watch_validation_local_isolation_and_sche
         assert res_skip["observations_saved"] == 0
         assert res_skip["skipped_redundant_cycle"] is True
         assert [o.obs_id for o in derived.list_recent_observations(since_ms=0, limit=10)] == ["obs-loc-1"]
+    finally:
+        r_conn.close()
+        d_conn.close()
+        o_conn.close()
+
+
+def test_mode_a_alert_wakeup_cross_midnight_and_mode_b_isolation(tmp_path: Path) -> None:
+    init_databases(tmp_path)
+    r_conn = open_sqlite(tmp_path / "radar.sqlite")
+    d_conn = open_sqlite(tmp_path / "derived.sqlite")
+    o_conn = open_sqlite(tmp_path / "ops.sqlite")
+    try:
+        radar, derived, ops = SqliteRadarStore(r_conn), SqliteDerivedStore(d_conn), SqliteOpsStore(o_conn)
+        # 2026-12-29 09:00 UTC+8 == 2026-12-29 01:00 UTC
+        day1_alert_ms = 1_798_470_000_000  # 2026-12-28 15:00 UTC (23:00 UTC+8)
+        day2_now_ms = 1_798_506_000_000    # 2026-12-29 01:00 UTC (09:00 UTC+8, < 22:00)
+
+        class _NoopDelivery:
+            is_shadow_sink = True
+
+            def send_issue(self, issue: Issue, dest: str) -> tuple[bool, str]:
+                return True, "ok"
+
+        class _EmptyReader:
+            def read(self, segments: Sequence[Segment], glossary: Mapping[str, str]) -> Sequence[Observation]:
+                return ()
+
+        def _make_rt(now_ms: int, modes: tuple[str, ...] = ("mode_a",)) -> AppRuntime:
+            cfg = RuntimeConfig(
+                env="shadow", cadence_modes=modes, tz_offset_hours=8,
+                digest_am_hour=8, digest_pm_hour=22,
+            )
+            return AppRuntime(
+                env="shadow", data_root=tmp_path, web_root=tmp_path, config=cfg,
+                radar_store=radar, derived_store=derived, ops_store=ops, object_store=None,
+                clock=_Clock(now_ms), reader=_EmptyReader(), synthesizer=None, delivery=_NoopDelivery(),
+                hybrid_search=None, budget=None,
+                init_fn=lambda: {}, bridge_v1_fn=lambda *_: {}, rebuild_derived_fn=lambda: 0,
+                restore_drill_fn=lambda *_: {}, erase_fn=lambda *_: {}, hindsight_fn=lambda *_: {},
+            )
+
+        def _seed_alert(uid: str, oid: str, subject: str, claim: str, ts_ms: int, sev: str = "high") -> tuple[Segment, Observation]:
+            env = ArtifactEnvelope(
+                uid=uid, source="rss", channel="sec", native_id=uid, rev=1,
+                posted_ms=ts_ms, received_ms=ts_ms, known_ms=ts_ms,
+                scope=ArtifactScope.PUBLIC, storage=StorageTier.HOT,
+                body=ArtifactBody(text=claim),
+            )
+            art = radar.ingest_batch_with_checkpoint([env], "rss", "sec", ts_ms)[0]
+            seg = Segment(
+                segment_id=f"seg-{oid}", artifact_a=art.a, artifact_uid=art.uid,
+                source="rss", channel="sec", scope=ArtifactScope.PUBLIC,
+                posted_ms=ts_ms, text=claim, speaker_roles=("author",),
+                span_start=0, span_end=len(claim), digest=f"dig-{oid}",
+            )
+            derived.save_segments([seg])
+            obs = _obs(oid, subject, claim, seg_id=seg.segment_id, created_ms=ts_ms, alert_severity=sev)
+            derived.save_observations([obs])
+            return seg, obs
+
+        # 1) Unclustered high alert obs wakes run_cycle before 22:00, publishes alert, next cycle skips.
+        _seed_alert("a-u1", "o-u1", "ZeroDay-Alpha", "严重漏洞 ZeroDay-Alpha 已被实际利用", day2_now_ms - 60_000)
+        # Mode B only at 07:00 UTC+8 (before 08:00 AM digest) must NOT wake for a Mode A alert.
+        res_mode_b = run_cycle(_make_rt(day2_now_ms - 2 * 3_600_000, modes=("mode_b",)), deterministic_only=True, respect_schedule=True)
+        assert res_mode_b["skipped_redundant_cycle"] is True and res_mode_b["published_issues"] == []
+
+        res1 = run_cycle(_make_rt(day2_now_ms), deterministic_only=True, respect_schedule=True)
+        assert not res1.get("skipped_redundant_cycle")
+        assert "2026-12-29-mode_a-alert" in res1["published_issues"]
+        res2 = run_cycle(_make_rt(day2_now_ms + 1000), deterministic_only=True, respect_schedule=True)
+        assert res2["skipped_redundant_cycle"] is True and res2["published_issues"] == []
+
+        # 2) Unclustered critical obs merging into an already-alerted-today topic runs once, no dup alert, next skips.
+        _seed_alert("a-u2", "o-u2", "ZeroDay-Alpha", "严重漏洞 ZeroDay-Alpha 补充披露", day2_now_ms + 5000)
+        res_dup = run_cycle(_make_rt(day2_now_ms + 6000), deterministic_only=True, respect_schedule=True)
+        assert not res_dup.get("skipped_redundant_cycle")
+        assert res_dup["published_issues"] == []
+        res_dup_next = run_cycle(_make_rt(day2_now_ms + 7000), deterministic_only=True, respect_schedule=True)
+        assert res_dup_next["skipped_redundant_cycle"] is True
+
+        # 3) Cross-midnight dedup: topic alerted on 2026-12-28 with obs <= at_ms does NOT wake on 2026-12-29.
+        seg_y, obs_y = _seed_alert("a-y1", "o-y1", "OldVuln-Beta", "昨日漏洞 OldVuln-Beta", day1_alert_ms - 10_000)
+        t_y = Topic(tid="t-old-beta", subject="OldVuln-Beta", episode="initial", opened_ms=day1_alert_ms - 10_000)
+        radar.upsert_topics([t_y])
+        derived.replace_topic_members([(t_y.tid, seg_y.segment_id, obs_y.obs_id, day1_alert_ms - 5_000)])
+        cov = CoverageSnapshot(captured_ms=day1_alert_ms, overall_status=CoverageStatus.COMPLETE)
+        y_alert = Issue(
+            id="2026-12-28-mode_a-alert", slot="2026-12-28-mode_a-alert", kind=IssueKind.ALERT,
+            at_ms=day1_alert_ms, a_max=1, i_max=0, fmt=1,
+            recipe=IssueRecipe(mode=CadenceMode.MODE_A, degradation="full", window_start_ms=0, window_end_ms=day1_alert_ms),
+            coverage=cov,
+            cards=(Card(card_id="c-y", tid=t_y.tid, tier=CardTier.INTEGRATED, title="OldVuln-Beta", summary="昨日已提醒"),),
+            digest="昨日提醒",
+        )
+        radar.publish_issue_bundle([t_y], y_alert, (), ())
+        res_no_re = run_cycle(_make_rt(day2_now_ms + 8000), deterministic_only=True, respect_schedule=True)
+        assert res_no_re["skipped_redundant_cycle"] is True
+
+        # 4) Direct compose cross-midnight dedup (created_ms == at_ms boundary) at Day-2 22:00 PM.
+        seg_eq, obs_eq = _seed_alert("a-eq", "o-eq", "EqBoundary-Gamma", "边界漏洞 EqBoundary-Gamma", day1_alert_ms)
+        t_eq = Topic(tid="t-eq-gamma", subject="EqBoundary-Gamma", episode="initial", opened_ms=day1_alert_ms)
+        radar.upsert_topics([t_eq])
+        derived.replace_topic_members([(t_eq.tid, seg_eq.segment_id, obs_eq.obs_id, day1_alert_ms)])
+        eq_alert = Issue(
+            id="2026-12-28-mode_a-alert-eq", slot="2026-12-28-mode_a-alert-eq", kind=IssueKind.ALERT,
+            at_ms=day1_alert_ms, a_max=1, i_max=0, fmt=1,
+            recipe=IssueRecipe(mode=CadenceMode.MODE_A, degradation="full", window_start_ms=0, window_end_ms=day1_alert_ms),
+            coverage=cov,
+            cards=(Card(card_id="c-eq", tid=t_eq.tid, tier=CardTier.INTEGRATED, title="EqBoundary-Gamma", summary="边界已提醒"),),
+            digest="边界提醒",
+        )
+        radar.publish_issue_bundle([t_eq], eq_alert, (), ())
+        pm_now_ms = day2_now_ms + 13 * 3_600_000  # 22:00 UTC+8
+        pm_out = compose_issues_for_modes(
+            [t_y, t_eq], radar, derived, _Clock(pm_now_ms),
+            RuntimeConfig(env="shadow", cadence_modes=("mode_a",), tz_offset_hours=8, digest_pm_hour=22),
+            cov, "2026-12-29", deterministic_only=True,
+        )
+        assert [iss.id for _, iss in pm_out] == ["2026-12-29-mode_a-pm"]
+
+        # 5) Phase-rolled / reassigned tid sharing an already-alerted artifact_a must NOT re-alert.
+        from inforadar.contracts.evidence import EvidenceCitation, Statement
+        cit_a = EvidenceCitation(sid="s-art-y", tid=t_y.tid, a=seg_y.artifact_a, span="0:4", quote="昨日漏洞")
+        y_alert_cited = y_alert.model_copy(update={
+            "id": "2026-12-28-mode_a-alert-cited", "slot": "2026-12-28-mode_a-alert-cited",
+            "cards": (Card(card_id="c-yc", tid=t_y.tid, tier=CardTier.INTEGRATED, title="OldVuln-Beta", summary="已引", statements=(Statement(sid="s-art-y", text="已引", citations=(cit_a,)),)),),
+        })
+        radar.publish_issue_bundle([t_y], y_alert_cited, (cit_a,), ())
+        t_y_rolled = Topic(tid="t-old-beta-d28", subject="OldVuln-Beta", episode="phase-28d", opened_ms=day2_now_ms, continues=t_y.tid)
+        radar.upsert_topics([t_y_rolled])
+        derived.replace_topic_members([(t_y_rolled.tid, seg_y.segment_id, obs_y.obs_id, day2_now_ms)])
+        res_rolled = compose_issues_for_modes(
+            [t_y_rolled], radar, derived, _Clock(day2_now_ms + 9000),
+            RuntimeConfig(env="shadow", cadence_modes=("mode_a",), tz_offset_hours=8),
+            cov, "2026-12-29", deterministic_only=True,
+        )
+        assert all(iss.kind != IssueKind.ALERT for _, iss in res_rolled)
+
+        # 6) New critical obs on same cross-midnight topic with created_ms > yesterday's at_ms DOES wake & emit!
+        seg_y2, obs_y2 = _seed_alert("a-y2", "o-y2", "OldVuln-Beta", "今日新利用 OldVuln-Beta", day2_now_ms + 10_000)
+        derived.replace_topic_members([(t_y.tid, seg_y2.segment_id, obs_y2.obs_id, day2_now_ms + 10_000)])
+        res_re = run_cycle(_make_rt(day2_now_ms + 11_000), deterministic_only=True, respect_schedule=True)
+        assert not res_re.get("skipped_redundant_cycle")
+        assert any(pid.startswith("2026-12-29-mode_a-alert-") for pid in res_re["published_issues"])
+        res_re_after = run_cycle(_make_rt(day2_now_ms + 12_000), deterministic_only=True, respect_schedule=True)
+        assert res_re_after["skipped_redundant_cycle"] is True
+
+        # 7) QUIET_CLOSED (>7d old) topic with unissued old critical obs must NOT wake loop.
+        old_ms = day2_now_ms - 10 * 86_400_000
+        seg_old, obs_old = _seed_alert("a-old", "o-old", "AncientVuln", "旧漏洞 AncientVuln", old_ms)
+        t_old = Topic(tid="t-ancient", subject="AncientVuln", episode="initial", opened_ms=old_ms)
+        radar.upsert_topics([t_old])
+        derived.replace_topic_members([(t_old.tid, seg_old.segment_id, obs_old.obs_id, old_ms)])
+        assert run_cycle(_make_rt(day2_now_ms + 13_000), deterministic_only=True, respect_schedule=True)["skipped_redundant_cycle"] is True
+
+        # 8) >50 prior issues must NOT truncate ALERT history / cause spurious wakeups.
+        for i in range(55):
+            ts_d = day1_alert_ms - (i + 1) * 1000
+            d_iss = Issue(
+                id=f"filler-digest-{i}", slot=f"filler-digest-{i}", kind=IssueKind.DIGEST,
+                at_ms=ts_d, a_max=1, i_max=0, fmt=1,
+                recipe=IssueRecipe(mode=CadenceMode.MODE_A, degradation="full", window_start_ms=0, window_end_ms=ts_d),
+                coverage=cov, cards=(), digest="filler",
+            )
+            radar.publish_issue_bundle([], d_iss, (), ())
+        assert run_cycle(_make_rt(day2_now_ms + 14_000), deterministic_only=True, respect_schedule=True)["skipped_redundant_cycle"] is True
+
+        # 9) manual_reread downgrading a segment's critical obs to non-critical must NOT wake forever.
+        obs_down = _obs("o-down-v2", "ZeroDay-Alpha", "已降级非高优", seg_id=seg_y2.segment_id, created_ms=day2_now_ms + 15_000, alert_severity=None)
+        derived.save_observations([obs_down])
+        assert run_cycle(_make_rt(day2_now_ms + 16_000), deterministic_only=True, respect_schedule=True)["skipped_redundant_cycle"] is True
+
+        # 10) Combined modes=("mode_a", "mode_b") at 07:00 UTC+8 emits ONLY mode_a-alert (no premature digests).
+        _seed_alert("a-comb", "o-comb", "ComboVuln", "新漏洞 ComboVuln", day2_now_ms - 2 * 3_600_000 - 1000)
+        res_comb = run_cycle(_make_rt(day2_now_ms - 2 * 3_600_000, modes=("mode_a", "mode_b")), deterministic_only=True, respect_schedule=True)
+        assert not res_comb.get("skipped_redundant_cycle")
+        assert all("-mode_a-alert" in pid for pid in res_comb["published_issues"]) and res_comb["published_issues"]
     finally:
         r_conn.close()
         d_conn.close()

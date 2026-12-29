@@ -18,17 +18,13 @@ from inforadar.contracts.intent import IntentKind, IntentRecord
 from inforadar.contracts.issue import CadenceMode, IssueKind
 from inforadar.contracts.observation import Observation
 from inforadar.entrypoints.jobs_ops import import_v1_intents, run_ask_query  # noqa: F401
-from inforadar.usecases.compose import compose_issues_for_modes
+from inforadar.usecases.compose import compose_issues_for_modes, extract_alert_history, is_critical_alert_obs, topic_needs_alert
 from inforadar.usecases.discover import discover_topics
 from inforadar.usecases.ingest import ingest_artifacts_direct
 from inforadar.usecases.maintain import rebuild_derived_from_ledger, summarize_coverage_snapshot
 from inforadar.usecases.match import append_intent_and_backfill_watch, match_observations
 from inforadar.usecases.plan import estimate_plan
-from inforadar.usecases.publish import (
-    build_one_line_receipt_issue,
-    dispatch_outbox,
-    publish_issue_atomic,
-)
+from inforadar.usecases.publish import build_one_line_receipt_issue, dispatch_outbox, publish_issue_atomic
 from inforadar.usecases.read import run_blind_read
 
 
@@ -135,30 +131,41 @@ def _expected_digest_slots(slot_day: str, modes: Sequence[str]) -> set[str]:
     return slots
 
 
-def _has_unissued_critical_alert(rt: AppRuntime, slot_day: str, existing_ids: Sequence[Any]) -> bool:
-    today_prefix = f"{slot_day}-mode_a-alert"
-    alerted_tids: set[str] = set()
-    for iss_id in existing_ids:
-        if iss_id.startswith(today_prefix):
-            full = rt.radar_store.get_issue(iss_id)
-            if full is not None and full.kind == IssueKind.ALERT:
-                alerted_tids.update(c.tid for c in full.cards)
-    list_recent = getattr(rt.derived_store, "list_recent_observations_page", None) or getattr(rt.derived_store, "list_recent_observations", None)
+def _has_unissued_critical_alert(rt: AppRuntime, slot_day: str, existing_summaries: Sequence[Any]) -> bool:
+    if CadenceMode.MODE_A.value not in rt.config.cadence_modes:
+        return False
+    list_recent = getattr(rt.derived_store, "list_recent_observations", None) or getattr(rt.derived_store, "list_recent_observations_page", None)
     if not callable(list_recent):
         return False
-    recent = list_recent(since_ms=max(0, rt.clock.now_ms() - 86_400_000), limit=2000)
-    crit_ids = {
-        o.obs_id for o in recent
-        if o.alert and o.alert.triggered and (o.alert.severity or "").strip().lower() in {"high", "critical"}
-    }
-    if not crit_ids:
+    cutoff_ms = max(0, rt.clock.now_ms() - 86_400_000)
+    latest_by_seg: dict[str, Observation] = {}
+    for obs in list_recent(since_ms=cutoff_ms, limit=10000):
+        prev = latest_by_seg.get(obs.segment_id)
+        if prev is None or (obs.created_ms, obs.obs_id) > (prev.created_ms, prev.obs_id):
+            latest_by_seg[obs.segment_id] = obs
+    crit_by_seg = {sid: o for sid, o in latest_by_seg.items() if is_critical_alert_obs(o)}
+    if not crit_by_seg:
         return False
-    for topic in rt.radar_store.list_topics(limit=500):
-        if topic.tid in alerted_tids:
-            continue
-        if any(obs.obs_id in crit_ids for _, obs in rt.derived_store.get_topic_observations(topic.tid)):
+    alert_issues = [
+        full for item in existing_summaries if (isinstance(item, str) or getattr(item, "kind", None) == IssueKind.ALERT)
+        and (full := (item if hasattr(item, "cards") else rt.radar_store.get_issue(item if isinstance(item, str) else item.id))) is not None
+    ]
+    today_tids, by_tid, by_art = extract_alert_history(alert_issues, slot_day, int(getattr(rt.config, "tz_offset_hours", 0)))
+    seg_art_fn = getattr(rt.derived_store, "get_segment_artifact_map", None)
+    seg_to_art = seg_art_fn(list(crit_by_seg)) if callable(seg_art_fn) else {}
+    pending_segs = {sid: o for sid, o in crit_by_seg.items() if not ((a := seg_to_art.get(sid, 0)) > 0 and o.created_ms <= by_art.get(a, -1))}
+    if not pending_segs:
+        return False
+    topics = rt.radar_store.list_topics(limit=10000)
+    obs_only_fn = getattr(rt.derived_store, "list_topic_observations_only", None)
+    topic_obs_map = obs_only_fn([t.tid for t in topics]) if (callable(obs_only_fn) and topics) else None
+    clustered_segs: set[str] = set()
+    for topic in topics:
+        t_obs = topic_obs_map.get(topic.tid, ()) if topic_obs_map is not None else [o for _, o in rt.derived_store.get_topic_observations(topic.tid)]
+        clustered_segs.update(o.segment_id for o in t_obs if o.segment_id in pending_segs)
+        if topic_needs_alert(topic.tid, t_obs, today_tids, by_tid, min_created_ms=cutoff_ms, prior_alert_at_by_art=by_art, seg_to_art=seg_to_art):
             return True
-    return False
+    return bool(set(pending_segs) - clustered_segs)
 
 
 def run_cycle(
@@ -188,17 +195,9 @@ def run_cycle(
 
         read_rep: Any = _BudgetSkipResult()
     else:
-        effective_reader = (
-            _LocalDeterministicReader(rt.clock)
-            if (deterministic_only and _is_cloud_reader(rt.reader))
-            else rt.reader
-        )
+        effective_reader = _LocalDeterministicReader(rt.clock) if (deterministic_only and _is_cloud_reader(rt.reader)) else rt.reader
         vec_indexer = getattr(rt, "vector_indexer", None)
-        vector_sink = (
-            vec_indexer.index_observations
-            if (vec_indexer is not None and not use_deterministic and callable(getattr(vec_indexer, "index_observations", None)))
-            else None
-        )
+        vector_sink = vec_indexer.index_observations if (vec_indexer is not None and not use_deterministic and callable(getattr(vec_indexer, "index_observations", None))) else None
         read_rep = run_blind_read(
             radar_store=rt.radar_store, derived_store=rt.derived_store, reader=effective_reader,
             clock=rt.clock, config=rt.config, glossary=glossary, limit=5000, budget=rt.budget,
@@ -209,21 +208,16 @@ def run_cycle(
 
     # P0-05 / P1-17: Skip redundant/not-yet-due Discover/Compose using light issue summaries.
     summaries_fn = getattr(rt.radar_store, "list_issue_summaries", None)
-    existing_ids_list = [s.id for s in (summaries_fn(limit=50) if callable(summaries_fn) else rt.radar_store.list_issues(limit=50))]
-    existing_ids_set = set(existing_ids_list)
+    existing_summaries = list(summaries_fn(limit=500) if callable(summaries_fn) else rt.radar_store.list_issues(limit=500))
+    existing_ids_set = {s.id for s in existing_summaries}
     if respect_schedule:
         due_digests = _due_digest_slots(slot_day, local_hour, existing_ids_set, rt.config)
         allowed_digest_slots: set[str] | None = due_digests
-        need_work = bool(due_digests) or _has_unissued_critical_alert(rt, slot_day, existing_ids_list)
+        need_work = bool(due_digests) or _has_unissued_critical_alert(rt, slot_day, existing_summaries)
     else:
         expected_slots = _expected_digest_slots(slot_day, rt.config.cadence_modes)
         allowed_digest_slots = None
-        need_work = not (
-            read_rep.observations_saved == 0
-            and expected_slots
-            and expected_slots.issubset(existing_ids_set)
-            and not _has_unissued_critical_alert(rt, slot_day, existing_ids_list)
-        )
+        need_work = not (read_rep.observations_saved == 0 and expected_slots and expected_slots.issubset(existing_ids_set) and not _has_unissued_critical_alert(rt, slot_day, existing_summaries))
     if not need_work:
         dispatch_rep = dispatch_outbox(rt.radar_store, rt.delivery, rt.clock, env=rt.config.env)
         return {
@@ -248,6 +242,8 @@ def run_cycle(
         overall, receipt = CoverageStatus.PARTIAL, f"部分批次读取失败（failed_batches={failed_batches}），已按部分覆盖出刊"
     coverage = CoverageSnapshot(captured_ms=now_ms, overall_status=overall, sources=cov_list, receipt_line=receipt)
 
+    if day_label is None:
+        slot_day, _ = _local_day_and_hour(rt.clock.now_ms(), int(getattr(rt.config, "tz_offset_hours", 0)))
     try:
         bundles = compose_issues_for_modes(
             topics=disc_rep.active_topics, radar_store=rt.radar_store, derived_store=rt.derived_store,
@@ -257,10 +253,7 @@ def run_cycle(
         )
     except Exception as exc:
         a_max, i_max = rt.radar_store.max_watermarks()
-        bundles = [
-            build_one_line_receipt_issue(f"{slot_day}-{mode}-receipt", now_ms, a_max, i_max, coverage, str(exc)[:120], CadenceMode(mode))
-            for mode in rt.config.cadence_modes
-        ]
+        bundles = [build_one_line_receipt_issue(f"{slot_day}-{mode}-receipt", now_ms, a_max, i_max, coverage, str(exc)[:120], CadenceMode(mode)) for mode in rt.config.cadence_modes]
 
     published_ids = [publish_issue_atomic(rt.radar_store, topics, issue, outbox_dests=outbox_dests).id for topics, issue in bundles]
     dispatch_rep = dispatch_outbox(rt.radar_store, rt.delivery, rt.clock, env=rt.config.env)
@@ -279,14 +272,8 @@ def run_offline_replay(rt: AppRuntime, fixture_path: Path, *, deterministic_only
     data = json.loads(Path(fixture_path).read_text(encoding="utf-8"))
     glossary = {str(k): str(v) for k, v in (data.get("glossary") or {}).items()}
     for raw_intent in data.get("intents") or ():
-        rec = IntentRecord(
-            owner=str(raw_intent.get("owner", "user")), target=str(raw_intent["target"]),
-            kind=IntentKind(str(raw_intent["kind"])), at_ms=int(raw_intent["at_ms"]),
-            expires_ms=int(raw_intent["expires_ms"]) if raw_intent.get("expires_ms") is not None else None,
-            value=raw_intent.get("value"),
-        )
-        existing = [r for r in rt.radar_store.load_active_intents(rec.owner, rec.at_ms + 1) if r.target == rec.target and r.kind == rec.kind]
-        if not existing:
+        rec = IntentRecord(owner=str(raw_intent.get("owner", "user")), target=str(raw_intent["target"]), kind=IntentKind(str(raw_intent["kind"])), at_ms=int(raw_intent["at_ms"]), expires_ms=int(raw_intent["expires_ms"]) if raw_intent.get("expires_ms") is not None else None, value=raw_intent.get("value"))
+        if not [r for r in rt.radar_store.load_active_intents(rec.owner, rec.at_ms + 1) if r.target == rec.target and r.kind == rec.kind]:
             rt.radar_store.append_intent(rec)
 
     day_results: list[dict[str, Any]] = []

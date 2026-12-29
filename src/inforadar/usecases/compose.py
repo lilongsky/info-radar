@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import inspect
-from collections.abc import Sequence
+import time
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 
 from inforadar.contracts.artifact import ArtifactScope
@@ -12,7 +13,7 @@ from inforadar.contracts.config import RuntimeConfig
 from inforadar.contracts.coverage import CoverageSnapshot
 from inforadar.contracts.evidence import EvidenceCitation, Statement
 from inforadar.contracts.issue import CadenceMode, Card, CardTier, Issue, IssueKind, IssueRecipe
-from inforadar.contracts.observation import Fact, Voice
+from inforadar.contracts.observation import Fact, Observation, Voice
 from inforadar.contracts.topic import Topic
 from inforadar.domain.delta import build_correction_card, compute_cross_day_delta
 from inforadar.domain.effort import choose_synthesize_effort
@@ -26,13 +27,70 @@ from inforadar.ports.reader import CardSynthesizerPort
 from inforadar.ports.store import DerivedStorePort, RadarStorePort
 from inforadar.usecases.compose_sweep import (
     TopicBundle,
-    highest_alert_severity,
     select_and_sweep_topics,
     sweep_topic_full_voices,  # noqa: F401
 )
 from inforadar.usecases.publish import build_one_line_receipt_issue
 
 _CRITICAL_SEVERITIES = frozenset({"high", "critical"})
+
+
+def is_critical_alert_obs(obs: Observation) -> bool:
+    """Return True if an observation carries a triggered high/critical alert."""
+    return bool(
+        obs.alert
+        and obs.alert.triggered
+        and (obs.alert.severity or "").strip().lower() in _CRITICAL_SEVERITIES
+    )
+
+
+def _local_day_str(ts_ms: int, tz_offset_hours: int) -> str:
+    t = time.gmtime((ts_ms + tz_offset_hours * 3_600_000) / 1000.0)
+    return f"{t.tm_year:04d}-{t.tm_mon:02d}-{t.tm_mday:02d}"
+
+
+def extract_alert_history(
+    prior_issues: Sequence[Issue], day_label: str, tz_offset_hours: int = 0,
+) -> tuple[set[str], dict[str, int], dict[int, int]]:
+    """Return (alerted_today_tids, latest_alert_ms_by_tid, latest_alert_ms_by_artifact_a)."""
+    today_prefix = f"{day_label}-mode_a-alert"
+    today_tids: set[str] = set()
+    by_tid: dict[str, int] = {}
+    by_art: dict[int, int] = {}
+    for iss in prior_issues:
+        if iss.kind != IssueKind.ALERT:
+            continue
+        is_today = iss.id.startswith(today_prefix) or _local_day_str(iss.at_ms, tz_offset_hours) == day_label
+        for card in iss.cards:
+            if is_today:
+                today_tids.add(card.tid)
+            if iss.at_ms > by_tid.get(card.tid, -1):
+                by_tid[card.tid] = iss.at_ms
+            for st in card.statements:
+                for cit in st.citations:
+                    if cit.a > 0 and iss.at_ms > by_art.get(cit.a, -1):
+                        by_art[cit.a] = iss.at_ms
+    return today_tids, by_tid, by_art
+
+
+def topic_needs_alert(
+    tid: str, observations: Sequence[Observation], alerted_today_tids: set[str],
+    prior_alert_at_by_tid: Mapping[str, int], *, min_created_ms: int = 0,
+    prior_alert_at_by_art: Mapping[int, int] | None = None,
+    seg_to_art: Mapping[str, int] | None = None,
+) -> bool:
+    """Return True if topic has an un-alerted recent critical observation."""
+    if tid in alerted_today_tids:
+        return False
+    tid_cutoff = prior_alert_at_by_tid.get(tid, -1)
+    for o in observations:
+        if not is_critical_alert_obs(o) or o.created_ms < min_created_ms or o.created_ms <= tid_cutoff:
+            continue
+        art_a = seg_to_art.get(o.segment_id, 0) if seg_to_art else 0
+        if prior_alert_at_by_art and art_a > 0 and o.created_ms <= prior_alert_at_by_art.get(art_a, -1):
+            continue
+        return True
+    return False
 
 
 def _build_deterministic_card(
@@ -221,13 +279,21 @@ def compose_issues_for_modes(
     if force_receipt_reason:
         return [build_one_line_receipt_issue(f"{day_label}-{m}-receipt", now_ms, a_max, i_max, coverage, force_receipt_reason, CadenceMode(m)) for m in config.cadence_modes]
     prior_issues = list(radar_store.list_issues(limit=50))
-    existing_ids = set(existing_issue_ids) if existing_issue_ids is not None else {iss.id for iss in prior_issues}
+    loaded_by_id = {iss.id: iss for iss in prior_issues}
+    summaries_fn = getattr(radar_store, "list_issue_summaries", None)
+    all_summaries = list(summaries_fn(limit=500)) if callable(summaries_fn) else prior_issues
+    existing_ids = (set(existing_issue_ids) if existing_issue_ids is not None else set()) | {s.id for s in all_summaries}
+    alert_issues = [
+        full for s in all_summaries if s.kind == IssueKind.ALERT
+        and (full := (loaded_by_id.get(s.id) or radar_store.get_issue(s.id))) is not None
+    ]
     bundles = select_and_sweep_topics(topics, radar_store, derived_store, config, now_ms)
     if not bundles:
         return [build_one_line_receipt_issue(f"{day_label}-{m}-receipt", now_ms, a_max, i_max, coverage, "本周期无有效新增观察，输出安心回执", CadenceMode(m)) for m in config.cadence_modes]
     degradation = "deterministic_light" if (deterministic_only or synthesizer is None) else "full"
-    today_prefix = f"{day_label}-mode_a-alert"
-    alerted_today_tids = {c.tid for iss in prior_issues if iss.kind == IssueKind.ALERT and iss.id.startswith(today_prefix) for c in iss.cards}
+    tz_off = int(getattr(config, "tz_offset_hours", 0))
+    alerted_today_tids, prior_alert_at_by_tid, prior_alert_at_by_art = extract_alert_history(alert_issues, day_label, tz_off)
+    min_alert_ms = max(0, now_ms - 86_400_000)
     modes = set(config.cadence_modes)
     def _want_digest(slot: str) -> bool:
         return slot not in existing_ids and (allowed_digest_slots is None or slot in allowed_digest_slots)
@@ -238,15 +304,19 @@ def compose_issues_for_modes(
     alert_cards, flash_cards, panorama_cards, used_topics, prepared = [], [], [], [], []
     for b in bundles:
         used_topics.append(b.topic)
-        is_crit = any(o.alert and o.alert.triggered for o in b.observations) and highest_alert_severity(b.observations) in _CRITICAL_SEVERITIES
+        seg_to_art = {s.segment_id: s.artifact_a for s in b.segments if s.artifact_a}
+        needs_alert = CadenceMode.MODE_A.value in modes and topic_needs_alert(
+            b.topic.tid, b.observations, alerted_today_tids, prior_alert_at_by_tid,
+            min_created_ms=min_alert_ms, prior_alert_at_by_art=prior_alert_at_by_art, seg_to_art=seg_to_art,
+        )
         is_cross_day = len(b.communities) >= 2 or any(any(c.tid == b.topic.tid for c in iss.cards) for iss in prior_issues)
         if want_any_pm:
             corr_card = _check_prior_overturns(b, prior_issues, coverage)
             if corr_card is not None:
                 panorama_cards.append(corr_card)
-        prepared.append((b, select_card_tier(b.disputes, b.required_counterclaims, b.observations, is_cross_day, False), is_cross_day, is_crit))
+        prepared.append((b, select_card_tier(b.disputes, b.required_counterclaims, b.observations, is_cross_day, False), is_cross_day, needs_alert))
     workers = max(1, int(config.cloud_gateway_concurrency))
-    need_synth_idx = [i for i, (b, _t, _cd, is_crit) in enumerate(prepared) if want_any_pm or (CadenceMode.MODE_A.value in modes and is_crit and b.topic.tid not in alerted_today_tids)]
+    need_synth_idx = [i for i, (_b, _t, _cd, needs_alert) in enumerate(prepared) if want_any_pm or needs_alert]
     full_cards_map: dict[int, Card] = {}
     if need_synth_idx:
         if not deterministic_only and synthesizer is not None and workers > 1 and len(need_synth_idx) > 1:
@@ -260,12 +330,12 @@ def compose_issues_for_modes(
             for i in need_synth_idx:
                 b, t, cd, _ = prepared[i]
                 full_cards_map[i] = _synthesize_and_gate_card(b, t, coverage, config, synthesizer, cd, deterministic_only)
-    for i, (b, _tier, _cd, is_crit) in enumerate(prepared):
+    for i, (b, _tier, _cd, needs_alert) in enumerate(prepared):
         if want_any_pm and i in full_cards_map:
             panorama_cards.append(full_cards_map[i])
         if want_b_am:
             flash_cards.append(_synthesize_and_gate_card(b, CardTier.INTEGRATED if b.required_counterclaims else CardTier.FLASH, coverage, config, synthesizer, False, True))
-        if CadenceMode.MODE_A.value in modes and is_crit and b.topic.tid not in alerted_today_tids and i in full_cards_map:
+        if needs_alert and i in full_cards_map:
             alert_cards.append(full_cards_map[i])
     issues: list[tuple[list[Topic], Issue]] = []
     if CadenceMode.MODE_A.value in modes and alert_cards:
