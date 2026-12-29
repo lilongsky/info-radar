@@ -26,6 +26,7 @@ _RAW_COLS = (
     "timestamp, content, url, ocr_text, status, received_at, highlighted, "
     "media_json, extra_json"
 )
+_TG_NEWS_MARKERS = ("✖️", "【", "📰", "⚡", "网友投稿")
 
 
 def _open_v1_readonly(db_path: str | Path) -> sqlite3.Connection:
@@ -69,16 +70,15 @@ class V1BridgeSource:
         initial_since_ms: int | None = None,
         until_ms: int | None = None,
         tg_burst_window_ms: int = 0,
-        tg_burst_max_chars: int = 2500,
+        tg_burst_max_chars: int = 1200,
+        tg_burst_max_item_chars: int = 160,
         max_subtitle_chars: int = 0,
     ) -> None:
-        self._db_path = Path(db_path)
-        self._clock = clock
-        self._radar_store = radar_store
-        self._initial_since_ms = initial_since_ms
-        self._until_ms = until_ms
+        self._db_path, self._clock, self._radar_store = Path(db_path), clock, radar_store
+        self._initial_since_ms, self._until_ms = initial_since_ms, until_ms
         self._tg_burst_window_ms = max(0, int(tg_burst_window_ms))
         self._tg_burst_max_chars = max(1, int(tg_burst_max_chars))
+        self._tg_burst_max_item_chars = max(1, int(tg_burst_max_item_chars))
         self._max_subtitle_chars = max(0, int(max_subtitle_chars))
         self.last_raw_row_count: int = 0
         self._seen_revs: dict[tuple[str, str, str], tuple[str, int]] = {}
@@ -131,27 +131,40 @@ class V1BridgeSource:
             known_ms=known_ms, scope=first.scope, storage=StorageTier.HOT, fmt=1, body=body,
         )
 
+    def _is_tg_burst_candidate(self, env: ArtifactEnvelope) -> bool:
+        body = env.body
+        if body is None or (body.channel_kind or "").strip().lower() in {"channel", "broadcast"}:
+            return False
+        text = (body.text or "").strip()
+        if not text or len(text) > self._tg_burst_max_item_chars or "\n\n" in text or text.count("\n") > 1:
+            return False
+        lower = text.lower()
+        return "http://" not in lower and "https://" not in lower and not any(m in text for m in _TG_NEWS_MARKERS)
+
     def _compact_tg_bursts(self, raw_envs: Sequence[ArtifactEnvelope], known_ms: int) -> list[ArtifactEnvelope]:
         if self._tg_burst_window_ms <= 0:
             return list(raw_envs)
         slots: list[list[ArtifactEnvelope] | ArtifactEnvelope] = []
         active: dict[tuple[str, str, str], tuple[list[ArtifactEnvelope], int, int]] = {}
         for env in raw_envs:
-            if env.source != "tg_group" or env.posted_ms is None:
+            if env.source != "tg_group":
                 slots.append(env)
                 continue
             key = (env.source, env.channel, env.scope.value)
-            ts = env.posted_ms
-            line_len = len(self._format_tg_line(env))
+            if env.posted_ms is None or not self._is_tg_burst_candidate(env):
+                active.pop(key, None)
+                slots.append(env)
+                continue
+            ts, line_len = env.posted_ms, len(self._format_tg_line(env))
             state = active.get(key)
             if state is None or abs(ts - state[1]) > self._tg_burst_window_ms or state[2] + 1 + line_len > self._tg_burst_max_chars:
                 group = [env]
                 slots.append(group)
                 active[key] = (group, ts, line_len)
             else:
-                group, start_ms, chars = state
+                group, _prev_ms, chars = state
                 group.append(env)
-                active[key] = (group, start_ms, chars + 1 + line_len)
+                active[key] = (group, ts, chars + 1 + line_len)
         return [self._merge_tg_burst(s, known_ms) if isinstance(s, list) else s for s in slots]
 
     def _now_ms(self) -> int:
@@ -324,21 +337,12 @@ class V1HindsightInspectionAdapter:
             rep_ids: list[str] = []
             for eid in ev_ids:
                 rep_ids.extend(reports_by_event.get(eid, []))
-            records.append(
-                {
-                    "memory_id": mid,
-                    "source": str(r["source"]),
-                    "channel_id": str(r["channel_id"]),
-                    "timestamp": str(r["timestamp"]),
-                    "received_at": str(r["received_at"]),
-                    "content_len": int(r["content_len"] or 0),
-                    "ocr_len": int(r["ocr_len"] or 0),
-                    "highlighted": int(r["highlighted"] or 0),
-                    "reviewed": mid in reviewed,
-                    "event_ids": ev_ids,
-                    "active_event_ids": active_events_by_item.get(mid, []),
-                    "report_ids": list(dict.fromkeys(rep_ids)),
-                    "topic_hint": titles_by_item.get(mid, ""),
-                }
-            )
+            records.append({
+                "memory_id": mid, "source": str(r["source"]), "channel_id": str(r["channel_id"]),
+                "timestamp": str(r["timestamp"]), "received_at": str(r["received_at"]),
+                "content_len": int(r["content_len"] or 0), "ocr_len": int(r["ocr_len"] or 0),
+                "highlighted": int(r["highlighted"] or 0), "reviewed": mid in reviewed,
+                "event_ids": ev_ids, "active_event_ids": active_events_by_item.get(mid, []),
+                "report_ids": list(dict.fromkeys(rep_ids)), "topic_hint": titles_by_item.get(mid, ""),
+            })
         return tuple(records)

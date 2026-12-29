@@ -1,0 +1,14 @@
+{
+  "name": "InfoRadar2 · 跨社区全景信息雷达",
+  "short_name": "InfoRadar2",
+  "description": "跨社区全景信息整合与可溯源情报雷达",
+  "lang": "zh-CN",
+  "dir": "ltr",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#000000",
+  "theme_color": "#007aff",
+  "icons": []
+}

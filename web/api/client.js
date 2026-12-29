@@ -1,11 +1,21 @@
 async function requestJson(url, options = {}) {
-  const resp = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-    ...options,
-  });
-  const data = await resp.json().catch(() => ({}));
+  const hasBody = options.body !== undefined && options.body !== null;
+  const headers = {
+    ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
+    ...(options.headers || {}),
+  };
+  const resp = await fetch(url, { ...options, headers });
+  const rawText = await resp.text();
+  let data = {};
+  if (rawText.trim()) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      if (resp.ok) throw new Error('响应 JSON 解析失败');
+    }
+  }
   if (!resp.ok) {
-    const msg = data.error || `HTTP ${resp.status}`;
+    const msg = (data && (data.error || data.detail)) || `HTTP ${resp.status}`;
     throw new Error(msg);
   }
   return data;
@@ -53,5 +63,72 @@ export const api = {
   },
   getHindsight() {
     return requestJson('/api/hindsight');
+  },
+  getSettings() {
+    return requestJson('/api/settings');
+  },
+  saveSettings(payload) {
+    return requestJson('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  getIntents() {
+    return requestJson('/api/intents');
+  },
+  createIntent(payload) {
+    return requestJson('/api/intents', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteIntent(id) {
+    return requestJson(`/api/intents/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+  importV1Intents() {
+    return requestJson('/api/intents/import-v1', { method: 'POST' });
+  },
+  sendFeedback(payload) {
+    return requestJson('/api/feedback', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  getSources() {
+    return requestJson('/api/sources');
+  },
+  triggerSync(opts = {}) {
+    return requestJson('/api/actions/sync', {
+      method: 'POST',
+      body: JSON.stringify(opts),
+    });
+  },
+  getSyncStatus() {
+    return requestJson('/api/actions/sync');
+  },
+  getPushStatus() {
+    return requestJson('/api/push/status');
+  },
+  subscribePush(subscription) {
+    return requestJson('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify(subscription),
+    });
+  },
+  unsubscribePush(endpoint) {
+    const ep = String(endpoint || '').trim();
+    if (!ep) return Promise.reject(new Error('缺少可取消的订阅 endpoint'));
+    return requestJson('/api/push/subscribe', {
+      method: 'DELETE',
+      body: JSON.stringify({ endpoint: ep }),
+    });
+  },
+  probeCard(issueId, cardId) {
+    return requestJson(
+      `/api/issues/${encodeURIComponent(issueId)}/cards/${encodeURIComponent(cardId)}/probe`,
+      { method: 'POST', body: JSON.stringify({}) },
+    );
   },
 };

@@ -27,7 +27,7 @@ class RuntimeConfig(BaseModel):
     env: Literal["main", "shadow"] = "shadow"
     cold_days: int = Field(default=120, gt=0)
     private_raw_policy: Literal["cold_archive", "stub_after_cold_days"] = "cold_archive"
-    daily_budget_usd_micro: int = Field(default=1_500_000, ge=0)
+    daily_budget_usd_micro: int | None = Field(default=None, ge=0)
     budget_warn_pct: int = Field(default=80, ge=1, le=100)
     quiet_close_days: int = Field(default=7, gt=0)
     phase_reeval_days: int = Field(default=28, gt=0)
@@ -60,8 +60,9 @@ class RuntimeConfig(BaseModel):
     sentinel_drift_ratio: float = Field(default=0.30, gt=0.0, le=1.0)
     watch_default_backfill_days: int = Field(default=7, ge=0)
     max_segment_chars: int = Field(default=800, ge=200)
-    tg_burst_window_seconds: int = Field(default=14400, ge=0)
-    tg_burst_max_chars: int = Field(default=2500, ge=400)
+    tg_burst_window_seconds: int = Field(default=600, ge=0)
+    tg_burst_max_chars: int = Field(default=1200, ge=400)
+    tg_burst_max_item_chars: int = Field(default=160, ge=40)
     max_subtitle_chars: int = Field(default=3000, ge=0)
     max_cards_per_issue: int = Field(default=60, ge=1)
     max_alert_cards_per_issue: int = Field(default=12, ge=1)

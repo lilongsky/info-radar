@@ -18,7 +18,34 @@ _MIME_TYPES = {
     ".js": "application/javascript; charset=utf-8",
     ".json": "application/json; charset=utf-8",
     ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".webmanifest": "application/manifest+json",
 }
+
+
+_WRITE_PREFIXES = (
+    "/api/watches",
+    "/api/settings",
+    "/api/intents",
+    "/api/feedback",
+    "/api/push/subscribe",
+)
+
+
+def _origin_allowed(origin: str, host_header: str) -> bool:
+    if not origin:
+        return True
+    orig_host = (urlsplit(origin).hostname or "").lower()
+    if not orig_host:
+        return False
+    req_host = (urlsplit(f"http://{host_header}").hostname or "").lower() if host_header else ""
+    if orig_host in {"127.0.0.1", "localhost", "::1"} or orig_host.endswith(".ts.net"):
+        return True
+    return bool(req_host and orig_host == req_host)
+
+
+def _needs_write_lock(path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in _WRITE_PREFIXES)
 
 
 def _make_handler(rt: AppRuntime) -> type[BaseHTTPRequestHandler]:
@@ -53,6 +80,48 @@ def _make_handler(rt: AppRuntime) -> type[BaseHTTPRequestHandler]:
             mime = _MIME_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
             self._send_bytes(200, mime, candidate.read_bytes())
 
+        def _read_body_or_error(self) -> bytes | None:
+            raw_len = self.headers.get("Content-Length", "0") or "0"
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self.close_connection = True
+                self._send_json(400, {"error": "invalid Content-Length"})
+                return None
+            if length < 0 or length > 1_048_576:
+                self.close_connection = True
+                self._send_json(413, {"error": "payload too large (max 1 MiB)"})
+                return None
+            if length > 0:
+                ctype = (self.headers.get("Content-Type", "") or "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    self.close_connection = True
+                    self._send_json(415, {"error": "Content-Type must be application/json"})
+                    return None
+            return self.rfile.read(length) if length > 0 else b""
+
+        def _dispatch_with_body(self, method: str) -> None:
+            parsed = urlsplit(self.path)
+            if not parsed.path.startswith("/api/"):
+                self._send_json(404, {"error": f"{method} only supported on /api/*"})
+                return
+            if not _origin_allowed(self.headers.get("Origin", ""), self.headers.get("Host", "")):
+                self._send_json(403, {"error": "cross-origin request rejected"})
+                return
+            body = self._read_body_or_error()
+            if body is None:
+                return
+            try:
+                if _needs_write_lock(parsed.path):
+                    with write_lock:
+                        status, payload = handle_api_request(method, parsed.path, parsed.query, body, rt)
+                else:
+                    status, payload = handle_api_request(method, parsed.path, parsed.query, body, rt)
+            except Exception as exc:
+                self._send_json(500, {"error": f"internal error: {exc}"[:200]})
+                return
+            self._send_json(status, payload)
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlsplit(self.path)
             if parsed.path.startswith("/api/") and not parsed.path.endswith(".js"):
@@ -69,31 +138,13 @@ def _make_handler(rt: AppRuntime) -> type[BaseHTTPRequestHandler]:
                 self._send_json(500, {"error": f"static serve error: {exc}"[:200]})
 
         def do_POST(self) -> None:  # noqa: N802
-            parsed = urlsplit(self.path)
-            if not parsed.path.startswith("/api/"):
-                self._send_json(404, {"error": "POST only supported on /api/*"})
-                return
-            try:
-                length = int(self.headers.get("Content-Length", "0") or 0)
-            except ValueError:
-                self.close_connection = True
-                self._send_json(400, {"error": "invalid Content-Length"})
-                return
-            if length < 0 or length > 1_048_576:
-                self.close_connection = True
-                self._send_json(413, {"error": "payload too large (max 1 MiB)"})
-                return
-            body = self.rfile.read(length)
-            try:
-                if parsed.path == "/api/watches":
-                    with write_lock:
-                        status, payload = handle_api_request("POST", parsed.path, parsed.query, body, rt)
-                else:
-                    status, payload = handle_api_request("POST", parsed.path, parsed.query, body, rt)
-            except Exception as exc:
-                self._send_json(500, {"error": f"internal error: {exc}"[:200]})
-                return
-            self._send_json(status, payload)
+            self._dispatch_with_body("POST")
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._dispatch_with_body("PUT")
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._dispatch_with_body("DELETE")
 
     return InfoRadarHttpHandler
 

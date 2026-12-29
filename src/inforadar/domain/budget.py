@@ -18,6 +18,16 @@ def evaluate_budget(
 ) -> BudgetDecision:
     """Enforce daily micro-USD budget gates: <=80% normal, 80-100% no backfill, >=100% reserve/light."""
     limit = config.daily_budget_usd_micro
+    if limit is None:
+        return BudgetDecision(
+            allowed=True,
+            degrade_to_light=False,
+            allow_backfill=True,
+            spent_usd_micro=spent_usd_micro,
+            daily_limit_usd_micro=0,
+            usage_pct=0.0,
+            reason="unlimited daily budget",
+        )
     if limit <= 0:
         return BudgetDecision(
             allowed=False,
@@ -93,10 +103,14 @@ def compute_plan_estimate(
     batches = (cache_misses + config.batch_segments - 1) // config.batch_segments if cache_misses > 0 else 0
     expected = batches * max(0, expected_cost_per_batch_micro)
     worst = batches * max(0, worst_case_cost_per_batch_micro)
-    within = (current_spent_micro + worst) <= config.daily_budget_usd_micro
-    reason = "within budget" if within else (
-        f"worst case {current_spent_micro + worst} exceeds daily limit {config.daily_budget_usd_micro}"
-    )
+    if config.daily_budget_usd_micro is None:
+        within = True
+        reason = "unlimited daily budget"
+    else:
+        within = (current_spent_micro + worst) <= config.daily_budget_usd_micro
+        reason = "within budget" if within else (
+            f"worst case {current_spent_micro + worst} exceeds daily limit {config.daily_budget_usd_micro}"
+        )
     return PlanEstimate(
         cache_misses=cache_misses,
         batches=batches,

@@ -207,12 +207,22 @@ def summarize_coverage_snapshot(
 ) -> tuple[SourceCoverage, ...]:
     """Assemble latest SourceCoverage snapshot per source for Coverage receipt bar."""
     now_ms = clock.now_ms()
-    since_ms = max(0, now_ms - (2 * _MS_PER_DAY))
+    since_ms = max(0, now_ms - _MS_PER_DAY)
+    bridge_hist = ops_store.list_source_health("v1_bridge", since_ms)
+    bridge_ok = bool(bridge_hist and bridge_hist[-1].status == CoverageStatus.COMPLETE)
     out: dict[str, SourceCoverage] = {}
     for src in sources:
         hist = ops_store.list_source_health(src, since_ms)
         if hist:
             out[src] = hist[-1]
+        elif bridge_ok:
+            out[src] = SourceCoverage(
+                source=src,
+                channel="*",
+                status=CoverageStatus.COMPLETE,
+                collected_count=0,
+                note="近 24 小时正常（本窗口暂无新条目）",
+            )
         else:
             out[src] = SourceCoverage(
                 source=src,

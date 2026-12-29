@@ -74,6 +74,7 @@ class AppRuntime:
     backup_fn: Callable[[], dict[str, Any]] | None = None
     index_vectors_fn: Callable[[int], dict[str, Any]] | None = None
     maintain_fn: Callable[[], dict[str, Any]] | None = None
+    web_search: Any = None
 
 
 class _LocalDeterministicReader:

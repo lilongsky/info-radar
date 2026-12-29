@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -153,8 +154,23 @@ class MagpieReaderAdapter:
         self._cache_key_fn = cache_key_fn or _default_cache_key
         self.discover_workers = max(1, int(discover_workers))
         self.last_assignments: dict[str, str] = {}
-        self.last_ask_used_llm: bool = False
-        self.last_ask_effort: str = ""
+        self._ask_state = threading.local()
+
+    @property
+    def last_ask_used_llm(self) -> bool:
+        return bool(getattr(self._ask_state, "last_ask_used_llm", False))
+
+    @last_ask_used_llm.setter
+    def last_ask_used_llm(self, value: bool) -> None:
+        self._ask_state.last_ask_used_llm = bool(value)
+
+    @property
+    def last_ask_effort(self) -> str:
+        return str(getattr(self._ask_state, "last_ask_effort", ""))
+
+    @last_ask_effort.setter
+    def last_ask_effort(self, value: str) -> None:
+        self._ask_state.last_ask_effort = str(value)
 
     @property
     def owns_budget(self) -> bool:

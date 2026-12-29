@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import json
 import os
 import sys
 import threading
@@ -29,22 +30,12 @@ if str(REPO_ROOT) not in sys.path:
 from evals.hindsight.report import build_hindsight_report, write_hindsight_report  # noqa: E402
 from inforadar.adapters.magpie import MagpieClient, MagpieReaderAdapter  # noqa: E402
 from inforadar.adapters.notify import MainDeliveryAdapter, ShadowSink  # noqa: E402
-from inforadar.adapters.search import (  # noqa: E402
-    DailyVectorStore,
-    FtsIndexAdapter,
-    HybridSearchAdapter,
-    OllamaEmbedder,
-)
+from inforadar.adapters.search import DailyVectorStore, FtsIndexAdapter, HybridSearchAdapter, OllamaEmbedder  # noqa: E402
 from inforadar.adapters.search.vector_indexer import ObservationVectorIndexer  # noqa: E402
+from inforadar.adapters.search.web_probe import PublicWebSearchAdapter  # noqa: E402
 from inforadar.adapters.sqlite import (  # noqa: E402
-    SqliteDerivedStore,
-    SqliteOpsStore,
-    SqliteRadarStore,
-    erase_artifact,
-    init_databases,
-    open_sqlite,
-    rebuild_derived_database,
-    wal_truncate_checkpoint,
+    SqliteDerivedStore, SqliteOpsStore, SqliteRadarStore, erase_artifact,
+    init_databases, open_sqlite, rebuild_derived_database, wal_truncate_checkpoint,
 )
 from inforadar.adapters.v1_bridge import V1BridgeSource, V1HindsightInspectionAdapter  # noqa: E402
 from inforadar.adapters.vision import ContentAddressedObjectStore  # noqa: E402
@@ -55,6 +46,29 @@ DEFAULT_DATA_PARENT = Path(
     os.environ.get("INFORADAR_DATA_PARENT", str(Path.home() / "Library/Application Support/InfoRadar2/data"))
 )
 DEFAULT_V1_DB = Path(os.environ.get("INFORADAR_V1_DB", str(Path.home() / "info-radar/data/radar.db")))
+_USER_SETTINGS_ALLOWLIST = frozenset({
+    "cadence_modes", "primary_cadence_mode", "digest_am_hour", "digest_pm_hour",
+    "tz_offset_hours", "daily_budget_usd_micro", "max_cards_per_issue",
+    "max_alert_cards_per_issue", "dynamic_effort_enabled",
+})
+
+
+def _apply_user_settings_overlay(base: RuntimeConfig, data_root: Path) -> RuntimeConfig:
+    path = data_root / "user_settings.json"
+    if not path.is_file():
+        return base
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return base
+        overlay = {k: v for k, v in raw.items() if k in _USER_SETTINGS_ALLOWLIST}
+        if not overlay:
+            return base
+        if "cadence_modes" in overlay and isinstance(overlay["cadence_modes"], list):
+            overlay["cadence_modes"] = tuple(overlay["cadence_modes"])
+        return RuntimeConfig.model_validate({**base.model_dump(), **overlay})
+    except Exception:
+        return base
 
 
 class SystemClock:
@@ -75,6 +89,10 @@ class OpsBudgetAdapter:
         t = time.gmtime(self._clock.now_ms() / 1000.0)
         return f"{t.tm_year:04d}-{t.tm_mon:02d}-{t.tm_mday:02d}"
 
+    def update_config(self, config: RuntimeConfig) -> None:
+        with self._lock:
+            self._config = config
+
     def check_budget(self, estimated_usd_micro: int, for_backfill: bool = False) -> BudgetDecision:
         with self._lock:
             spent = self._ops.get_daily_spend_usd_micro(self.current_day())
@@ -85,9 +103,10 @@ class OpsBudgetAdapter:
             day, now_ms = self.current_day(), self._clock.now_ms()
             atomic_fn = getattr(self._ops, "reserve_spend_if_allowed", None)
             if callable(atomic_fn):
+                limit = self._config.daily_budget_usd_micro
                 return bool(atomic_fn(
                     spend_id=spend_id, day=day, env=self._config.env, model=model,
-                    held_usd_micro=held_usd_micro, daily_limit_usd_micro=self._config.daily_budget_usd_micro,
+                    held_usd_micro=held_usd_micro, daily_limit_usd_micro=(10**15 if limit is None else limit),
                     created_ms=now_ms,
                 ))
             spent = self._ops.get_daily_spend_usd_micro(day)
@@ -144,7 +163,10 @@ def build_runtime(
     is_main = env == "main"
     default_cfg = RuntimeConfig()
     modes = (default_cfg.primary_cadence_mode,) if is_main else default_cfg.cadence_modes
-    config = RuntimeConfig(env="main" if is_main else "shadow", tz_offset_hours=tz_offset, cadence_modes=modes)
+    config = _apply_user_settings_overlay(
+        RuntimeConfig(env="main" if is_main else "shadow", tz_offset_hours=tz_offset, cadence_modes=modes),
+        resolved_root,
+    )
     clock: Any = MutableReplayClock() if replay_clock else SystemClock()
     conns: dict[str, Any] = {}
     radar_store: SqliteRadarStore | None = None
@@ -160,6 +182,7 @@ def build_runtime(
     object_store = ContentAddressedObjectStore(resolved_root / "objects")
     budget = OpsBudgetAdapter(ops_store, clock, config) if ops_store is not None else None
     magpie_client = None if offline else MagpieClient(max_tokens=config.max_tokens, budget=budget, clock=clock)
+    web_search = None if offline else PublicWebSearchAdapter()
     reader_adapter = MagpieReaderAdapter(client=magpie_client, clock=clock, offline=offline, cache_key_fn=compute_read_cache_key)
     delivery: Any = (
         MainDeliveryAdapter(resolved_root, deadman_url=config.deadman_url)
@@ -191,7 +214,8 @@ def build_runtime(
         src = V1BridgeSource(
             v1_db, clock=clock, radar_store=radar_store, initial_since_ms=since_ms,
             tg_burst_window_ms=config.tg_burst_window_seconds * 1000,
-            tg_burst_max_chars=config.tg_burst_max_chars, max_subtitle_chars=config.max_subtitle_chars,
+            tg_burst_max_chars=config.tg_burst_max_chars, tg_burst_max_item_chars=config.tg_burst_max_item_chars,
+            max_subtitle_chars=config.max_subtitle_chars,
         )
         rep = ingest_from_source(
             source_port=src, radar_store=radar_store, ops_store=ops_store, clock=clock, config=config,
@@ -273,16 +297,12 @@ def build_runtime(
         }
 
     def _close_fn() -> None:
-        if embedder is not None and callable(getattr(embedder, "close", None)):
-            try:
-                embedder.close()
-            except Exception:
-                pass
-        if magpie_client is not None:
-            try:
-                magpie_client.close()
-            except Exception:
-                pass
+        for obj in (embedder, magpie_client, web_search):
+            if obj is not None and callable(getattr(obj, "close", None)):
+                try:
+                    obj.close()
+                except Exception:
+                    pass
         for conn in conns.values():
             try:
                 conn.close()
@@ -299,7 +319,7 @@ def build_runtime(
         wal_checkpoint_fn=_wal_checkpoint_fn, close_fn=_close_fn,
         vector_store=vector_store, vector_indexer=vector_indexer, write_lock=threading.RLock(),
         ask_options_fn=_ask_options_fn, backup_fn=_backup_fn, index_vectors_fn=_index_vectors_fn,
-        maintain_fn=_maintain_fn,
+        maintain_fn=_maintain_fn, web_search=web_search,
     )
 
 

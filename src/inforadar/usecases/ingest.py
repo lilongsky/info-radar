@@ -35,17 +35,20 @@ class _CoverageCounter:
         self.with_subtitles = 0
         self.with_ocr = 0
 
+    def add_one(self, art: ArtifactEnvelope) -> None:
+        self.count += 1
+        if art.body is None:
+            return
+        if art.body.hot_comments:
+            self.with_comments += 1
+        if art.body.subtitles:
+            self.with_subtitles += 1
+        if art.body.ocr_texts or any(m.ocr_text for m in art.body.media):
+            self.with_ocr += 1
+
     def add_batch(self, artifacts: Sequence[ArtifactEnvelope]) -> None:
         for art in artifacts:
-            self.count += 1
-            if art.body is None:
-                continue
-            if art.body.hot_comments:
-                self.with_comments += 1
-            if art.body.subtitles:
-                self.with_subtitles += 1
-            if art.body.ocr_texts or any(m.ocr_text for m in art.body.media):
-                self.with_ocr += 1
+            self.add_one(art)
 
     def to_coverage(self, source_name: str, expected_median: float = 0.0) -> SourceCoverage:
         denom = float(self.count) if self.count > 0 else 1.0
@@ -81,7 +84,14 @@ def ingest_from_source(
 
     total_ingested = 0
     counter = _CoverageCounter()
+    per_source: dict[str, _CoverageCounter] = {}
     start_ms = clock.now_ms()
+
+    def _record_counters(batch_arts: Sequence[ArtifactEnvelope]) -> None:
+        for art in batch_arts:
+            counter.add_one(art)
+            src_key = art.source or source_name
+            per_source.setdefault(src_key, _CoverageCounter()).add_one(art)
 
     while total_ingested < max_items:
         remaining = min(batch_size, max_items - total_ingested)
@@ -102,7 +112,7 @@ def ingest_from_source(
         stored = radar_store.ingest_batch_with_checkpoint(
             artifacts=batch, stream=stream, cursor=cursor_to_save, ok_ms=ok_ms,
         )
-        counter.add_batch(stored)
+        _record_counters(stored)
         total_ingested += len(stored)
         cursor = cursor_to_save
         if next_cursor is None or raw_count < remaining:
@@ -119,10 +129,14 @@ def ingest_from_source(
                 artifacts=revs, stream=f"{stream}:revisions", cursor=str(ok_ms), ok_ms=ok_ms,
             )
             rev_count = len(stored_revs)
-            counter.add_batch(stored_revs)
+            _record_counters(stored_revs)
 
+    now_ms = clock.now_ms()
+    for src_key, src_counter in per_source.items():
+        ops_store.record_source_health(src_counter.to_coverage(src_key), now_ms)
     coverage = counter.to_coverage(source_name)
-    ops_store.record_source_health(coverage, clock.now_ms())
+    if source_name not in per_source:
+        ops_store.record_source_health(coverage, now_ms)
     return IngestReport(
         stream=stream, ingested_count=total_ingested, revision_count=rev_count,
         cursor=cursor, coverage=coverage,

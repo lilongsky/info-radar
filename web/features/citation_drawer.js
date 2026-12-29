@@ -1,25 +1,57 @@
 import { api } from '../api/client.js';
-import { badge, clearNode, el, formatMs, splitByCodepointSpan } from '../ui/components.js';
+import {
+  badge, clearNode, el, formatMs, sourceLabel, splitByCodepointSpan,
+} from '../ui/components.js';
 
 function parseSpanRange(spanStr) {
-  const m = String(spanStr || '').match(/^(\d+):(\d+)/);
+  const m = String(spanStr || '').match(/^(\d+)(?::|\.\.)(\d+)$/);
   return m ? [Number(m[1]), Number(m[2])] : null;
 }
 
-function renderHighlightedText(item) {
-  const text = item.text || item.quote || '';
-  const range = item.span_start !== undefined && item.span_end !== undefined
-    ? [item.span_start, item.span_end]
-    : parseSpanRange(item.span);
+function validCodepointRange(text, start, end) {
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  const len = Array.from(String(text || '')).length;
+  const s = Math.floor(start);
+  const e = Math.floor(end);
+  return s >= 0 && e > s && e <= len ? [s, e] : null;
+}
+
+function formatSourceHeader(source, channel) {
+  const srcName = sourceLabel(source) || '未知来源';
+  const ch = String(channel || '').trim();
+  return ch && ch !== '*' ? `${srcName} · ${ch}` : srcName;
+}
+
+function renderHighlightedText(item, targetSpec = null) {
+  const text = String(item.text || item.quote || '');
   const box = el('div', { className: 'citation-text' });
-  if (!range || !text) {
-    box.textContent = text || item.quote || '（原文为空或已转冷归档）';
+  if (!text) {
+    box.textContent = '（原文为空或已转冷归档）';
     return box;
   }
-  const { before, highlight, after } = splitByCodepointSpan(text, range[0], range[1]);
-  if (before) box.appendChild(document.createTextNode(before));
-  if (highlight) box.appendChild(el('mark', { className: 'citation-mark', textContent: highlight }));
-  if (after) box.appendChild(document.createTextNode(after));
+  const candidates = [
+    targetSpec ? validCodepointRange(text, Number(targetSpec.span_start), Number(targetSpec.span_end)) : null,
+    targetSpec?.span ? (() => { const r = parseSpanRange(targetSpec.span); return r ? validCodepointRange(text, r[0], r[1]) : null; })() : null,
+    (() => { const r = parseSpanRange(item.span); return r ? validCodepointRange(text, r[0], r[1]) : null; })(),
+    validCodepointRange(text, Number(item.span_start), Number(item.span_end)),
+  ];
+  const range = candidates.find(Boolean) || null;
+  if (range) {
+    const { before, highlight, after } = splitByCodepointSpan(text, range[0], range[1]);
+    if (before) box.appendChild(document.createTextNode(before));
+    if (highlight) box.appendChild(el('mark', { className: 'citation-mark', textContent: highlight }));
+    if (after) box.appendChild(document.createTextNode(after));
+    return box;
+  }
+  const quote = String(targetSpec?.quote || item.quote || '').trim();
+  if (quote && text.indexOf(quote) >= 0) {
+    const idx = text.indexOf(quote);
+    if (idx > 0) box.appendChild(document.createTextNode(text.slice(0, idx)));
+    box.appendChild(el('mark', { className: 'citation-mark', textContent: quote }));
+    if (idx + quote.length < text.length) box.appendChild(document.createTextNode(text.slice(idx + quote.length)));
+    return box;
+  }
+  box.textContent = text;
   return box;
 }
 
@@ -45,6 +77,37 @@ function renderArtifactHighlight(text, highlightText) {
   return box;
 }
 
+function filterTargetCitations(list, target) {
+  if (!target) return { items: list, spec: null };
+  if (typeof target === 'string') {
+    const exact = list.filter((c) => c.sid === target);
+    return { items: exact.length ? exact : list, spec: null };
+  }
+  const spec = target;
+  const byFull = list.filter((c) => (
+    (!spec.sid || c.sid === spec.sid)
+    && (spec.a === undefined || spec.a === null || Number(c.a) === Number(spec.a))
+    && (!spec.span || c.span === spec.span)
+  ));
+  if (byFull.length) return { items: byFull, spec };
+  const bySidArt = list.filter((c) => (
+    (!spec.sid || c.sid === spec.sid)
+    && (spec.a === undefined || spec.a === null || Number(c.a) === Number(spec.a))
+  ));
+  if (bySidArt.length) return { items: bySidArt, spec };
+  const bySid = spec.sid ? list.filter((c) => c.sid === spec.sid) : [];
+  return { items: bySid.length ? bySid : list, spec };
+}
+
+function renderTechDetails(items) {
+  const rows = items.filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== '');
+  if (!rows.length) return null;
+  return el('details', { className: 'citation-tech-details' }, [
+    el('summary', { textContent: '技术信息' }),
+    el('div', { className: 'citation-tech-grid' }, rows.map(([k, v]) => el('span', { className: 'muted', textContent: `${k}：${v}` }))),
+  ]);
+}
+
 function obsEntryText(entry) {
   if (typeof entry === 'string') return entry;
   if (!entry || typeof entry !== 'object') return '';
@@ -53,23 +116,25 @@ function obsEntryText(entry) {
 
 function renderObservationSummary(observations) {
   const section = el('div', { className: 'drawer-obs-section' }, [
-    el('h3', { className: 'drawer-section-title', textContent: `已抽取观测摘要（${observations.length}）` }),
+    el('h3', { className: 'drawer-section-title', textContent: `已抽取要点摘要（${observations.length}）` }),
   ]);
   observations.forEach((obs) => {
     const facts = Array.isArray(obs.facts) ? obs.facts.map(obsEntryText).filter(Boolean) : [];
     const voices = Array.isArray(obs.voices) ? obs.voices.map(obsEntryText).filter(Boolean) : [];
     const meta = el('div', { className: 'citation-meta' }, [
-      obs.obs_id ? badge(String(obs.obs_id)) : null,
-      obs.reader_model ? badge(String(obs.reader_model)) : null,
-      obs.alert ? badge('alert', 'badge-tier-correction') : null,
-      obs.rumor ? badge('rumor', 'badge-minority') : null,
+      obs.alert ? badge('高优提醒', 'badge-tier-correction') : null,
+      obs.rumor ? badge('待核实传闻', 'badge-minority') : null,
     ]);
     const lines = [];
     if (facts.length) lines.push(el('div', { className: 'obs-group', textContent: `事实：${facts.join('；')}` }));
     if (voices.length) lines.push(el('div', { className: 'obs-group', textContent: `观点：${voices.join('；')}` }));
     if (!lines.length && obs.summary) lines.push(el('div', { className: 'obs-group', textContent: String(obs.summary) }));
-    if (!lines.length) lines.push(el('div', { className: 'muted', textContent: '暂无结构化事实或观点字段。' }));
-    section.appendChild(el('div', { className: 'citation-block' }, [meta, ...lines]));
+    if (!lines.length) lines.push(el('div', { className: 'muted', textContent: '暂无结构化事实或观点摘要。' }));
+    const tech = renderTechDetails([
+      ['Observation ID', obs.obs_id],
+      ['抽取模型', obs.reader_model],
+    ]);
+    section.appendChild(el('div', { className: 'citation-block' }, [meta, ...lines, tech]));
   });
   return section;
 }
@@ -95,54 +160,63 @@ export function initCitationDrawer() {
     if (ev.key === 'Escape' && drawer.classList.contains('is-open')) close();
   });
 
-  async function open(issueId, cardId, targetSid) {
-    show(`期次 ${issueId} · 卡片 ${cardId}`);
-    body.appendChild(el('div', { className: 'muted', textContent: '正在加载原文与 Unicode 区间…' }));
+  async function open(issueId, cardId, targetSidOrCit) {
+    show('正在加载原文引用…');
+    body.appendChild(el('div', { className: 'muted', textContent: '正在读取来源原文与高亮片段…' }));
     try {
       const data = await api.getCitations(issueId, cardId);
       clearNode(body);
       const list = Array.isArray(data.citations) ? data.citations : [];
-      const filtered = targetSid ? list.filter((c) => c.sid === targetSid) : list;
-      const items = filtered.length ? filtered : list;
+      const { items, spec } = filterTargetCitations(list, targetSidOrCit);
+      subtitle.textContent = items.length ? `共 ${items.length} 条原话引文` : '暂无原话引文';
       if (!items.length) {
-        body.appendChild(el('div', { className: 'empty-state', textContent: '该卡片暂无已登记的 Citation 记录。' }));
+        body.appendChild(el('div', { className: 'empty-state', textContent: '该卡片暂无已登记的引用原文。' }));
         return;
       }
       items.forEach((cit) => {
-        const meta = el('div', { className: 'citation-meta' }, [
-          badge(`${cit.source || 'unknown'} / ${cit.channel || '-'}`),
-          cit.speaker_role ? badge(`角色: ${cit.speaker_role}`) : null,
-          cit.provenance ? badge(`来源性质: ${cit.provenance}`) : null,
-          badge(`a:${cit.a} · span:${cit.span}`),
-          cit.posted_ms ? badge(formatMs(cit.posted_ms)) : null,
+        const header = el('div', { className: 'citation-meta' }, [
+          el('strong', { className: 'citation-source-head', textContent: formatSourceHeader(cit.source, cit.channel) }),
+          cit.posted_ms ? el('span', { className: 'muted', textContent: formatMs(cit.posted_ms) }) : null,
+          cit.scope === 'local' ? badge('本地私密', 'badge-minority') : null,
+          cit.speaker_role ? badge(`发言角色：${cit.speaker_role}`) : null,
+          cit.provenance ? badge(`来源性质：${cit.provenance}`) : null,
         ]);
-        body.appendChild(el('div', { className: 'citation-block' }, [meta, renderHighlightedText(cit)]));
+        const tech = renderTechDetails([
+          ['期次 ID', issueId], ['卡片 ID', cardId], ['Topic ID', cit.tid],
+          ['Artifact #', cit.a !== undefined ? `a:${cit.a}` : ''], ['句段 ID', cit.sid], ['高亮区间', cit.span],
+        ]);
+        body.appendChild(el('div', { className: 'citation-block' }, [header, renderHighlightedText(cit, items.length === 1 ? spec : null), tech]));
       });
     } catch (err) {
       clearNode(body);
+      subtitle.textContent = '加载失败';
       body.appendChild(el('div', { className: 'empty-state', textContent: `加载引文失败：${err.message}` }));
     }
   }
 
   async function openArtifact(artifactA, highlightText = '') {
-    show(`原文归档 · a:${artifactA}`);
-    body.appendChild(el('div', { className: 'muted', textContent: '正在加载归档原文与观测摘要…' }));
+    show('正在加载归档原文…');
+    body.appendChild(el('div', { className: 'muted', textContent: '正在读取原文与要点摘要…' }));
     try {
       const art = await api.getArtifact(artifactA);
       clearNode(body);
       const scope = String(art.scope || 'public');
-      const meta = el('div', { className: 'citation-meta' }, [
-        badge(`${art.source || 'unknown'} / ${art.channel || '-'}`),
-        badge(scope === 'local' ? '本地私密' : `范围: ${scope}`, scope === 'local' ? 'badge-minority' : ''),
-        art.storage ? badge(`存储: ${art.storage}`) : null,
-        badge(`a:${art.a ?? artifactA}`),
-        art.posted_ms ? badge(formatMs(art.posted_ms)) : null,
+      subtitle.textContent = formatSourceHeader(art.source, art.channel);
+      const header = el('div', { className: 'citation-meta' }, [
+        el('strong', { className: 'citation-source-head', textContent: formatSourceHeader(art.source, art.channel) }),
+        art.posted_ms ? el('span', { className: 'muted', textContent: formatMs(art.posted_ms) }) : null,
+        scope === 'local' ? badge('本地私密', 'badge-minority') : null,
+        art.storage === 'cold' ? badge('冷归档') : null,
       ]);
-      body.appendChild(el('div', { className: 'citation-block' }, [meta, renderArtifactHighlight(art.text, highlightText)]));
+      const tech = renderTechDetails([
+        ['Artifact #', `a:${art.a ?? artifactA}`], ['UID', art.uid], ['可见范围', scope], ['存储层', art.storage],
+      ]);
+      body.appendChild(el('div', { className: 'citation-block' }, [header, renderArtifactHighlight(art.text, highlightText), tech]));
       const obs = Array.isArray(art.observations) ? art.observations : [];
       if (obs.length) body.appendChild(renderObservationSummary(obs));
     } catch (err) {
       clearNode(body);
+      subtitle.textContent = '加载失败';
       body.appendChild(el('div', { className: 'empty-state', textContent: `加载原文失败：${err.message}` }));
     }
   }

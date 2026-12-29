@@ -3,8 +3,12 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
   <title>InfoRadar2 · 跨社区全景信息雷达</title>
+  <link rel="manifest" href="/manifest.json" />
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/settings.css" />
 </head>
 <body>
   <div class="app-shell">
@@ -13,21 +17,22 @@
         <span class="brand-mark">IR2</span>
         <div>
           <h1 class="brand-title">InfoRadar2</h1>
-          <p class="brand-sub">Cross-Community Panorama · 跨社区全景整合</p>
+          <p class="brand-sub">跨社区全景信息雷达</p>
         </div>
       </div>
 
       <nav class="nav-tabs" aria-label="主视图切换">
-        <button class="tab-btn is-active" data-tab="issues">今日刊物</button>
-        <button class="tab-btn" data-tab="watches">短期盯梢</button>
-        <button class="tab-btn" data-tab="ask">问雷达</button>
-        <button class="tab-btn" data-tab="hindsight">跨代漏报复盘</button>
+        <button type="button" class="tab-btn is-active" data-tab="issues">今日刊物</button>
+        <button type="button" class="tab-btn" data-tab="ask">问雷达</button>
+        <button type="button" class="tab-btn" data-tab="watches">短期盯梢</button>
+        <button type="button" class="tab-btn" data-tab="hindsight">复盘</button>
+        <button type="button" class="tab-btn" data-tab="settings">设置</button>
       </nav>
 
       <div class="topbar-meta">
         <div class="mode-toggle" role="group" aria-label="组刊模式">
-          <button class="mode-btn is-active" data-mode="mode_a" title="日间高优提醒 + 晚间全景">模式 A · 即时+全景</button>
-          <button class="mode-btn" data-mode="mode_b" title="早间快讯 + 晚间全景">模式 B · 早晚双报</button>
+          <button type="button" class="mode-btn is-active" data-mode="mode_a" title="日间高优提醒 + 晚间全景">模式 A</button>
+          <button type="button" class="mode-btn" data-mode="mode_b" title="早间快讯 + 晚间全景">模式 B</button>
         </div>
         <span id="health-pill" class="health-pill">检查中…</span>
       </div>
@@ -44,23 +49,42 @@
         </div>
       </section>
 
-      <section id="tab-watches" class="tab-panel">
-        <div id="watch-container"></div>
-      </section>
-
       <section id="tab-ask" class="tab-panel">
         <div id="ask-container"></div>
       </section>
 
+      <section id="tab-watches" class="tab-panel">
+        <div id="watch-container"></div>
+      </section>
+
       <section id="tab-hindsight" class="tab-panel">
         <div id="hindsight-container"></div>
+      </section>
+
+      <section id="tab-settings" class="tab-panel">
+        <div id="settings-container"></div>
       </section>
     </main>
 
     <footer id="coverage-bar" class="coverage-bar" aria-live="polite">
       <span class="coverage-label">出刊回执</span>
       <span id="coverage-summary" class="coverage-summary">等待加载来源覆盖度…</span>
+      <button type="button" id="coverage-toggle-btn" class="btn-ghost coverage-toggle-btn receipt-toggle-btn" data-toggle-receipt="1">展开明细</button>
     </footer>
+  </div>
+
+  <div id="receipt-modal" class="modal" aria-hidden="true">
+    <div class="modal-backdrop" data-close-receipt></div>
+    <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="receipt-modal-title">
+      <header class="modal-header">
+        <div>
+          <h2 id="receipt-modal-title">出刊回执明细</h2>
+          <p class="muted">各采集源完整状态、样本计数与受限说明</p>
+        </div>
+        <button type="button" class="btn-ghost" data-close-receipt aria-label="关闭出刊回执">关闭 ✕</button>
+      </header>
+      <div id="receipt-modal-body" class="modal-body"></div>
+    </div>
   </div>
 
   <aside id="citation-drawer" class="drawer" aria-hidden="true">
@@ -71,7 +95,7 @@
           <h2 id="drawer-title">原文逐句溯源</h2>
           <p id="drawer-subtitle" class="muted"></p>
         </div>
-        <button class="btn-ghost" data-close-drawer aria-label="关闭溯源抽屉">关闭 ✕</button>
+        <button type="button" class="btn-ghost" data-close-drawer aria-label="关闭溯源抽屉">关闭 ✕</button>
       </header>
       <div id="drawer-body" class="drawer-body"></div>
     </div>

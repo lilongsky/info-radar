@@ -2,13 +2,186 @@
 
 from __future__ import annotations
 
+import fcntl
 import inspect
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
 
 from inforadar.usecases.ask import AskAnswer, ask_radar
 from inforadar.usecases.compose import import_constitution_intents
 from inforadar.usecases.maintain import archive_cold_artifacts
+
+_SYNC_LOCK = threading.Lock()
+_SYNC_EMPTY: dict[str, Any] = {
+    "running": False, "last_started_ms": None, "last_finished_ms": None,
+    "last_result": None, "last_error": None,
+}
+_SYNC_STATE: dict[str, Any] = dict(_SYNC_EMPTY)
+
+
+def local_day_str(now_ms: int, tz_offset_hours: int) -> str:
+    """Format YYYY-MM-DD in the configured local timezone offset."""
+    t = time.gmtime((now_ms + tz_offset_hours * 3_600_000) / 1000.0)
+    return f"{t.tm_year:04d}-{t.tm_mon:02d}-{t.tm_mday:02d}"
+
+
+def atomic_write_json(path: Path, data: Any) -> None:
+    """Atomically write JSON with restrictive 0o600 permissions before os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    encoded = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(encoded)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def read_json_file(path: Path, default: Any) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else default
+    except (OSError, ValueError):
+        return default
+
+
+def reset_sync_state() -> None:
+    """Reset module-level sync state (intended for unit tests)."""
+    with _SYNC_LOCK:
+        _SYNC_STATE.clear()
+        _SYNC_STATE.update(_SYNC_EMPTY)
+
+
+def get_sync_state() -> dict[str, Any]:
+    with _SYNC_LOCK:
+        return dict(_SYNC_STATE)
+
+
+def _resolve_sync_lock_path(rt: Any) -> Path:
+    env_lock = os.environ.get("INFORADAR_RUNTIME_LOCK", "").strip()
+    if env_lock:
+        return Path(env_lock)
+    data_root = Path(rt.data_root)
+    candidate = data_root.parent.parent / "runtime.lock"
+    return candidate if candidate.exists() else (data_root / ".sync.lock")
+
+
+def _try_acquire_flock(lock_path: Path) -> int | None:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def _find_radar_cli() -> str | None:
+    found = shutil.which("radar")
+    if found:
+        return found
+    sibling = Path(sys.executable).parent / "radar"
+    return str(sibling) if sibling.is_file() and os.access(sibling, os.X_OK) else None
+
+
+def _run_sync_worker(rt: Any, flock_fd: int, v1_db: str, respect_schedule: bool, force_publish: bool) -> None:
+    try:
+        local_day = local_day_str(rt.clock.now_ms(), int(getattr(rt.config, "tz_offset_hours", 0)))
+        bridge_mod = getattr(rt.bridge_v1_fn, "__module__", "")
+        radar_bin = _find_radar_cli() if bridge_mod.startswith("inforadar.bootstrap") else None
+        if radar_bin and (Path(rt.data_root) / "radar.sqlite").is_file():
+            cmd = [radar_bin, "sync-and-cycle", "--env", str(rt.env), "--data-root", str(rt.data_root), "--v1-db", v1_db, "--since-days", "2", "--limit", "5000"]
+            if force_publish:
+                cmd.extend(["--day", local_day])
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError((proc.stderr or proc.stdout or f"radar exit {proc.returncode}")[:300])
+            res: dict[str, Any] = json.loads(proc.stdout) if proc.stdout.strip().startswith("{") else {"raw": proc.stdout[:300]}
+        else:
+            from inforadar.entrypoints.jobs import run_cycle
+            write_lock = getattr(rt, "write_lock", None) or threading.RLock()
+            with write_lock:
+                res = {"bridge": rt.bridge_v1_fn(v1_db, 2, 5000)}
+                res["cycle"] = run_cycle(rt, day_label=(local_day if force_publish else None), respect_schedule=respect_schedule)
+                if rt.wal_checkpoint_fn is not None:
+                    res["wal_checkpoint"] = list(rt.wal_checkpoint_fn())
+        with _SYNC_LOCK:
+            _SYNC_STATE.update({"running": False, "last_finished_ms": rt.clock.now_ms(), "last_result": res, "last_error": None})
+    except Exception as exc:
+        with _SYNC_LOCK:
+            _SYNC_STATE.update({"running": False, "last_finished_ms": rt.clock.now_ms(), "last_error": str(exc)[:300]})
+    finally:
+        try:
+            fcntl.flock(flock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(flock_fd)
+
+
+def start_manual_sync(rt: Any, *, respect_schedule: bool, force_publish: bool) -> tuple[int, dict[str, Any]]:
+    """Start single-flight, flock-guarded manual sync; isolate production sync via subprocess."""
+    v1_db = os.environ.get("INFORADAR_V1_DB") or str(Path.home() / "info-radar" / "data" / "radar.db")
+    if not Path(v1_db).is_file():
+        return 400, {"error": "v1_db_not_found"}
+    with _SYNC_LOCK:
+        if _SYNC_STATE["running"]:
+            return 200, {"already_running": True, **_SYNC_STATE}
+        flock_fd = _try_acquire_flock(_resolve_sync_lock_path(rt))
+        if flock_fd is None:
+            return 200, {"already_running": True, "reason": "scheduled_sync_in_progress", **_SYNC_STATE}
+        _SYNC_STATE.update({"running": True, "last_started_ms": rt.clock.now_ms(), "last_error": None})
+        snapshot = {"started": True, **_SYNC_STATE}
+    threading.Thread(target=_run_sync_worker, args=(rt, flock_fd, v1_db, respect_schedule, force_publish), daemon=True, name="radar-manual-sync").start()
+    return 202, snapshot
+
+
+def handle_push_request(method: str, query_string: str, body_bytes: bytes, rt: Any) -> tuple[int, dict[str, Any]]:
+    """Manage Web Push subscriptions (0600 file, https-only, never exposes VAPID private key)."""
+    pub_key = os.environ.get("INFORADAR_VAPID_PUBLIC_KEY", "").strip()
+    priv_present = bool(os.environ.get("INFORADAR_VAPID_PRIVATE_KEY", "").strip())
+    vapid_ready = bool(pub_key and priv_present)
+    subs_path = Path(rt.data_root) / "push_subscriptions.json"
+    raw = read_json_file(subs_path, [])
+    subs = [x for x in raw if isinstance(x, dict) and isinstance(x.get("endpoint"), str)] if isinstance(raw, list) else []
+    if method == "GET":
+        return 200, {"vapid_configured": vapid_ready, "vapid_public_key": pub_key, "subscription_count": len(subs)}
+    try:
+        payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return 400, {"error": f"invalid JSON: {exc}"}
+    if not isinstance(payload, dict):
+        return 400, {"error": "JSON body must be an object"}
+    if method == "POST":
+        endpoint = str(payload.get("endpoint") or "").strip()
+        keys = payload.get("keys")
+        if not endpoint.startswith("https://"):
+            return 400, {"error": "endpoint must start with https://"}
+        if not isinstance(keys, dict) or not str(keys.get("p256dh") or "").strip() or not str(keys.get("auth") or "").strip():
+            return 400, {"error": "keys.p256dh and keys.auth are required"}
+        entry = {"endpoint": endpoint, "keys": {"p256dh": str(keys["p256dh"]).strip(), "auth": str(keys["auth"]).strip()}, "updated_ms": rt.clock.now_ms()}
+        subs = [s for s in subs if s.get("endpoint") != endpoint] + [entry]
+        atomic_write_json(subs_path, subs)
+        return 201, {"subscribed": True, "subscription_count": len(subs), "vapid_configured": vapid_ready}
+    endpoint = str(payload.get("endpoint") or (parse_qs(query_string).get("endpoint") or [""])[0]).strip()
+    if not endpoint:
+        return 400, {"error": "endpoint is required"}
+    kept = [s for s in subs if s.get("endpoint") != endpoint]
+    atomic_write_json(subs_path, kept)
+    return 200, {"unsubscribed": True, "removed": len(subs) - len(kept), "subscription_count": len(kept)}
 
 
 def import_v1_intents(

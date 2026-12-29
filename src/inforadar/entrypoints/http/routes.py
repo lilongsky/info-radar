@@ -11,8 +11,17 @@ from urllib.parse import parse_qs, unquote
 
 from inforadar.contracts.artifact import StorageTier
 from inforadar.contracts.intent import IntentKind
+from inforadar.entrypoints.http.settings_routes import (
+    count_issues,
+    count_vector_shards,
+    daily_spend_micro,
+    dispatch_settings_route,
+    handle_card_probe,
+    resolve_ask_options,
+)
 from inforadar.entrypoints.jobs import AppRuntime, create_watch_intent
 from inforadar.usecases.ask import ask_radar
+from inforadar.usecases.probe import load_issue_probes
 
 
 def _parse_span(span: str) -> tuple[int, int] | None:
@@ -99,74 +108,40 @@ def _issue_summary_dict(issue: Any) -> dict[str, Any]:
     }
 
 
-def _count_issues(rt: AppRuntime) -> int:
-    count_fn = getattr(rt.radar_store, "count_issues", None)
-    if callable(count_fn):
-        return int(count_fn())
-    return len(rt.radar_store.list_issues(limit=200))
-
-
-def _list_summaries(rt: AppRuntime, *, limit: int = 100, mode: str | None = None) -> list[dict[str, Any]]:
-    summary_fn = getattr(rt.radar_store, "list_issue_summaries", None)
-    if callable(summary_fn):
-        return [_issue_summary_dict(s) for s in summary_fn(limit=limit, mode=mode)]
-    issues = rt.radar_store.list_issues(limit=limit)
-    if mode:
-        issues = [i for i in issues if i.recipe.mode.value == mode]
-    return [_issue_summary_dict(i) for i in issues]
-
-
-def _issue_detail_dict(issue: Any) -> dict[str, Any]:
+def _issue_detail_dict(issue: Any, rt: AppRuntime) -> dict[str, Any]:
     raw = json.loads(issue.model_dump_json())
     raw["mode"] = issue.recipe.mode.value
+    probes = load_issue_probes(rt.data_root, issue.id)
+    tz_offset_ms = int(getattr(rt.config, "tz_offset_hours", 0)) * 3_600_000
+    art_cache: dict[int, Any] = {}
     for card in raw.get("cards", []):
         hc = card.get("headcount_contrast") or ""
         if hc:
             card["minority_headcount"] = hc
+        if (cid := card.get("card_id")) in probes:
+            card["probe"] = probes[cid]
+        days_seen: set[str] = set()
+        for stmt in card.get("statements", []):
+            for cit in stmt.get("citations", []):
+                art_a = cit.get("a")
+                if not isinstance(art_a, int) or art_a <= 0:
+                    continue
+                if art_a not in art_cache:
+                    try:
+                        art_cache[art_a] = rt.radar_store.get_artifact(art_a)
+                    except Exception:
+                        art_cache[art_a] = None
+                art = art_cache[art_a]
+                if art is None:
+                    continue
+                cit["source"] = art.source
+                cit["channel"] = art.channel
+                if getattr(art, "posted_ms", None) is not None:
+                    t = time.gmtime((int(art.posted_ms) + tz_offset_ms) / 1000.0)
+                    days_seen.add(f"{t.tm_year:04d}-{t.tm_mon:02d}-{t.tm_mday:02d}")
+        if len(days_seen) >= 2:
+            card["is_cross_day"] = True
     return raw
-
-
-def _count_vector_shards(rt: AppRuntime) -> int:
-    vec_store = getattr(rt, "vector_store", None) or getattr(rt.hybrid_search, "_vectors", None)
-    base_dir = getattr(vec_store, "base_dir", None)
-    if base_dir is None:
-        return 0
-    path = Path(base_dir)
-    return sum(1 for _ in path.glob("*.npy")) if path.is_dir() else 0
-
-
-def _daily_spend_micro(rt: AppRuntime, now_ms: int) -> int:
-    ops = getattr(rt, "ops_store", None)
-    spend_fn = getattr(ops, "get_daily_spend_usd_micro", None) if ops is not None else None
-    if not callable(spend_fn):
-        return 0
-    day_fn = getattr(getattr(rt, "budget", None), "current_day", None)
-    if callable(day_fn):
-        day = str(day_fn())
-    else:
-        t = time.gmtime(now_ms / 1000.0)
-        day = f"{t.tm_year:04d}-{t.tm_mon:02d}-{t.tm_mday:02d}"
-    try:
-        return int(spend_fn(day))
-    except Exception:
-        return 0
-
-
-def _resolve_ask_options(rt: AppRuntime) -> dict[str, Any]:
-    for fn in (
-        getattr(rt, "ask_options_fn", None),
-        getattr(rt.reader, "get_reasoning_options", None),
-        getattr(getattr(rt.reader, "_client", None), "fetch_model_reasoning_levels", None),
-    ):
-        if callable(fn):
-            try:
-                res = fn()
-                if isinstance(res, dict):
-                    return res
-            except Exception:
-                break
-    model = str(getattr(getattr(rt.reader, "_client", None), "model", "") or "")
-    return {"model": model, "display_name": model, "reasoning_levels": [], "source": "unavailable"}
 
 
 def _handle_citations(rt: AppRuntime, path: str) -> tuple[int, dict[str, Any]]:
@@ -240,6 +215,16 @@ def _handle_ask(rt: AppRuntime, body_bytes: bytes) -> tuple[int, dict[str, Any]]
     }
 
 
+def _list_summaries(rt: AppRuntime, *, limit: int = 100, mode: str | None = None) -> list[dict[str, Any]]:
+    summary_fn = getattr(rt.radar_store, "list_issue_summaries", None)
+    if callable(summary_fn):
+        return [_issue_summary_dict(s) for s in summary_fn(limit=limit, mode=mode)]
+    issues = rt.radar_store.list_issues(limit=limit)
+    if mode:
+        issues = [i for i in issues if i.recipe.mode.value == mode]
+    return [_issue_summary_dict(i) for i in issues]
+
+
 def handle_api_request(
     method: str, path: str, query_string: str, body_bytes: bytes, rt: AppRuntime,
 ) -> tuple[int, dict[str, Any]]:
@@ -247,16 +232,21 @@ def handle_api_request(
     qs = parse_qs(query_string)
     upper_method = method.upper()
 
+    delegated = dispatch_settings_route(upper_method, path, query_string, body_bytes, rt)
+    if delegated is not None:
+        return delegated
+
     if upper_method == "GET" and path == "/api/health":
         a_max, i_max = rt.radar_store.max_watermarks()
-        return 200, {"status": "ok", "env": rt.env, "db_ok": True, "counts": {"a_max": a_max, "i_max": i_max, "issues": _count_issues(rt)}}
+        return 200, {"status": "ok", "env": rt.env, "db_ok": True, "counts": {"a_max": a_max, "i_max": i_max, "issues": count_issues(rt)}}
 
     if upper_method == "GET" and path == "/api/status":
         a_max, i_max = rt.radar_store.max_watermarks()
-        issue_count = _count_issues(rt)
+        issue_count = count_issues(rt)
         latest = _list_summaries(rt, limit=1)
         now_ms = rt.clock.now_ms()
         intents = rt.radar_store.load_active_intents("user", now_ms)
+        raw_budget = getattr(rt.config, "daily_budget_usd_micro", None)
         return 200, {
             "status": "ok", "env": rt.env,
             "counts": {
@@ -265,13 +255,13 @@ def handle_api_request(
                 "active_intents": len(intents),
             },
             "latest_issue": latest[0] if latest else None,
-            "vector_shards": _count_vector_shards(rt),
-            "daily_spend_usd_micro": _daily_spend_micro(rt, now_ms),
-            "daily_budget_usd_micro": int(getattr(rt.config, "daily_budget_usd_micro", 0)),
+            "vector_shards": count_vector_shards(rt),
+            "daily_spend_usd_micro": daily_spend_micro(rt, now_ms),
+            "daily_budget_usd_micro": None if raw_budget is None else int(raw_budget),
         }
 
     if upper_method == "GET" and path == "/api/ask/options":
-        return 200, _resolve_ask_options(rt)
+        return 200, resolve_ask_options(rt)
 
     if upper_method == "GET" and path.startswith("/api/artifacts/"):
         raw_id = unquote(path[len("/api/artifacts/") :].strip("/"))
@@ -299,12 +289,18 @@ def handle_api_request(
         mode_filter = (qs.get("mode") or [None])[0]
         return 200, {"issues": _list_summaries(rt, limit=100, mode=mode_filter), "modes_available": list(rt.config.cadence_modes)}
 
+    if upper_method == "POST" and path.startswith("/api/issues/") and path.endswith("/probe"):
+        parts = path[len("/api/issues/") : -len("/probe")].strip("/").split("/")
+        if len(parts) == 3 and parts[1] == "cards":
+            return handle_card_probe(rt, unquote(parts[0]), unquote(parts[2]))
+        return 400, {"error": "expected /api/issues/<issue_id>/cards/<card_id>/probe"}
+
     if upper_method == "GET" and path.startswith("/api/issues/"):
         issue_id = unquote(path[len("/api/issues/") :].strip("/"))
         issue = rt.radar_store.get_issue(issue_id)
         if issue is None:
             return 404, {"error": f"issue not found: {issue_id}"}
-        return 200, _issue_detail_dict(issue)
+        return 200, _issue_detail_dict(issue, rt)
 
     if upper_method == "GET" and path.startswith("/api/citations/"):
         return _handle_citations(rt, path)

@@ -131,6 +131,8 @@ def test_chaos_100pct_budget_circuit_breaker_degrades_cleanly(tmp_path: Path) ->
         ingest_artifacts_direct([art], rt.radar_store, rt.ops_store, rt.clock, rt.config, stream="b")
 
         assert isinstance(rt.budget, OpsBudgetAdapter)
+        rt.config = rt.config.model_copy(update={"daily_budget_usd_micro": 1_500_000})
+        rt.budget.update_config(rt.config)
         day = rt.budget.current_day()
         rt.ops_store.hold_spend("exhaust", day, "shadow", "test", rt.config.daily_budget_usd_micro, rt.clock.now_ms())
         rt.ops_store.settle_spend("exhaust", rt.config.daily_budget_usd_micro, rt.clock.now_ms())
