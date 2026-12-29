@@ -1,10 +1,21 @@
 async function requestJson(url, options = {}) {
-  const hasBody = options.body !== undefined && options.body !== null;
+  const { timeoutMs = 15000, headers: optHeaders, ...fetchOpts } = options;
+  const hasBody = fetchOpts.body !== undefined && fetchOpts.body !== null;
   const headers = {
     ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
-    ...(options.headers || {}),
+    ...(optHeaders || {}),
   };
-  const resp = await fetch(url, { ...options, headers });
+  const ctrl = timeoutMs > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  let resp;
+  try {
+    resp = await fetch(url, { ...fetchOpts, headers, ...(ctrl ? { signal: ctrl.signal } : {}) });
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw new Error('弱网请求超时，请点击重试');
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   const rawText = await resp.text();
   let data = {};
   if (rawText.trim()) {
@@ -22,6 +33,13 @@ async function requestJson(url, options = {}) {
 }
 
 export const api = {
+  getBootstrap(mode, issueId) {
+    const qs = new URLSearchParams();
+    if (mode) qs.set('mode', mode);
+    if (issueId) qs.set('issue_id', issueId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson(`/api/bootstrap${suffix}`, { timeoutMs: 20000 });
+  },
   getHealth() {
     return requestJson('/api/health');
   },
@@ -58,6 +76,7 @@ export const api = {
   askRadar(query, limit = 10, reasoningEffort = 'auto') {
     return requestJson('/api/ask', {
       method: 'POST',
+      timeoutMs: 90000,
       body: JSON.stringify({ query, limit, reasoning_effort: reasoningEffort }),
     });
   },
@@ -102,6 +121,7 @@ export const api = {
   triggerSync(opts = {}) {
     return requestJson('/api/actions/sync', {
       method: 'POST',
+      timeoutMs: 30000,
       body: JSON.stringify(opts),
     });
   },
@@ -128,7 +148,7 @@ export const api = {
   probeCard(issueId, cardId) {
     return requestJson(
       `/api/issues/${encodeURIComponent(issueId)}/cards/${encodeURIComponent(cardId)}/probe`,
-      { method: 'POST', body: JSON.stringify({}) },
+      { method: 'POST', timeoutMs: 90000, body: JSON.stringify({}) },
     );
   },
 };

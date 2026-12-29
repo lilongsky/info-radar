@@ -521,3 +521,80 @@ def test_card_probe_route_404_and_issue_attachment(tmp_path: Path, monkeypatch: 
         r_conn.close()
         d_conn.close()
         o_conn.close()
+
+
+def test_http_gzip_etag_304_head_and_bootstrap(tmp_path: Path) -> None:
+    import gzip
+    import httpx
+    from inforadar.contracts.topic import Topic
+
+    web_dir = tmp_path / "web"
+    web_dir.mkdir()
+    big_css = "body { color: #1d1d1f; }\n" * 120
+    (web_dir / "styles.css").write_text(big_css, encoding="utf-8")
+
+    r_conn, d_conn, o_conn, rt = _build_runtime(tmp_path)
+    rt.web_root = web_dir
+    rt.config = rt.config.model_copy(update={"cadence_modes": ("mode_b",), "primary_cadence_mode": "mode_b"})
+    now = rt.clock.now_ms()
+    cov = CoverageSnapshot(captured_ms=now, overall_status=CoverageStatus.COMPLETE)
+    art = rt.radar_store.ingest_batch_with_checkpoint(
+        [ArtifactEnvelope(uid="boot-u1", source="coolapk", channel="tech", native_id="boot-1", rev=1, posted_ms=now, received_ms=now, known_ms=now, scope=ArtifactScope.PUBLIC, storage=StorageTier.HOT, body=ArtifactBody(text="测试弱网压缩" * 80))],
+        "coolapk", "tech", now,
+    )[0]
+    cit = EvidenceCitation(sid="s-b1", tid="t-b1", a=art.a, span="0:6", quote="测试弱网压缩")
+    card = Card(
+        card_id="c-boot-1", tid="t-b1", tier=CardTier.INTEGRATED, title="弱网优化",
+        summary="聚合首屏接口并开启 gzip 与 ETag 缓存。" * 30,
+        statements=(Statement(sid="s-b1", text="测试陈述" * 20, citations=(cit,)),),
+    )
+    iss = Issue(
+        id="2026-12-29-mode_b-am", slot="2026-12-29-mode_b-am", kind=IssueKind.DIGEST,
+        at_ms=now, a_max=art.a, i_max=0, fmt=1,
+        recipe=IssueRecipe(mode=CadenceMode.MODE_B, degradation="full", window_start_ms=0, window_end_ms=now),
+        coverage=cov, cards=(card,), digest="早间快讯",
+    )
+    rt.radar_store.publish_issue_bundle([Topic(tid="t-b1", subject="弱网优化", episode="init", opened_ms=now)], iss, (cit,), ())
+
+    server = create_http_server(rt, host="127.0.0.1", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        # 1) /api/bootstrap with gzip + Mode B fallback + enriched citation source
+        raw_resp = httpx.get(f"{base}/api/bootstrap?mode=mode_a", headers={"Accept-Encoding": "gzip"}, timeout=5.0)
+        assert raw_resp.status_code == 200
+        assert raw_resp.headers.get("content-encoding") == "gzip"
+        assert "accept-encoding" in (raw_resp.headers.get("vary") or "").lower()
+        etag = raw_resp.headers.get("etag")
+        assert etag
+        boot = json.loads(raw_resp.content.decode("utf-8"))
+        assert boot["mode"] == "mode_b"
+        assert boot["active_issue"]["id"] == "2026-12-29-mode_b-am"
+        assert boot["active_issue"]["cards"][0]["statements"][0]["citations"][0]["source"] == "coolapk"
+        assert "status" in boot and "sync" in boot
+
+        # 2) ETag 304 on /api/bootstrap
+        r304 = httpx.get(f"{base}/api/bootstrap?mode=mode_a", headers={"If-None-Match": f"W/{etag}", "Accept-Encoding": "gzip"}, timeout=5.0)
+        assert r304.status_code == 304 and r304.content == b""
+
+        # 3) HEAD returns 200 with empty body (no 501)
+        rhead = httpx.head(f"{base}/api/bootstrap?mode=mode_a", timeout=5.0)
+        assert rhead.status_code == 200 and rhead.content == b""
+
+        # 4) Static CSS gzip + ETag 304 + Accept-Encoding: identity
+        rcss = httpx.get(f"{base}/styles.css", headers={"Accept-Encoding": "gzip"}, timeout=5.0)
+        assert rcss.status_code == 200 and rcss.headers.get("content-encoding") == "gzip"
+        assert rcss.text == big_css
+        css_etag = rcss.headers.get("etag")
+        assert httpx.get(f"{base}/styles.css", headers={"If-None-Match": css_etag}, timeout=5.0).status_code == 304
+        rcss_raw = httpx.get(f"{base}/styles.css", headers={"Accept-Encoding": "gzip;q=0"}, timeout=5.0)
+        assert rcss_raw.status_code == 200 and not rcss_raw.headers.get("content-encoding")
+        assert gzip.compress(big_css.encode("utf-8"))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+        r_conn.close()
+        d_conn.close()
+        o_conn.close()

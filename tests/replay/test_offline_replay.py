@@ -258,7 +258,7 @@ def test_cli_replay_and_http_static_serving(tmp_path: Path) -> None:
             ("/", "InfoRadar2"),
             ("/styles.css", ".app-shell"),
             ("/api/client.js", "requestJson"),
-            ("/pages/app.js", "refreshIssues"),
+            ("/pages/app.js", "loadBootstrap"),
             ("/api/health", '"db_ok": true'),
             ("/api/issues?mode=mode_a", '"issues"'),
         ):

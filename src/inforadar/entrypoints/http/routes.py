@@ -12,14 +12,11 @@ from urllib.parse import parse_qs, unquote
 from inforadar.contracts.artifact import StorageTier
 from inforadar.contracts.intent import IntentKind
 from inforadar.entrypoints.http.settings_routes import (
-    count_issues,
-    count_vector_shards,
-    daily_spend_micro,
-    dispatch_settings_route,
-    handle_card_probe,
-    resolve_ask_options,
+    count_issues, count_vector_shards, daily_spend_micro,
+    dispatch_settings_route, handle_card_probe, resolve_ask_options,
 )
 from inforadar.entrypoints.jobs import AppRuntime, create_watch_intent
+from inforadar.entrypoints.jobs_ops import get_sync_state
 from inforadar.usecases.ask import ask_radar
 from inforadar.usecases.probe import load_issue_probes
 
@@ -225,40 +222,49 @@ def _list_summaries(rt: AppRuntime, *, limit: int = 100, mode: str | None = None
     return [_issue_summary_dict(i) for i in issues]
 
 
+def _status_dict(rt: AppRuntime) -> dict[str, Any]:
+    a_max, i_max = rt.radar_store.max_watermarks()
+    latest, now_ms = _list_summaries(rt, limit=1), rt.clock.now_ms()
+    intents = rt.radar_store.load_active_intents("user", now_ms)
+    raw_budget = getattr(rt.config, "daily_budget_usd_micro", None)
+    return {
+        "status": "ok", "env": rt.env,
+        "counts": {"a_max": a_max, "i_max": i_max, "issues": count_issues(rt), "active_watches": sum(1 for r in intents if r.kind == IntentKind.WATCH), "active_intents": len(intents)},
+        "latest_issue": latest[0] if latest else None, "vector_shards": count_vector_shards(rt),
+        "daily_spend_usd_micro": daily_spend_micro(rt, now_ms), "daily_budget_usd_micro": None if raw_budget is None else int(raw_budget),
+    }
+
+
+def _handle_bootstrap(rt: AppRuntime, qs: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+    modes = [str(m) for m in (rt.config.cadence_modes or ("mode_a",))]
+    primary = str(getattr(rt.config, "primary_cadence_mode", "") or modes[0])
+    req_mode = ((qs.get("mode") or [None])[0] or "").strip()
+    mode = req_mode if req_mode in modes else (primary if primary in modes else modes[0])
+    summaries = _list_summaries(rt, limit=100, mode=mode)
+    req_id = ((qs.get("issue_id") or [None])[0] or "").strip()
+    active_summary = next((s for s in summaries if s["id"] == req_id), None) or (summaries[0] if summaries else None)
+    active_issue = rt.radar_store.get_issue(active_summary["id"]) if active_summary else None
+    return 200, {
+        "status": _status_dict(rt), "mode": mode, "modes_available": modes, "primary_cadence_mode": primary,
+        "issues": summaries, "active_issue": _issue_detail_dict(active_issue, rt) if active_issue is not None else None,
+        "sync": get_sync_state(),
+    }
+
+
 def handle_api_request(
     method: str, path: str, query_string: str, body_bytes: bytes, rt: AppRuntime,
 ) -> tuple[int, dict[str, Any]]:
     """Dispatch `/api/*` request and return (http_status, json_payload)."""
-    qs = parse_qs(query_string)
-    upper_method = method.upper()
-
-    delegated = dispatch_settings_route(upper_method, path, query_string, body_bytes, rt)
-    if delegated is not None:
+    qs, upper_method = parse_qs(query_string), method.upper()
+    if (delegated := dispatch_settings_route(upper_method, path, query_string, body_bytes, rt)) is not None:
         return delegated
-
+    if upper_method == "GET" and path == "/api/bootstrap":
+        return _handle_bootstrap(rt, qs)
     if upper_method == "GET" and path == "/api/health":
         a_max, i_max = rt.radar_store.max_watermarks()
         return 200, {"status": "ok", "env": rt.env, "db_ok": True, "counts": {"a_max": a_max, "i_max": i_max, "issues": count_issues(rt)}}
-
     if upper_method == "GET" and path == "/api/status":
-        a_max, i_max = rt.radar_store.max_watermarks()
-        issue_count = count_issues(rt)
-        latest = _list_summaries(rt, limit=1)
-        now_ms = rt.clock.now_ms()
-        intents = rt.radar_store.load_active_intents("user", now_ms)
-        raw_budget = getattr(rt.config, "daily_budget_usd_micro", None)
-        return 200, {
-            "status": "ok", "env": rt.env,
-            "counts": {
-                "a_max": a_max, "i_max": i_max, "issues": issue_count,
-                "active_watches": sum(1 for r in intents if r.kind == IntentKind.WATCH),
-                "active_intents": len(intents),
-            },
-            "latest_issue": latest[0] if latest else None,
-            "vector_shards": count_vector_shards(rt),
-            "daily_spend_usd_micro": daily_spend_micro(rt, now_ms),
-            "daily_budget_usd_micro": None if raw_budget is None else int(raw_budget),
-        }
+        return 200, _status_dict(rt)
 
     if upper_method == "GET" and path == "/api/ask/options":
         return 200, resolve_ask_options(rt)

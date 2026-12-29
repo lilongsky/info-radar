@@ -9,6 +9,11 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="stylesheet" href="/styles.css" />
   <link rel="stylesheet" href="/settings.css" />
+  <link rel="modulepreload" href="/pages/app.js" />
+  <link rel="modulepreload" href="/api/client.js" />
+  <link rel="modulepreload" href="/ui/components.js" />
+  <link rel="modulepreload" href="/features/issue_view.js" />
+  <link rel="modulepreload" href="/features/probe_view.js" />
 </head>
 <body>
   <div class="app-shell">
@@ -45,7 +50,16 @@
           <div id="issue-meta" class="issue-meta"></div>
         </div>
         <div id="issue-container" class="issue-container">
-          <div class="empty-state">正在加载期次内容…</div>
+          <div class="skeleton-card" aria-hidden="true">
+            <div class="skeleton-line is-title"></div>
+            <div class="skeleton-line"></div>
+            <div class="skeleton-line is-short"></div>
+          </div>
+          <div class="skeleton-card" aria-hidden="true">
+            <div class="skeleton-line is-title"></div>
+            <div class="skeleton-line"></div>
+            <div class="skeleton-line is-short"></div>
+          </div>
         </div>
       </section>
 
