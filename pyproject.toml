@@ -12,6 +12,10 @@ dependencies = [
     "httpx>=0.28",
     "numpy>=2.0",
     "pyyaml>=6.0",
+    "feedparser>=6.0",
+    "segno>=1.6.6",
+    "telethon>=1.40,<2",
+    "python-socks[asyncio]",
 ]
 
 [dependency-groups]

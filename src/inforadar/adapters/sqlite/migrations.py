@@ -21,13 +21,33 @@ def default_migrations_dir() -> Path:
     return Path(__file__).resolve().parents[4] / "migrations"
 
 
+def _split_sql_statements(script: str) -> list[str]:
+    """Split a SQL migration script into executable statements without implicit COMMIT."""
+    statements: list[str] = []
+    buf: list[str] = []
+    for line in script.splitlines():
+        if line.lstrip().startswith("--") and not "".join(buf).strip():
+            continue
+        buf.append(line)
+        candidate = "\n".join(buf)
+        if sqlite3.complete_statement(candidate):
+            stmt = candidate.strip()
+            if stmt:
+                statements.append(stmt)
+            buf = []
+    trailing = "\n".join(buf).strip()
+    if trailing:
+        statements.append(trailing)
+    return statements
+
+
 def apply_migrations(
     conn: sqlite3.Connection,
     db_migrations_dir: Path,
     *,
     now_ms: int | None = None,
 ) -> list[str]:
-    """Apply all unapplied `.sql` migrations in lexical order."""
+    """Apply all unapplied `.sql` migrations atomically in lexical order."""
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -48,17 +68,29 @@ def apply_migrations(
         version = sql_file.name
         if version in applied:
             continue
-        script = sql_file.read_text(encoding="utf-8")
-        conn.executescript(script)
-        conn.execute("PRAGMA foreign_keys=ON;")
-        conn.execute("PRAGMA recursive_triggers=ON;")
+        statements = _split_sql_statements(sql_file.read_text(encoding="utf-8"))
         with transaction(conn):
+            for stmt in statements:
+                conn.execute(stmt)
             conn.execute(
                 "INSERT INTO schema_migrations(version, applied_ms) VALUES (?, ?);",
                 (version, ts_ms),
             )
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA recursive_triggers=ON;")
         newly_applied.append(version)
     return newly_applied
+
+
+def apply_ops_migrations(
+    conn: sqlite3.Connection,
+    migrations_dir: Path | None = None,
+    *,
+    now_ms: int | None = None,
+) -> list[str]:
+    """Apply pending migrations for `ops.sqlite` (including `0002_native_sources.sql`)."""
+    mig_root = Path(migrations_dir) if migrations_dir is not None else default_migrations_dir()
+    return apply_migrations(conn, mig_root / "ops", now_ms=now_ms)
 
 
 def init_databases(

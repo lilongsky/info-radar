@@ -75,6 +75,13 @@ class AppRuntime:
     index_vectors_fn: Callable[[int], dict[str, Any]] | None = None
     maintain_fn: Callable[[], dict[str, Any]] | None = None
     web_search: Any = None
+    source_config_store: Any = None
+    native_collectors: dict[str, Any] | None = None
+    v1_config_importer: Any = None
+    bilibili_auth: Any = None
+    telegram_auth: Any = None
+    xhs_service: Any = None
+    wechat_mp_health_fn: Callable[[], dict[str, Any]] | None = None
 
 
 class _LocalDeterministicReader:

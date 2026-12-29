@@ -17,6 +17,7 @@ from inforadar.entrypoints.jobs_ops import (
     run_maintain,
     sync_and_cycle,
 )
+from inforadar.usecases.collect_native import run_native_collectors, run_v1_config_import
 from inforadar.usecases.plan import BudgetExceededError, estimate_plan, require_plan_within_budget
 from inforadar.usecases.publish import dispatch_outbox
 
@@ -88,14 +89,26 @@ def build_cli_parser() -> argparse.ArgumentParser:
     p_idx = sub.add_parser("index-vectors", parents=[common], help="Backfill bge-m3 vector shards for Observations")
     p_idx.add_argument("--limit", type=int, default=5000)
 
-    p_sync = sub.add_parser("sync-and-cycle", parents=[common], help="Bridge V1 read-only, run cycle, checkpoint, optional backup")
-    p_sync.add_argument("--v1-db", required=True)
+    p_sync = sub.add_parser("sync-and-cycle", parents=[common], help="Bridge V1 or run native collectors, run cycle, checkpoint, optional backup")
+    p_sync.add_argument("--v1-db", default=None)
+    p_sync.add_argument("--native", action="store_true", help="Run native collectors before/instead of V1 bridge")
+    p_sync.add_argument("--native-limit", type=int, default=500)
     p_sync.add_argument("--since-days", type=int, default=2)
     p_sync.add_argument("--limit", type=int, default=5000)
     p_sync.add_argument("--day", default=None)
     p_sync.add_argument("--constitution", default=None)
     p_sync.add_argument("--backup", action="store_true")
     p_sync.add_argument("--deterministic", action="store_true")
+
+    p_col = sub.add_parser("collect", parents=[common], help="Run one or all native collectors")
+    p_col.add_argument("--source", default=None, help="Specific collector name (omit to run all enabled)")
+    p_col.add_argument("--limit", type=int, default=500)
+
+    p_imp_src = sub.add_parser("import-v1-sources", parents=[common], help="Import V1 source configs (dry-run by default)")
+    p_imp_src.add_argument("--v1-db", default=None)
+    p_imp_src.add_argument("--v1-config-dir", default=None)
+    p_imp_src.add_argument("--constitution", default=None)
+    p_imp_src.add_argument("--apply", action="store_true", help="Apply changes instead of dry-run")
 
     sub.add_parser("maintain", parents=[common], help="Archive cold artifacts (gzip), compact vectors, checkpoint WALs, prune backups")
 
@@ -104,6 +117,34 @@ def build_cli_parser() -> argparse.ArgumentParser:
 
 def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _run_native_sync_and_cycle(rt: AppRuntime, args: argparse.Namespace) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    if args.constitution:
+        result["constitution"] = import_v1_intents(rt, args.constitution)
+    result["native_collect"] = run_native_collectors(
+        rt.native_collectors or {}, radar_store=rt.radar_store, ops_store=rt.ops_store,
+        clock=rt.clock, config=rt.config, limit=int(getattr(args, "native_limit", 500)),
+        source_config_store=getattr(rt, "source_config_store", None),
+    )
+    result["cycle"] = run_cycle(
+        rt, day_label=args.day, deterministic_only=bool(args.deterministic),
+        respect_schedule=(args.day is None),
+    )
+    vec_store = getattr(rt, "vector_store", None)
+    if vec_store is not None and callable(getattr(vec_store, "compact_all_deltas", None)):
+        result["vectors_compacted"] = int(vec_store.compact_all_deltas())
+    if rt.wal_checkpoint_fn is not None:
+        result["wal_checkpoint"] = list(rt.wal_checkpoint_fn())
+    if args.backup:
+        backup_fn = getattr(rt, "backup_fn", None)
+        result["backup"] = backup_fn() if callable(backup_fn) else {"status": "unavailable"}
+    ping_fn = getattr(rt.delivery, "ping_deadman", None)
+    if callable(ping_fn) and not result["cycle"].get("budget_halted", False):
+        dm_ok, dm_tag = ping_fn()
+        result["deadman"] = {"ok": dm_ok, "receipt": dm_tag}
+    return result
 
 
 def dispatch_cli(args: argparse.Namespace, rt: AppRuntime) -> int:
@@ -168,7 +209,27 @@ def dispatch_cli(args: argparse.Namespace, rt: AppRuntime) -> int:
     if cmd == "index-vectors":
         _print_json(run_index_vectors(rt, limit=args.limit))
         return 0
+    if cmd == "collect":
+        _print_json(run_native_collectors(
+            rt.native_collectors or {}, radar_store=rt.radar_store, ops_store=rt.ops_store,
+            clock=rt.clock, config=rt.config, source=args.source, limit=args.limit,
+            source_config_store=getattr(rt, "source_config_store", None),
+        ))
+        return 0
+    if cmd == "import-v1-sources":
+        _print_json(run_v1_config_import(
+            rt.v1_config_importer, dry_run=(not bool(args.apply)),
+            v1_db_path=args.v1_db, v1_config_dir=args.v1_config_dir, constitution_path=args.constitution,
+        ))
+        return 0
     if cmd == "sync-and-cycle":
+        use_native = bool(args.native) or os.environ.get("INFORADAR_NATIVE_COLLECT", "").strip() == "1"
+        if use_native:
+            _print_json(_run_native_sync_and_cycle(rt, args))
+            return 0
+        if not args.v1_db:
+            _print_json({"error": "--v1-db is required unless --native or INFORADAR_NATIVE_COLLECT=1 is set"})
+            return 2
         _print_json(sync_and_cycle(
             rt, v1_db=args.v1_db, since_days=args.since_days, limit=args.limit,
             day_label=args.day, constitution_path=args.constitution,

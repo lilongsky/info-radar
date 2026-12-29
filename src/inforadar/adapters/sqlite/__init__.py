@@ -11,12 +11,14 @@ from inforadar.adapters.sqlite.erase import (
 )
 from inforadar.adapters.sqlite.migrations import (
     apply_migrations,
+    apply_ops_migrations,
     default_migrations_dir,
     init_databases,
     rebuild_derived_database,
 )
 from inforadar.adapters.sqlite.ops_store import SqliteOpsStore
 from inforadar.adapters.sqlite.radar_store import SqliteRadarStore
+from inforadar.adapters.sqlite.source_config_store import SqliteSourceConfigStore
 
 __all__ = [
     "EraseBlockedError",
@@ -25,7 +27,9 @@ __all__ = [
     "SqliteDerivedStore",
     "SqliteOpsStore",
     "SqliteRadarStore",
+    "SqliteSourceConfigStore",
     "apply_migrations",
+    "apply_ops_migrations",
     "default_migrations_dir",
     "erase_artifact",
     "expected_confirmation_token",

@@ -31,19 +31,37 @@ _WRITE_PREFIXES = (
     "/api/intents",
     "/api/feedback",
     "/api/push/subscribe",
+    "/api/sources",
+    "/api/channels",
+    "/api/constitution",
+    "/api/email",
+    "/api/ingest",
+    "/api/collect",
+    "/api/bilibili/follows",
+    "/api/telegram/accounts",
+    "/api/telegram/channels",
+    "/api/xiaohongshu/config",
 )
 
 
 def _origin_allowed(origin: str, host_header: str) -> bool:
     if not origin:
         return True
-    orig_host = (urlsplit(origin).hostname or "").lower()
-    if not orig_host:
+    orig = urlsplit(origin)
+    if orig.scheme.lower() not in {"http", "https"} or not orig.hostname:
         return False
-    req_host = (urlsplit(f"http://{host_header}").hostname or "").lower() if host_header else ""
-    if orig_host in {"127.0.0.1", "localhost", "::1"} or orig_host.endswith(".ts.net"):
-        return True
-    return bool(req_host and orig_host == req_host)
+    orig_host = orig.hostname.lower()
+    req = urlsplit(f"http://{host_header}") if host_header else None
+    req_host = (req.hostname or "").lower() if req else ""
+    if not req_host or orig_host != req_host:
+        return False
+    orig_port = orig.port if orig.port is not None else (443 if orig.scheme.lower() == "https" else 80)
+    if orig_host in {"127.0.0.1", "localhost", "::1"}:
+        req_port = req.port if (req is not None and req.port is not None) else 80
+        return orig_port == req_port
+    if req is not None and req.port is not None:
+        return orig_port == req.port
+    return True
 
 
 def _needs_write_lock(path: str) -> bool:
@@ -199,12 +217,18 @@ def _make_handler(rt: AppRuntime) -> type[BaseHTTPRequestHandler]:
             body = self._read_body_or_error()
             if body is None:
                 return
+            if method == "POST" and not body and parsed.path not in {"/api/ingest", "/api/ingest/shortcut"}:
+                ctype = (self.headers.get("Content-Type", "") or "").split(";", 1)[0].strip().lower()
+                xrw = (self.headers.get("X-Requested-With", "") or "").strip().lower()
+                if ctype != "application/json" and xrw != "fetch":
+                    self._send_json(415, {"error": "POST requires application/json or X-Requested-With: fetch"})
+                    return
             try:
                 if _needs_write_lock(parsed.path):
                     with write_lock:
-                        status, payload = handle_api_request(method, parsed.path, parsed.query, body, rt)
+                        status, payload = handle_api_request(method, parsed.path, parsed.query, body, rt, headers=self.headers)
                 else:
-                    status, payload = handle_api_request(method, parsed.path, parsed.query, body, rt)
+                    status, payload = handle_api_request(method, parsed.path, parsed.query, body, rt, headers=self.headers)
             except Exception as exc:
                 self._send_json(500, {"error": f"internal error: {exc}"[:200]})
                 return
@@ -214,7 +238,7 @@ def _make_handler(rt: AppRuntime) -> type[BaseHTTPRequestHandler]:
             parsed = urlsplit(self.path)
             if parsed.path.startswith("/api/") and not parsed.path.endswith(".js"):
                 try:
-                    status, payload = handle_api_request("GET", parsed.path, parsed.query, b"", rt)
+                    status, payload = handle_api_request("GET", parsed.path, parsed.query, b"", rt, headers=self.headers)
                 except Exception as exc:
                     self._send_json(500, {"error": f"internal error: {exc}"[:200]}, head_only=head_only)
                     return

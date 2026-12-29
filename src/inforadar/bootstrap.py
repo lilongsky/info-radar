@@ -33,11 +33,15 @@ from inforadar.adapters.notify import MainDeliveryAdapter, ShadowSink  # noqa: E
 from inforadar.adapters.search import DailyVectorStore, FtsIndexAdapter, HybridSearchAdapter, OllamaEmbedder  # noqa: E402
 from inforadar.adapters.search.vector_indexer import ObservationVectorIndexer  # noqa: E402
 from inforadar.adapters.search.web_probe import PublicWebSearchAdapter  # noqa: E402
+from inforadar.adapters.sources import build_native_collectors, check_we_mp_rss_health  # noqa: E402
+from inforadar.adapters.sources.bilibili_auth import BilibiliAuthManager  # noqa: E402
+from inforadar.adapters.sources.telegram_auth import TelegramAuthManager  # noqa: E402
 from inforadar.adapters.sqlite import (  # noqa: E402
-    SqliteDerivedStore, SqliteOpsStore, SqliteRadarStore, erase_artifact,
-    init_databases, open_sqlite, rebuild_derived_database, wal_truncate_checkpoint,
+    SqliteDerivedStore, SqliteOpsStore, SqliteRadarStore, SqliteSourceConfigStore, apply_ops_migrations,
+    erase_artifact, init_databases, open_sqlite, rebuild_derived_database, wal_truncate_checkpoint,
 )
 from inforadar.adapters.v1_bridge import V1BridgeSource, V1HindsightInspectionAdapter  # noqa: E402
+from inforadar.adapters.v1_bridge.config_import import import_v1_source_config  # noqa: E402
 from inforadar.adapters.vision import ContentAddressedObjectStore  # noqa: E402
 from ops.backup import prune_old_backups, run_backup  # noqa: E402
 from ops.restore_drill import run_restore_drill  # noqa: E402
@@ -130,14 +134,8 @@ class OpsBudgetAdapter:
 
 def _sqlite_open_opts(db_path: Path, role: str, for_server: bool) -> dict[str, Any]:
     """Per-role SQLite memory sizing with mmap_size=0 on /Volumes/ to prevent USB-C SIGBUS."""
-    on_external = str(db_path.resolve()).startswith("/Volumes/")
-    mmap_bytes = 0 if on_external else 33554432
-    if role == "ops":
-        cache_kib = 2000
-    elif for_server:
-        cache_kib = 8000 if role == "radar" else 4000
-    else:
-        cache_kib = 16000
+    mmap_bytes = 0 if str(db_path.resolve()).startswith("/Volumes/") else 33554432
+    cache_kib = 2000 if role == "ops" else ((8000 if role == "radar" else 4000) if for_server else 16000)
     return {"cache_kib": cache_kib, "mmap_bytes": mmap_bytes, "temp_store": "FILE"}
 
 
@@ -177,6 +175,7 @@ def build_runtime(
         conns["radar"] = open_sqlite(resolved_root / "radar.sqlite", allow_create=False, **_sqlite_open_opts(resolved_root / "radar.sqlite", "radar", for_server))
         conns["derived"] = open_sqlite(derived_root / "derived.sqlite", allow_create=False, **_sqlite_open_opts(derived_root / "derived.sqlite", "derived", for_server))
         conns["ops"] = open_sqlite(resolved_root / "ops.sqlite", allow_create=False, **_sqlite_open_opts(resolved_root / "ops.sqlite", "ops", for_server))
+        apply_ops_migrations(conns["ops"])
         radar_store, derived_store, ops_store = SqliteRadarStore(conns["radar"]), SqliteDerivedStore(conns["derived"]), SqliteOpsStore(conns["ops"])
 
     object_store = ContentAddressedObjectStore(resolved_root / "objects")
@@ -184,11 +183,7 @@ def build_runtime(
     magpie_client = None if offline else MagpieClient(max_tokens=config.max_tokens, budget=budget, clock=clock)
     web_search = None if offline else PublicWebSearchAdapter()
     reader_adapter = MagpieReaderAdapter(client=magpie_client, clock=clock, offline=offline, cache_key_fn=compute_read_cache_key)
-    delivery: Any = (
-        MainDeliveryAdapter(resolved_root, deadman_url=config.deadman_url)
-        if config.env == "main"
-        else ShadowSink(resolved_root / "reports" / "shadow_outbox.jsonl")
-    )
+    delivery: Any = MainDeliveryAdapter(resolved_root, deadman_url=config.deadman_url) if config.env == "main" else ShadowSink(resolved_root / "reports" / "shadow_outbox.jsonl")
 
     vector_store: DailyVectorStore | None = None
     vector_indexer: ObservationVectorIndexer | None = None
@@ -211,17 +206,8 @@ def build_runtime(
     def _bridge_v1_fn(v1_db: str, since_days: int, limit: int) -> dict[str, Any]:
         assert radar_store is not None and ops_store is not None
         since_ms = max(0, clock.now_ms() - since_days * 86_400_000) if since_days > 0 else 0
-        src = V1BridgeSource(
-            v1_db, clock=clock, radar_store=radar_store, initial_since_ms=since_ms,
-            tg_burst_window_ms=config.tg_burst_window_seconds * 1000,
-            tg_burst_max_chars=config.tg_burst_max_chars, tg_burst_max_item_chars=config.tg_burst_max_item_chars,
-            max_subtitle_chars=config.max_subtitle_chars,
-        )
-        rep = ingest_from_source(
-            source_port=src, radar_store=radar_store, ops_store=ops_store, clock=clock, config=config,
-            stream="v1_bridge", source_name="v1_bridge", max_items=limit,
-            sweep_revisions_since_ms=since_ms if since_ms > 0 else None,
-        )
+        src = V1BridgeSource(v1_db, clock=clock, radar_store=radar_store, initial_since_ms=since_ms, tg_burst_window_ms=config.tg_burst_window_seconds * 1000, tg_burst_max_chars=config.tg_burst_max_chars, tg_burst_max_item_chars=config.tg_burst_max_item_chars, max_subtitle_chars=config.max_subtitle_chars)
+        rep = ingest_from_source(source_port=src, radar_store=radar_store, ops_store=ops_store, clock=clock, config=config, stream="v1_bridge", source_name="v1_bridge", max_items=limit, sweep_revisions_since_ms=since_ms if since_ms > 0 else None)
         return {"stream": rep.stream, "ingested_count": rep.ingested_count, "revision_count": rep.revision_count, "cursor": rep.cursor}
 
     def _rebuild_derived_fn() -> int:
@@ -246,13 +232,8 @@ def build_runtime(
 
     def _erase_fn(artifact_a: int, confirm: str, actor: str, reason: str) -> dict[str, Any]:
         assert "radar" in conns and "ops" in conns and derived_store is not None
-        res = erase_artifact(
-            conns["radar"], conns["ops"], artifact_a=artifact_a, confirmation=confirm,
-            actor=actor, reason=reason, now_ms=clock.now_ms(), data_root=resolved_root,
-            object_store=object_store,
-            is_media_referenced=(lambda sha: any(radar_store.is_artifact_cited(a) for a in derived_store.find_artifacts_by_media(sha256=sha))) if radar_store is not None else False,
-        )
-        return dataclasses.asdict(res)
+        is_ref = (lambda sha: any(radar_store.is_artifact_cited(a) for a in derived_store.find_artifacts_by_media(sha256=sha))) if radar_store is not None else False
+        return dataclasses.asdict(erase_artifact(conns["radar"], conns["ops"], artifact_a=artifact_a, confirmation=confirm, actor=actor, reason=reason, now_ms=clock.now_ms(), data_root=resolved_root, object_store=object_store, is_media_referenced=is_ref))
 
     def _hindsight_fn(v1_db: str | None, since_days: int, limit: int, output: str | None) -> dict[str, Any]:
         assert radar_store is not None and derived_store is not None
@@ -291,10 +272,17 @@ def build_runtime(
         compacted = vector_store.compact_all_deltas() if vector_store is not None else 0
         ckpt = list(_wal_checkpoint_fn())
         pruned = prune_old_backups(resolved_root / "backups", keep=config.backup_keep_snapshots)
-        return {
-            "archived_cold": rep.archived_cold, "pruned_stub": rep.pruned_stub,
-            "vectors_compacted": compacted, "wal_checkpoint": ckpt, "pruned_backups": pruned,
-        }
+        return {"archived_cold": rep.archived_cold, "pruned_stub": rep.pruned_stub, "vectors_compacted": compacted, "wal_checkpoint": ckpt, "pruned_backups": pruned}
+
+    def _v1_config_importer(*, dry_run: bool = True, v1_db_path: str | None = None, v1_config_dir: str | None = None, constitution_path: str | None = None) -> Any:
+        assert source_config_store is not None
+        db = Path(v1_db_path) if v1_db_path else DEFAULT_V1_DB
+        c_src = Path(constitution_path) if constitution_path else (db.parent / "constitution.md")
+        return import_v1_source_config(source_config_store, db, v1_config_dir=(Path(v1_config_dir) if v1_config_dir else None), constitution_src=c_src, constitution_dst=resolved_root / "constitution.md", dry_run=dry_run)
+
+    def _wechat_mp_health_fn() -> dict[str, Any]:
+        res = check_we_mp_rss_health(env=os.environ)
+        return {**res, "ok": bool(res.get("reachable")), "status": "ok" if res.get("reachable") else "unavailable"}
 
     def _close_fn() -> None:
         for obj in (embedder, magpie_client, web_search):
@@ -309,6 +297,10 @@ def build_runtime(
             except Exception:
                 pass
 
+    source_config_store = SqliteSourceConfigStore(conns["ops"]) if "ops" in conns else None
+    native_collectors = build_native_collectors(source_config_store, data_dir=resolved_root, env=os.environ) if source_config_store is not None else {}
+    bilibili_auth = BilibiliAuthManager(resolved_root)
+    telegram_auth = TelegramAuthManager(source_config_store, data_dir=resolved_root) if source_config_store is not None else None
     return AppRuntime(
         env=env, data_root=resolved_root, web_root=REPO_ROOT / "web", config=config,
         radar_store=radar_store, derived_store=derived_store, ops_store=ops_store,
@@ -320,6 +312,9 @@ def build_runtime(
         vector_store=vector_store, vector_indexer=vector_indexer, write_lock=threading.RLock(),
         ask_options_fn=_ask_options_fn, backup_fn=_backup_fn, index_vectors_fn=_index_vectors_fn,
         maintain_fn=_maintain_fn, web_search=web_search,
+        source_config_store=source_config_store, native_collectors=native_collectors,
+        v1_config_importer=_v1_config_importer, bilibili_auth=bilibili_auth,
+        telegram_auth=telegram_auth, wechat_mp_health_fn=_wechat_mp_health_fn,
     )
 
 

@@ -5,16 +5,19 @@ from __future__ import annotations
 import gzip
 import json
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote
 
 from inforadar.contracts.artifact import StorageTier
 from inforadar.contracts.intent import IntentKind
+from inforadar.entrypoints.http.platform_routes import dispatch_platform_route
 from inforadar.entrypoints.http.settings_routes import (
     count_issues, count_vector_shards, daily_spend_micro,
     dispatch_settings_route, handle_card_probe, resolve_ask_options,
 )
+from inforadar.entrypoints.http.sources_routes import dispatch_sources_route
 from inforadar.entrypoints.jobs import AppRuntime, create_watch_intent
 from inforadar.entrypoints.jobs_ops import get_sync_state
 from inforadar.usecases.ask import ask_radar
@@ -253,11 +256,16 @@ def _handle_bootstrap(rt: AppRuntime, qs: dict[str, list[str]]) -> tuple[int, di
 
 def handle_api_request(
     method: str, path: str, query_string: str, body_bytes: bytes, rt: AppRuntime,
+    headers: Mapping[str, str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Dispatch `/api/*` request and return (http_status, json_payload)."""
     qs, upper_method = parse_qs(query_string), method.upper()
-    if (delegated := dispatch_settings_route(upper_method, path, query_string, body_bytes, rt)) is not None:
-        return delegated
+    if (d := dispatch_settings_route(upper_method, path, query_string, body_bytes, rt)) is not None:
+        return d
+    if (d := dispatch_sources_route(upper_method, path, query_string, body_bytes, rt, headers=headers)) is not None:
+        return d
+    if (d := dispatch_platform_route(upper_method, path, query_string, body_bytes, rt)) is not None:
+        return d
     if upper_method == "GET" and path == "/api/bootstrap":
         return _handle_bootstrap(rt, qs)
     if upper_method == "GET" and path == "/api/health":
@@ -265,10 +273,8 @@ def handle_api_request(
         return 200, {"status": "ok", "env": rt.env, "db_ok": True, "counts": {"a_max": a_max, "i_max": i_max, "issues": count_issues(rt)}}
     if upper_method == "GET" and path == "/api/status":
         return 200, _status_dict(rt)
-
     if upper_method == "GET" and path == "/api/ask/options":
         return 200, resolve_ask_options(rt)
-
     if upper_method == "GET" and path.startswith("/api/artifacts/"):
         raw_id = unquote(path[len("/api/artifacts/") :].strip("/"))
         try:
@@ -294,23 +300,19 @@ def handle_api_request(
     if upper_method == "GET" and path == "/api/issues":
         mode_filter = (qs.get("mode") or [None])[0]
         return 200, {"issues": _list_summaries(rt, limit=100, mode=mode_filter), "modes_available": list(rt.config.cadence_modes)}
-
     if upper_method == "POST" and path.startswith("/api/issues/") and path.endswith("/probe"):
         parts = path[len("/api/issues/") : -len("/probe")].strip("/").split("/")
         if len(parts) == 3 and parts[1] == "cards":
             return handle_card_probe(rt, unquote(parts[0]), unquote(parts[2]))
         return 400, {"error": "expected /api/issues/<issue_id>/cards/<card_id>/probe"}
-
     if upper_method == "GET" and path.startswith("/api/issues/"):
         issue_id = unquote(path[len("/api/issues/") :].strip("/"))
         issue = rt.radar_store.get_issue(issue_id)
         if issue is None:
             return 404, {"error": f"issue not found: {issue_id}"}
         return 200, _issue_detail_dict(issue, rt)
-
     if upper_method == "GET" and path.startswith("/api/citations/"):
         return _handle_citations(rt, path)
-
     if upper_method == "GET" and path == "/api/watches":
         intents = rt.radar_store.load_active_intents("user", rt.clock.now_ms())
         watches = []
@@ -337,11 +339,9 @@ def handle_api_request(
 
     if upper_method == "POST" and path == "/api/ask":
         return _handle_ask(rt, body_bytes)
-
     if upper_method == "GET" and path == "/api/hindsight":
         cached = Path(rt.data_root) / "reports" / "hindsight_baseline.json"
         if cached.is_file():
             return 200, json.loads(cached.read_text(encoding="utf-8"))
         return 200, rt.hindsight_fn(None, 7, 500, None)
-
     return 404, {"error": f"unknown endpoint: {method} {path}"}

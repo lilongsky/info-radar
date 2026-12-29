@@ -19,6 +19,7 @@
         <string>__SUPPORT_DIR__/run_with_env.sh</string>
         <string>__REPO_ROOT__/.venv/bin/radar</string>
         <string>sync-and-cycle</string>
+        <string>--native</string>
         <string>--env</string>
         <string>main</string>
         <string>--data-root</string>
